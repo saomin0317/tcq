@@ -120,7 +120,7 @@
         <a href="#see">我們看得到什麼</a>
         <a href="#nodes">AI 與團隊自架</a>
         <a href="#faq">常見問題</a>
-        <a href="#tech">技術與開源</a>
+        <a href="#tech">技術與原始碼</a>
         <a href="#login" class="d-nav-keep">登入</a>
         <a href="#get" class="d-nav-keep">領號碼</a>
       </nav>
@@ -253,6 +253,7 @@
           <div><dt>對方不在線怎麼辦？</dt><dd>兩邊都有號碼，訊息會幫你留 24 小時。對方只是訪客的話，要同時在線才收得到。</dd></div>
           <div><dt>沒有號碼可以聊嗎？</dt><dd>可以，點開別人的網址就是訪客。訪客沒有好友名單和通知，關掉分頁對話就沒了。聊到一半想留下來，按上方「領號碼，保留對話」，剛才的對話會保留。</dd></div>
           <div><dt>聊天時有哪些功能？</dt><dd>「傳紙條」不出聲，「敲門」會響。打開「即時逐字」，對方看得到你正在打的字。不想再收到某個號碼的訊息，按「封鎖」就好。</dd></div>
+          <div><dt>可以傳語音嗎？</dt><dd>可以。按麥克風圖示切到語音，按住說話、放開送出，往上滑取消，一則最長 60 秒。語音跟文字一樣，送出前就加密。</dd></div>
           <div><dt>有群組或語音通話嗎？</dt><dd>目前沒有語音和視訊通話。一般號碼只有一對一；要多人一起聊，得自己架一個多頻道工作區。</dd></div>
           <div><dt>可以傳照片或檔案嗎？</dt><dd>可以。一般加密轉送與多頻道工作區單檔上限 512 KB，iPhone 拍的幾 MB 大張照片會先在手機上自動壓縮成清晰畫質再加密送出；一對一互加熟人、建立直接連線之後單檔上限是 25 MB，原圖與一般檔案都能直接傳。</dd></div>
           <div><dt>號碼會被收回嗎？</dt><dd>空號剩不到 100 個時，超過 90 天沒上線的才可能收回，偶爾開一下就好。如果人增加，會視情況開放 4 位數號碼。</dd></div>
@@ -278,7 +279,7 @@
       <section class="d-wrap d-sec d-tech" id="tech">
         <div>
           <h2>技術怎麼做的，<br>原始碼公開在 GitHub 給大家驗證。</h2>
-          <p class="d-tech-lead">隱私工具不該只靠一句「請相信我們」。TCQ 的前後端原始碼、瀏覽器加解密核心（<code>crypto.mjs</code>）與自架節點套件皆以 MIT 授權公開於 <a href="https://github.com/saomin0317/tcq" target="_blank" rel="noopener noreferrer">GitHub（saomin0317/tcq）</a> 與 <a href="/sdk/">tcq.tw/sdk</a>，讓開發者與任何人都能直接審閱並比對線上運作的程式。</p>
+          <p class="d-tech-lead">隱私工具不該只靠一句「請相信我們」。TCQ 的前後端原始碼、瀏覽器加解密核心（<code>crypto.mjs</code>）與自架節點套件都公開在 <a href="https://github.com/saomin0317/tcq" target="_blank" rel="noopener noreferrer">GitHub（saomin0317/tcq）</a> 與 <a href="/sdk/">tcq.tw/sdk</a>，讓開發者與任何人都能直接審閱並比對線上運作的程式。主程式可以自用和研究，不能商用；Bot SDK 和公司工作區是 MIT 授權，商用也可以。</p>
         </div>
         <dl class="d-spec">
           <div>
@@ -649,7 +650,12 @@
               <button type="button" class="icon-btn" id="btn-attach-file" title="傳送圖片或小型檔案">
                 <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-8.49 8.49a6 6 0 0 1-8.49-8.49l8.49-8.49a4 4 0 0 1 5.66 5.66l-8.48 8.48a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
               </button>
+              <button type="button" class="icon-btn hidden" id="btn-voice-mode" title="語音訊息" aria-label="語音訊息" aria-pressed="false">
+                <svg class="ico" data-icon="mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg>
+                <svg class="ico" data-icon="keyboard" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M17 14h.01M7 14h7"/></svg>
+              </button>
             </div>
+            <button type="button" class="hold-to-talk hidden" id="btn-hold-to-talk"><span data-role="label">按住說話</span></button>
             <label class="sr-only" for="composer-input">訊息內容</label>
             <textarea id="composer-input" class="textarea composer-input" rows="1" placeholder="輸入無聲紙條..."></textarea>
             <div class="composer-send-group">

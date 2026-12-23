@@ -75,7 +75,7 @@ async function stopProc(child) {
 }
 
 // 可用 TCQ_SUITES=e2e,security 只跑指定項目，方便分組同時執行
-const SUITES = ["e2e", "security", "phase2", "browser", "devices", "backup", "hibernation"];
+const SUITES = ["e2e", "security", "phase2", "browser", "devices", "backup", "voice", "hibernation"];
 const picked = new Set((process.env.TCQ_SUITES || SUITES.join(",")).split(",").map((x) => x.trim()));
 
 async function main() {
@@ -199,6 +199,8 @@ async function main() {
     if (picked.has("browser")) await runScript("tests/browser-e2e.mjs", { TCQ_URL: BASE_URL });
     console.log("");
     if (picked.has("devices")) await runScript("tests/device-link-e2e.mjs", { TCQ_URL: BASE_URL });
+    console.log("");
+    if (picked.has("voice")) await runScript("tests/voice-e2e.mjs", { TCQ_URL: BASE_URL });
     console.log("");
     if (picked.has("backup")) await runScript("tests/backup-e2e.mjs", {
       TCQ_URL: BASE_URL,

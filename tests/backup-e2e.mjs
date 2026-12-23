@@ -281,6 +281,7 @@ async function main() {
       assert.equal(hidden(), 2, "重新備份前隱藏那份要留著");
       await page.locator("#btn-roster-vault").click();
       await page.locator("#backup-pass").fill("other482x");
+      await page.locator('input[name="toDrive"]').check();
       await page.locator('input[name="toFile"]').uncheck();
       await backup(page);
       await page.getByText("備份好了").waitFor();

@@ -1,6 +1,6 @@
 # TCQ — 端對端加密陪伴通訊與開放 AI 節點平台
 
-2026-12-23 · 安全加固與開放原始碼版（v0.10.0）
+2026-12-23 · 原始碼公開版（v0.11.0）
 
 ---
 
@@ -121,4 +121,11 @@ npm run tauri:build
 
 ## 八、授權條款（License）
 
-本專案以 [MIT License](./LICENSE) 開放原始碼授權釋出。
+分兩種（v0.11.0 起；更早的版本仍是 MIT）：
+
+| 範圍 | 授權 | 能不能商用 |
+|---|---|---|
+| 主程式（網站、伺服器、桌面版，以及下一列以外的所有檔案） | [PolyForm Noncommercial 1.0.0](./LICENSE) | 不能。個人使用、研究、學校與非營利組織可以 |
+| Bot SDK 與公司工作區：`bot/`、`workspace/`、`public/sdk/`、`public/crypto.mjs` | [MIT](./LICENSE-MIT) | 可以 |
+
+想把主程式用在商業用途，請聯絡薩摩創意：https://satsumacreative.tw

@@ -3,6 +3,7 @@
  * Strictly adheres to docs/PROTOCOL.md and imports crypto primitives from ./crypto.mjs.
  */
 
+import { VOICE_MAX_MS, attachHoldToTalk, formatVoiceTime, requestMicrophone, voiceSupported } from "./voice.mjs";
 import {
   generateIdentityBundle,
   importNonExtractableIdentity,
@@ -425,6 +426,9 @@ const dom = {
   btnAttachFile: $("btn-attach-file"),
   composerInput: $("composer-input"),
   btnSendNote: $("btn-send-note"),
+  btnVoiceMode: $("btn-voice-mode"),
+  btnHoldToTalk: $("btn-hold-to-talk"),
+  composerRow: document.querySelector(".composer-row"),
   btnSendKnock: $("btn-send-knock"),
   composerLimitHint: $("composer-limit-hint"),
 
@@ -3237,6 +3241,9 @@ function selectPeerChat(uin) {
   renderWorkspaceChannelBar();
   renderChatTimeline();
   renderPeerLiveTyping();
+  stopVoice();
+  setVoiceMode(false);
+  dom.btnVoiceMode.classList.toggle("hidden", !voiceSupported() || Boolean(EMBED_UIN || state.contacts[uin]?.isBot || state.contacts[uin]?.trustedWorkspace));
   dom.composerInput.value = composerDrafts.get(uin) || "";
   autoResizeTextarea();
   dom.composerInput.focus();
@@ -3673,6 +3680,8 @@ function buildMessageElement(msg, peerUin = activePeerUin) {
   } else if (msg.kind === "file" && msg.file) {
     const { name, mime, size, dataB64, dataOmittedFromCloud } = msg.file;
     const blobUrl = dataB64 ? getOrCreateFileObjectUrl(msg.id, mime, dataB64) : "";
+    const isVoice = Boolean(msg.file.voiceMs && blobUrl);
+    if (isVoice) bubble.appendChild(createVoicePlayer(msg, blobUrl));
 
     if (blobUrl && String(mime || "").startsWith("image/")) {
       const img = document.createElement("img");
@@ -3684,6 +3693,7 @@ function buildMessageElement(msg, peerUin = activePeerUin) {
 
     const fileCard = document.createElement("div");
     fileCard.className = "msg-file-card";
+    fileCard.classList.toggle("hidden", isVoice);
     fileCard.innerHTML = `
       <div class="msg-file-meta">
         <span class="msg-file-name">${escapeHtml(name || "附件檔案")}</span>
@@ -4005,6 +4015,119 @@ async function sendChatMessage(rawText, kind = "note") {
   }
 }
 
+/* ---------- 語音訊息 ---------- */
+
+let voicePlaying = null; // { id, audio, ms }
+
+function cleanVoiceMs(raw) {
+  const ms = Math.round(Number(raw));
+  return ms > 0 ? Math.min(ms, VOICE_MAX_MS) : 0;
+}
+
+function paintVoicePlayers() {
+  for (const el of dom.chatTimeline.querySelectorAll(".voice-msg")) {
+    const on = voicePlaying?.id === el.dataset.voiceId;
+    const at = on ? voicePlaying.audio.currentTime * 1000 : 0;
+    const total = Number(el.dataset.ms);
+    el.classList.toggle("playing", on);
+    el.querySelector(".voice-track i").style.width = `${Math.min(100, (at / total) * 100)}%`;
+    el.querySelector(".voice-time").textContent = formatVoiceTime(on ? at : total);
+    el.setAttribute("aria-label", `${on ? "停止" : "播放"}語音訊息，${Math.round(total / 1000)} 秒`);
+  }
+}
+
+function stopVoice() {
+  const v = voicePlaying;
+  voicePlaying = null;
+  v?.audio.pause();
+  paintVoicePlayers();
+}
+
+function createVoicePlayer(msg, blobUrl) {
+  const ms = cleanVoiceMs(msg.file.voiceMs);
+  const el = document.createElement("button");
+  el.type = "button";
+  el.className = "voice-msg";
+  el.dataset.voiceId = msg.id;
+  el.dataset.ms = String(ms);
+  el.style.width = `${Math.round(140 + (ms / VOICE_MAX_MS) * 120)}px`; // 越長的語音越寬
+  el.innerHTML = `
+    <svg class="ico" data-icon="play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"/></svg>
+    <svg class="ico" data-icon="stop" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="7" y="6" width="3.6" height="12" rx="1"/><rect x="13.4" y="6" width="3.6" height="12" rx="1"/></svg>
+    <span class="voice-track"><i></i></span>
+    <span class="voice-time">${formatVoiceTime(ms)}</span>
+    ${msg.dir === "in" && !msg.heard ? `<span class="voice-new" title="還沒聽"></span>` : ""}
+  `;
+  el.addEventListener("click", async () => {
+    if (voicePlaying?.id === msg.id) {
+      stopVoice();
+      return;
+    }
+    stopVoice();
+    const audio = new Audio(blobUrl);
+    const mine = { id: msg.id, audio };
+    voicePlaying = mine;
+    audio.addEventListener("timeupdate", paintVoicePlayers);
+    audio.addEventListener("ended", () => voicePlaying === mine && stopVoice());
+    try {
+      await audio.play();
+    } catch {
+      if (voicePlaying !== mine) return;
+      stopVoice();
+      showToast("這個瀏覽器播不了這則語音，請更新系統或換個瀏覽器再試。");
+      return;
+    }
+    paintVoicePlayers();
+    if (msg.dir === "in" && !msg.heard) {
+      msg.heard = true;
+      el.querySelector(".voice-new")?.remove();
+      persistState();
+    }
+  });
+  if (voicePlaying?.id === msg.id) queueMicrotask(paintVoicePlayers);
+  return el;
+}
+
+function setVoiceMode(on) {
+  dom.btnVoiceMode.setAttribute("aria-pressed", String(on));
+  dom.btnVoiceMode.title = on ? "改用打字" : "語音訊息";
+  dom.btnVoiceMode.setAttribute("aria-label", dom.btnVoiceMode.title);
+  dom.btnHoldToTalk.classList.toggle("hidden", !on);
+  dom.composerRow.classList.toggle("voice-on", on);
+}
+
+function bindVoiceControls() {
+  let recordingFor = null;
+  const recorder = attachHoldToTalk(dom.btnHoldToTalk, {
+    maxBytes: RELAY_FILE_LIMIT,
+    onStart: () => {
+      stopVoice();
+      showFeedback(dom.composerFeedback, "");
+      recordingFor = activePeerUin;
+      return Boolean(recordingFor);
+    },
+    onTip: (text) => showFeedback(dom.composerFeedback, text, "error"),
+    onSend: ({ file, ms }) => {
+      if (activePeerUin === recordingFor) sendFileMessage(file, { voiceMs: ms });
+    }
+  });
+  dom.btnVoiceMode.addEventListener("click", async () => {
+    const on = dom.btnVoiceMode.getAttribute("aria-pressed") !== "true";
+    recorder.cancel();
+    showFeedback(dom.composerFeedback, "");
+    if (on) {
+      try {
+        await requestMicrophone();
+      } catch (err) {
+        showFeedback(dom.composerFeedback, err.message, "error");
+        return;
+      }
+    }
+    setVoiceMode(on);
+    if (!on) dom.composerInput.focus();
+  });
+}
+
 function getOrCreateFileObjectUrl(msgId, mime, dataB64) {
   if (!dataB64) return "";
   if (msgId && fileBlobUrlCache.has(msgId)) {
@@ -4113,7 +4236,7 @@ function sanitizeIncomingWorkspaceFile(rawFile) {
   };
 }
 
-async function sendFileMessage(file) {
+async function sendFileMessage(file, { voiceMs = 0 } = {}) {
   if (!activePeerUin || !file) return;
   const targetPeer = activePeerUin;
   showFeedback(dom.composerFeedback, "");
@@ -4169,7 +4292,8 @@ async function sendFileMessage(file) {
       name: sendName,
       mime: sendMime,
       size: sendSize,
-      dataB64
+      dataB64,
+      ...(voiceMs ? { voiceMs: Math.round(voiceMs) } : {})
     };
 
     const { ts, via } = await sendSealedPacket(targetPeer, {
@@ -5011,7 +5135,8 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
           name: String(body.name || "attachment").slice(0, 120),
           mime: String(body.mime || "application/octet-stream").slice(0, 80),
           size: Number(body.size || 0),
-          dataB64: body.dataB64
+          dataB64: body.dataB64,
+          ...(cleanVoiceMs(body.voiceMs) ? { voiceMs: cleanVoiceMs(body.voiceMs) } : {})
         },
         ts: inner.ts,
         via
@@ -9428,6 +9553,7 @@ function bindGlobalEvents() {
   dom.btnRemoveContact.addEventListener("click", handleRemoveContactClick);
 
   // Composer Controls (Keep input intact on send failure — Fix #16)
+  bindVoiceControls();
   dom.btnAttachFile.addEventListener("click", () => dom.fileAttachInput.click());
   dom.fileAttachInput.addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
