@@ -91,14 +91,40 @@ const syncChannel = typeof BroadcastChannel === "function" ? new BroadcastChanne
 const EMBED_UIN = window.location.pathname.match(/^\/embed\/(\d{1,9})$/)?.[1] || null;
 const EMBED_GUEST_KEY = "tcq_embed_guest_v1";
 const EMBED_REPLY_TIMEOUT_MS = 75 * 1000;
+const EMBED_LANGS = ["zh", "en", "ja"];
+const EMBED_UI = {
+  zh: { html: "zh-Hant", send: "送出", human: "找真人", confirm: "確定轉真人?", humanText: "找真人", close: "關閉", typing: "正在輸入", unsent: "未送達", failed: "訊息送出失敗,請再試一次。" },
+  en: { html: "en", send: "Send", human: "Human", confirm: "Connect me?", humanText: "Talk to a person", close: "Close", typing: "is typing", unsent: "Not delivered", failed: "Couldn't send. Please try again." },
+  ja: { html: "ja", send: "送信", human: "担当者へ", confirm: "接続しますか?", humanText: "担当者につなぐ", close: "閉じる", typing: "が入力中", unsent: "未送信", failed: "送信できませんでした。もう一度お試しください。" }
+};
 const EMBED_CONFIG = {
   "101": {
-    name: "小愛",
-    placeholder: "問薩摩的事...",
-    greeting: "Hi 👋 我是小愛,薩摩家的 AI 客服。想問什麼直接打,不用先留資料。",
-    chips: ["你們做什麼?", "LINE AI 客服多少錢?", "做一個網站要多久?", "怎麼開始合作?"]
+    zh: {
+      name: "小愛",
+      placeholder: "問薩摩的事...",
+      greeting: "Hi 👋 我是小愛,薩摩家的 AI 客服。想問什麼直接打,不用先留資料。",
+      chips: ["你們做什麼?", "LINE AI 客服多少錢?", "做一個網站要多久?", "怎麼開始合作?"]
+    },
+    en: {
+      name: "Xiao Ai",
+      placeholder: "Ask about Satsuma...",
+      greeting: "Hi 👋 I'm Xiao Ai, Satsuma Creative's AI assistant. Ask anything — no sign-up needed.",
+      chips: ["What do you do?", "Do you build LINE chatbots?", "How long does a website take?", "How do we get started?"]
+    },
+    ja: {
+      name: "小愛",
+      placeholder: "ご質問をどうぞ...",
+      greeting: "こんにちは、薩摩創意の AI アシスタント「小愛」です。ご質問をそのまま入力してください。お名前やご連絡先は後からで大丈夫です。",
+      chips: ["どんな会社ですか?", "LINEのAIチャットボットは作れますか?", "ホームページ制作の期間は?", "日本の代理店向けの開発はありますか?"],
+      partnerChips: ["どんな開発をお願いできますか?", "費用と納期は?", "契約と支払いの流れは?", "日本語で相談できますか?"]
+    }
   }
 }[EMBED_UIN] || null;
+const EMBED_QUERY = new URLSearchParams(EMBED_UIN ? window.location.search : "");
+let embedLang = EMBED_LANGS.includes(EMBED_QUERY.get("lang")) ? EMBED_QUERY.get("lang") : "zh";
+let embedLink = null; // 外層網站原本的訪客編號，交給客服端接續同一位訪客
+const embedUi = () => EMBED_UI[embedLang];
+const embedText = () => EMBED_CONFIG?.[embedLang] || null;
 
 const LEGACY_UIN_MAP = {
   "80001": "100",
@@ -949,6 +975,7 @@ async function apiFetch(path, options = {}) {
 
 function getDisplayNick(contact) {
   if (!contact) return "未知聯絡人";
+  if (EMBED_CONFIG && String(contact.uin) === EMBED_UIN) return embedText().name;
   const uinLbl = getUinLabel(contact.uin);
   const raw = sanitizeNick(contact.nick || contact.publicProfile?.nick || "");
   if (!raw || raw === uinLbl) {
@@ -2292,10 +2319,14 @@ function recentEmbedQuestions() {
   return (state.chats[EMBED_UIN] || []).filter((m) => m.dir === "out" && m.text).slice(-3).map((m) => m.text.slice(0, 500));
 }
 
+function embedMeta() {
+  return { lang: embedLang, ...(embedLink ? { link: embedLink } : {}) };
+}
+
 /** 讓客服端知道這個視窗還開著，才會把真人回覆補送過來 */
 function sendEmbedHello() {
   if (!embedOpen || document.hidden || !wsAuthed) return;
-  sendSealedPacket(EMBED_UIN, { kind: "embed-hello", body: {}, ephemeral: true }).catch(() => {});
+  sendSealedPacket(EMBED_UIN, { kind: "embed-hello", body: embedMeta(), ephemeral: true }).catch(() => {});
 }
 
 function onEmbedPresence() {
@@ -2317,13 +2348,14 @@ function armEmbedReplyTimer(text) {
 }
 
 function renderEmbedGreeting(timeline, showChips) {
-  if (!EMBED_CONFIG) return;
-  const row = buildMessageElement({ id: "embed-greeting", dir: "in", kind: "note", text: EMBED_CONFIG.greeting, ts: Date.now() }, EMBED_UIN);
+  const copy = embedText();
+  if (!copy) return;
+  const row = buildMessageElement({ id: "embed-greeting", dir: "in", kind: "note", text: copy.greeting, ts: Date.now() }, EMBED_UIN);
   row.querySelector(".msg-meta")?.remove();
   if (showChips) {
     const wrap = document.createElement("div");
     wrap.className = "action-chips";
-    for (const q of EMBED_CONFIG.chips) {
+    for (const q of (EMBED_QUERY.get("audience") === "partner" && copy.partnerChips) || copy.chips) {
       const chip = document.createElement("button");
       chip.type = "button";
       chip.className = "action-chip";
@@ -2336,26 +2368,70 @@ function renderEmbedGreeting(timeline, showChips) {
   timeline.appendChild(row);
 }
 
+/** 套用目前語言的固定文字；已經講過的對話不翻譯 */
+function applyEmbedLang() {
+  const ui = embedUi();
+  document.documentElement.lang = ui.html;
+  dom.composerInput.placeholder = embedText()?.placeholder || "";
+  dom.composerInput.setAttribute("aria-label", dom.composerInput.placeholder);
+  dom.btnSendNote.textContent = ui.send;
+  dom.btnSendNote.title = ui.send;
+  $("btn-embed-human").textContent = ui.human;
+  $("btn-embed-close").setAttribute("aria-label", ui.close);
+  for (const b of document.querySelectorAll("[data-embed-lang]")) {
+    b.setAttribute("aria-pressed", String(b.dataset.embedLang === embedLang));
+  }
+}
+
+function setEmbedLang(lang) {
+  if (!EMBED_LANGS.includes(lang) || lang === embedLang) return;
+  embedLang = lang;
+  applyEmbedLang();
+  renderChatHeader();
+  renderChatTimeline();
+  sendEmbedHello();
+}
+
+/** 外層網站交過來的舊對話：只在這個視窗還沒聊過時放進來 */
+async function importEmbedHistory(history) {
+  if (!Array.isArray(history) || !history.length || state.chats[EMBED_UIN]?.length) return;
+  state.chats[EMBED_UIN] = history.slice(-20).map((m, i) => ({
+    id: `host-${i}`,
+    dir: m?.role === "user" ? "out" : "in",
+    kind: "note",
+    text: String(m?.content || "").slice(0, 4000),
+    noTime: true,
+    locked: true
+  })).filter((m) => m.text);
+  await persistState();
+  renderChatTimeline();
+}
+
 async function startEmbedMode() {
-  if (EMBED_CONFIG) dom.composerInput.placeholder = EMBED_CONFIG.placeholder;
+  applyEmbedLang();
   dom.composerInput.maxLength = 500;
-  dom.btnSendNote.textContent = "送出";
+  for (const b of document.querySelectorAll("[data-embed-lang]")) {
+    b.addEventListener("click", () => {
+      setEmbedLang(b.dataset.embedLang);
+      postToEmbedHost("lang", { lang: embedLang });
+    });
+  }
 
   const humanBtn = $("btn-embed-human");
   let confirmTimer = null;
   const resetHuman = () => {
     clearTimeout(confirmTimer);
     confirmTimer = null;
-    humanBtn.textContent = "找真人";
+    humanBtn.textContent = embedUi().human;
   };
   humanBtn.addEventListener("click", () => {
     if (!confirmTimer) {
-      humanBtn.textContent = "確定轉真人?";
+      humanBtn.textContent = embedUi().confirm;
       confirmTimer = setTimeout(resetHuman, 4000);
       return;
     }
     resetHuman();
-    sendChatMessage("找真人", "note");
+    sendChatMessage(embedUi().humanText, "note");
   });
   $("btn-embed-close").addEventListener("click", () => postToEmbedHost("close"));
   window.addEventListener("keydown", (e) => {
@@ -2367,6 +2443,12 @@ async function startEmbedMode() {
     if (e.source !== window.parent || !allowed.includes(e.origin) || e.data?.type !== "tcq-host") return;
     if (e.data.event === "open") {
       embedOpen = true;
+      const link = e.data.link;
+      if (Number.isInteger(link?.id) && typeof link.token === "string") {
+        embedLink = { id: link.id, token: link.token.slice(0, 64), since: Number(link.since) || 0 };
+      }
+      setEmbedLang(e.data.lang);
+      importEmbedHistory(e.data.history);
       sendEmbedHello();
       dom.chatTimeline.scrollTop = dom.chatTimeline.scrollHeight;
     } else if (e.data.event === "close") {
@@ -2381,11 +2463,6 @@ async function startEmbedMode() {
   document.addEventListener("visibilitychange", sendEmbedHello);
 
   await enterInstantGuestMode(EMBED_UIN);
-  const peer = state.contacts[EMBED_UIN];
-  if (peer && EMBED_CONFIG && peer.nick !== EMBED_CONFIG.name) {
-    peer.nick = EMBED_CONFIG.name;
-    renderChatHeader();
-  }
   postToEmbedHost("loaded");
 }
 
@@ -3500,7 +3577,7 @@ function buildMessageElement(msg, peerUin = activePeerUin) {
   meta.className = "msg-meta";
   const timeEl = document.createElement("span");
   timeEl.className = "msg-time";
-  timeEl.textContent = formatTime(msg.ts);
+  timeEl.textContent = msg.noTime ? "" : formatTime(msg.ts);
   meta.appendChild(timeEl);
 
   if (msg.via === "p2p") {
@@ -3511,7 +3588,7 @@ function buildMessageElement(msg, peerUin = activePeerUin) {
 
   if (msg.dir === "out" && !(EMBED_UIN && !isDeliveryWarning(msg.delivery))) {
     const statusEl = document.createElement("span");
-    statusEl.textContent = deliveryLabel(msg.delivery);
+    statusEl.textContent = EMBED_UIN ? embedUi().unsent : deliveryLabel(msg.delivery);
     if (isDeliveryWarning(msg.delivery)) {
       statusEl.className = "delivery-warn";
     }
@@ -3619,7 +3696,7 @@ function renderPeerLiveTyping() {
     return;
   }
   const peer = state.contacts[activePeerUin];
-  dom.liveTypingLabel.textContent = EMBED_UIN ? `${getDisplayNick(peer)} 正在輸入` : `${getDisplayNick(peer)} 正在即時輸入`;
+  dom.liveTypingLabel.textContent = EMBED_UIN ? `${getDisplayNick(peer)} ${embedUi().typing}` : `${getDisplayNick(peer)} 正在即時輸入`;
   dom.liveTypingText.textContent = entry.preview;
   dom.liveTypingBar.classList.remove("hidden");
 }
@@ -3710,7 +3787,7 @@ async function sendChatMessage(rawText, kind = "note") {
     const packetId = randomId(10);
     const body = kind === "knock"
       ? { text: wireText }
-      : { text: wireText, replyTo: null, actions: [] };
+      : { text: wireText, replyTo: null, actions: [], ...(EMBED_UIN ? embedMeta() : {}) };
 
     const { ts, via } = await sendSealedPacket(targetPeer, {
       kind,
@@ -3757,7 +3834,7 @@ async function sendChatMessage(rawText, kind = "note") {
     if (EMBED_UIN) armEmbedReplyTimer(finalText);
     return true;
   } catch (err) {
-    showFeedback(dom.composerFeedback, err.message || "訊息送出失敗。", "error");
+    showFeedback(dom.composerFeedback, EMBED_UIN ? embedUi().failed : err.message || "訊息送出失敗。", "error");
     return false;
   }
 }

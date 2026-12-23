@@ -3788,7 +3788,10 @@ body:not(.is-embed) .embed-only {
 .is-embed .skip-link,
 .is-embed .toast-stack,
 .is-embed #btn-mobile-back,
+.is-embed label.sr-only,
+.is-embed .drawer-panel,
 .is-embed #chat-peer-uin,
+.is-embed .chat-peer-status,
 .is-embed #chat-transport-badge,
 .is-embed #btn-live-typing-toggle,
 .is-embed #btn-attach-file,
@@ -3824,6 +3827,28 @@ body:not(.is-embed) .embed-only {
   flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
+}
+
+.embed-langs {
+  display: flex;
+  gap: 10px;
+}
+
+.embed-langs button {
+  padding: 3px 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  opacity: 0.65;
+  cursor: pointer;
+}
+
+.embed-langs button[aria-pressed="true"] {
+  font-weight: 700;
+  opacity: 1;
 }
 
 .is-embed .chat-peer-left {
