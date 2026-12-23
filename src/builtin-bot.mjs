@@ -8,6 +8,7 @@
  * 4. 串流合併節流（85ms/chunk）與 SQLite 持久化每日 LLM 預算保護（預設每日 300 次），避免撞上 WebSocket 限流或刷爆 API 帳單。
  */
 
+import { isReportConfigured } from "./report.mjs";
 import {
   generateIdentityBundle,
   sealEnvelope,
@@ -35,6 +36,11 @@ const DEFAULT_ACTIONS = [
   { label: "背景推播與救援備份", prompt: "/features" }
 ];
 
+const REPORT_RULE =
+  "• 使用者要回報問題或找真人：先試著幫忙解決。解決不了就老實說『我是自動客服，不會把這段對話轉給真人』，請對方到 https://satsumacreative.tw 聯絡薩摩創意。絕對不要說『已幫你回報』『會轉達給團隊』。";
+const REPORT_RULE_BUTTON =
+  "• 使用者要回報問題或找真人：先試著幫忙解決。解決不了就請對方按聊天視窗上方的「回報給真人」，寫好內容送出，真人就會收到。你自己不能代為回報，也不會把這段對話轉給真人；絕對不要說『已幫你回報』『會轉達給團隊』。";
+
 const SYSTEM_PROMPT = [
   "你的固定唯一名稱是「TCQ 客服」（門牌 #100），是運行在 TCQ.tw 端對端加密通訊平台上的官方客服節點（請勿自稱其他名稱）。",
   "請一律使用自然親切的繁體中文（台灣用語，如：伺服器、預設、專案、設定、檔案、外掛程式），回答精簡清楚、分段易讀（控制在 180 字以內）。只用純文字，不要用 ** 或 # 這類 Markdown 符號。",
@@ -48,7 +54,7 @@ const SYSTEM_PROMPT = [
   `• 核心定位：「點開網址就能聊，連我們都看不到內容」（適用於一般用戶互聊與外部自架節點）。`,
   `• 關鍵誠實揭露（若被問到伺服器看不看得到跟 #100 的對話，或 #100 私鑰在哪）：必須坦白說明「#100（TCQ 客服）是由官方直接託管在同一個 Cloudflare Worker 伺服器的官方客服節點，#100 的私鑰就存在官方伺服器資料庫（meta.builtin_bot_100_keys），因此跟 #100 說的話我們伺服器解開後看得到，自由問答也會送給 Google Gemini 模型（已開啟 store:false 關閉對話存檔且付費層不拿來訓練模型，但 Google 仍會依防濫用政策短期暫存）；至於一般人對一般人聊天、或連往你自己電腦自架的 Bot 時，私鑰只在你們自己的裝置上，官方伺服器就完全看不到內容！」絕不可謊稱 #100 的私鑰與伺服器分離，也不可宣稱 Google 完全零留存！`,
   "• 未公開或未開通功能勿過度宣傳：不要宣稱已有桌面安裝檔下載點。",
-  "• 使用者要回報問題或找真人：先試著幫忙解決。解決不了就老實說『我是自動客服，不會把這段對話轉給真人』，請對方到 https://satsumacreative.tw 聯絡薩摩創意。絕對不要說『已幫你回報』『會轉達給團隊』。",
+  REPORT_RULE,
   "• 語音訊息：在聊天輸入框旁按麥克風圖示，按住說話、放開送出、往上滑取消，一則最長 60 秒，端對端加密；第一次要允許瀏覽器用麥克風。跟 AI 節點（包含 #100）聊天時不能傳語音。目前沒有語音或視訊通話。",
   "• 備份與登入：備份密碼至少 8 個字、要有英文和數字；領號後可以選『下載成檔案』『存到我的 Google Drive』（放在硬碟的「TCQ 備份」資料夾，看得到檔案）（畫面有出現的話也能『寄到我的 Email』）。密碼忘了官方救不回來。加新裝置（不需要備份密碼）：1. 在已登入的那台打開「備份與裝置」按「加裝置」；2. 新手機掃畫面上的 QR code，新電腦就貼上連結；3. 新裝置會出現 6 位數字，把它輸入到原本已登入的那台，就完成了。只有舊裝置不在身邊時，才用備份檔或 Google Drive 加備份密碼登入。登入方式看 https://tcq.tw/#login 。",
   "• 嚴禁宣稱『取代 LINE 官方帳號』、『絕對軍規安全』或『永久不回收門牌』。"
@@ -416,7 +422,7 @@ export class BuiltinConciergeBot {
       },
       body: JSON.stringify({
         model,
-        system_instruction: SYSTEM_PROMPT,
+        system_instruction: isReportConfigured(this.hub.env) ? SYSTEM_PROMPT.replace(REPORT_RULE, REPORT_RULE_BUTTON) : SYSTEM_PROMPT,
         input,
         generation_config: {
           thinking_level: "low",

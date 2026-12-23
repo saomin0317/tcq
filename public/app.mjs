@@ -414,6 +414,7 @@ const dom = {
   chatTransportBadge: $("chat-transport-badge"),
   chatPeerStatusText: $("chat-peer-status-text"),
   btnLiveTypingToggle: $("btn-live-typing-toggle"),
+  btnReport: $("btn-report"),
   chatTierSelect: $("chat-tier-select"),
   btnGiftInvite: $("btn-gift-invite"),
   btnBlockContact: $("btn-block-contact"),
@@ -1412,6 +1413,7 @@ function openPrivacyPolicyDrawer() {
       <div class="kv-line"><span class="kv-key">離線密封信箱</span><span class="kv-val">僅限正式號碼互傳，密文最長暫放 24 小時、收訖即刪</span></div>
       <div class="kv-line"><span class="kv-key">背景推播端點（選用）</span><span class="kv-val">開啟推播時儲存瀏覽器隨機推播網址以發送 0-byte 空訊號；關閉或失效（410）即刪</span></div>
       <div class="kv-line"><span class="kv-key">防灌號與訪客防洗版</span><span class="kv-val">不存明文 IP；加鹽網段雜湊於領號留 24 小時、訪客連線與寄信計次留 1～24 小時後排程自動清除</span></div>
+      <div class="kv-line"><span class="kv-key">回報給真人（選用）</span><span class="kv-val">只有你按下送出時，才把表單裡的文字傳到管理者的 Telegram；我們的資料庫不存內容，只留 24 小時的次數紀錄防洗版</span></div>
       <div class="kv-line"><span class="kv-key">首頁人次</span><span class="kv-val">首頁、說明頁與「領號成功」各記一次給 Google Analytics（來源網站、瀏覽器），不含號碼；Google 會看到 IP，用來換算大概地區。關掉分頁編號就作廢。聊天畫面與號碼頁不記，也不載入 Google 的統計程式。瀏覽器開了「不要追蹤」就完全不送</span></div>
     `;
 
@@ -1460,6 +1462,47 @@ function openTermsDisclaimerDrawer() {
     `;
 
     body.append(sec1, sec2, sec3, sec4);
+  });
+}
+
+/** 對話不會自動轉出去：先帶入使用者自己剛才說的話，由他改好、按送出才傳 */
+function openReportDrawer() {
+  const mine = (state.chats["100"] || [])
+    .filter((m) => m.dir === "out" && typeof m.text === "string" && m.text.trim() && !m.text.startsWith("/"))
+    .slice(-3)
+    .map((m) => m.text.trim())
+    .join("\n")
+    .slice(0, 1500);
+  openDrawer("回報給真人", (body) => {
+    const form = document.createElement("form");
+    form.className = "drawer-section report-form";
+    form.innerHTML = `
+      <label class="field-label" for="report-text">遇到什麼問題？</label>
+      <textarea id="report-text" class="input" rows="7" maxlength="1500" required></textarea>
+      <label class="field-label" for="report-contact">怎麼聯絡你（可不填）</label>
+      <input id="report-contact" class="input" maxlength="100" autocomplete="off" placeholder="Email 或 TCQ 號碼">
+      <p class="field-hint">只會送出這兩格的內容，不會附上對話。</p>
+      <div class="inline-feedback hidden" role="status"></div>
+      <button type="submit" class="btn btn-primary">送出</button>
+    `;
+    const [text, contact] = [form.querySelector("#report-text"), form.querySelector("#report-contact")];
+    const [feedback, submit] = [form.querySelector(".inline-feedback"), form.querySelector("button")];
+    text.value = mine;
+    if (!state.identity?.isGuest) contact.value = getUinLabel(state.identity.id);
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      submit.disabled = true;
+      submit.textContent = "送出中...";
+      try {
+        await apiFetch("/api/report", { method: "POST", body: { text: text.value, contact: contact.value } });
+        form.innerHTML = `<p><strong>送出了。</strong></p><p class="field-hint">${contact.value.trim() ? "看過之後，會用你留的方式聯絡你。" : "你沒留聯絡方式，我們看得到內容，但沒辦法回覆你。"}</p>`;
+      } catch (err) {
+        showFeedback(feedback, err.message, "error");
+        submit.disabled = false;
+        submit.textContent = "送出";
+      }
+    });
+    body.appendChild(form);
   });
 }
 
@@ -3328,6 +3371,16 @@ function renderChatHeader() {
   const liveOn = Boolean(liveTypingEnabled.get(activePeerUin));
   dom.btnLiveTypingToggle.classList.toggle("on", liveOn);
   dom.btnLiveTypingToggle.setAttribute("aria-pressed", String(liveOn));
+
+  const canReport = activePeerUin === "100" && !EMBED_UIN;
+  dom.btnReport.classList.toggle("hidden", !(canReport && serverInfo?.reportEnabled));
+  if (canReport && !serverInfo) {
+    // 直接從 /100 進來的人沒經過首頁，還沒問過伺服器有沒有開放回報
+    apiFetch("/api/info").then((info) => {
+      serverInfo = info;
+      if (info.reportEnabled) renderChatHeader();
+    }).catch(() => {});
+  }
 
   const isGuest = Boolean(state.identity?.isGuest);
   dom.chatTierSelect.value = peer.tier || "other";
@@ -9549,6 +9602,7 @@ function bindGlobalEvents() {
     }
   });
 
+  dom.btnReport.addEventListener("click", openReportDrawer);
   dom.btnLiveTypingToggle.addEventListener("click", () => {
     if (!activePeerUin) return;
     const next = !liveTypingEnabled.get(activePeerUin);

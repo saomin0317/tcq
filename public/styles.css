@@ -4562,3 +4562,12 @@ body:not(.is-embed) .embed-only {
   font-size: 16px;
 }
 
+
+.report-form textarea,
+.report-form input {
+  width: 100%;
+}
+
+.report-form textarea {
+  resize: vertical;
+}
