@@ -34,7 +34,7 @@ All modules (`src/worker.mjs`, `public/*`, `bot/*`, `tests/*`) adhere to this co
 
 All endpoints return JSON `{ ok: true, ... }` or `{ ok: false, error: "繁體中文錯誤說明" }` with full security headers (`Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`).
 
-- **`GET /api/info`**: Returns `{ ok, service: "TCQ Encrypted Relay", version: "0.11.1", registeredCount, onlineCount, openRegistration, requireInvite, uinRange, availableUinCount, turnstileSiteKey, googleDriveClientId, vapidPublicKey, emailVaultEnabled, builtinBot100Active, bootstrapAvailable }`.
+- **`GET /api/info`**: Returns `{ ok, service: "TCQ Encrypted Relay", version: "0.11.2", registeredCount, onlineCount, openRegistration, requireInvite, uinRange, availableUinCount, turnstileSiteKey, googleDriveClientId, vapidPublicKey, emailVaultEnabled, builtinBot100Active, bootstrapAvailable }`.
 - **`GET /api/reg-challenge`** (optional `?invite=1`): Returns `{ ok, challenge, difficulty: 18, expiresAt, requireInvite, turnstileSiteKey }`.
 - **`GET /api/suggest-uin`** & **`GET /api/check-uin/:uin`**: Suggests or validates an available `100`–`999` UIN.
 - **`POST /api/bootstrap`**: Requires `X-Admin-Token` matching `env.ADMIN_BOOTSTRAP_TOKEN`.

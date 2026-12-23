@@ -237,7 +237,8 @@ async function main() {
     const ogHtml = await (await fetchRaw(`/${alice.uin}`)).text();
     const titleMatches = ogHtml.match(/<title>/g) || [];
     assert.equal(titleMatches.length, 1, `<title> 應只出現 1 次，實際 ${titleMatches.length} 次`);
-    assert.ok(ogHtml.length < 45000, "HTML 不應因 $' 展開而膨脹");
+    const homeHtml = await (await fetchRaw("/")).text();
+    assert.ok(ogHtml.length < homeHtml.length + 1000, `HTML 不應因 $' 展開而膨脹（首頁 ${homeHtml.length}，門牌頁 ${ogHtml.length}）`);
     return "<title> 僅 1 次無膨脹，且 profile 簽章重放攔截通過";
   });
 

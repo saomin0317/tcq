@@ -17,7 +17,7 @@
     "directory": "./public",
     "binding": "ASSETS",
     // 這幾頁先過 worker，www.tcq.tw 才會轉到 tcq.tw
-    "run_worker_first": ["/", "/sdk/"]
+    "run_worker_first": ["/", "/sdk/", "/chat-without-adding-friends/"]
   },
   "durable_objects": {
     "bindings": [

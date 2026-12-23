@@ -1,14 +1,14 @@
 /**
  * TCQ — 人次統計（Google Analytics 4）
  * 不載入 Google 的程式碼：它若在這個網頁裡執行，就讀得到對話和鑰匙。
- * 只由我們自己送出首頁、SDK 頁、領號成功三種紀錄；聊天畫面和號碼頁不送，也不帶號碼。
+ * 只由我們自己送出首頁、說明頁、領號成功三種紀錄；聊天畫面和號碼頁不送，也不帶號碼。
  * 編號只活在這個分頁，關掉就沒了，所以認不出同一個人下次再來。
  */
 
 const GA_ID = "G-W2RR0E45VT";
 const ENDPOINT = "https://www.google-analytics.com/g/collect";
 const KEY = "tcq-stats";
-const PAGES = { "/": "TCQ 首頁", "/sdk/": "TCQ Bot SDK" };
+const PAGES = { "/": "TCQ 首頁", "/sdk/": "TCQ Bot SDK", "/chat-without-adding-friends/": "不用加好友就能聊天的方法" };
 
 const off = location.hostname !== "tcq.tw" || navigator.globalPrivacyControl || navigator.doNotTrack === "1";
 const sent = new Set();

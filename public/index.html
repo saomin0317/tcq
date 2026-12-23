@@ -127,6 +127,7 @@
         <a href="#tech">技術與原始碼</a>
         <a href="#login" class="d-nav-keep">登入</a>
         <a href="#get" class="d-nav-keep">領號碼</a>
+        <button type="button" class="d-btn d-back-chat" data-back-to-chat>回到聊天</button>
       </nav>
     </header>
 
@@ -134,6 +135,13 @@
       <div class="d-wrap">
         <div id="gate-global-feedback" class="inline-feedback hidden" role="status" style="margin-bottom:16px;"></div>
       </div>
+
+      <section class="d-wrap d-news" aria-label="公告">
+        <h2>公告</h2>
+        <ul>
+          <li><time datetime="2026-12-24">12/24</time>開始測試中</li>
+        </ul>
+      </section>
 
       <section class="d-wrap d-hero" aria-label="主要介紹">
         <div>
@@ -188,7 +196,7 @@
             <tr><th scope="row">你有幾台裝置</th><td class="d-ans d-warn">看得到數量</td><td>每台一組隨機代號，用來同步對話，不含機型。14 天沒上線就刪。</td></tr>
             <tr><th scope="row">背景推播網址（選用）</th><td class="d-ans d-warn">開啟推播時留存</td><td>儲存瀏覽器隨機推播閘道網址以發送零內容喚醒訊號；關閉推播或失效即刪。</td></tr>
             <tr><th scope="row">防灌號與訪客防洗版代碼</th><td class="d-ans d-warn">留 1～24 小時</td><td>不存明文 IP；領號網段打亂代碼留 24 小時、臨時訪客防洗版紀錄留 1 小時，到期排程自動清除。</td></tr>
-            <tr><th scope="row">有多少人來看首頁</th><td class="d-ans d-warn">看得到人次</td><td>首頁、SDK 頁和「領號成功」會各記一次給 Google Analytics，內容是你從哪個網站來、用什麼瀏覽器，不含號碼；Google 會看到你的 IP，用來換算大概地區。聊天畫面和別人的號碼頁都不記。</td></tr>
+            <tr><th scope="row">有多少人來看首頁</th><td class="d-ans d-warn">看得到人次</td><td>首頁、說明頁和「領號成功」會各記一次給 Google Analytics，內容是你從哪個網站來、用什麼瀏覽器，不含號碼；Google 會看到你的 IP，用來換算大概地區。聊天畫面和別人的號碼頁都不記。</td></tr>
           </tbody>
         </table>
         <p class="d-after">例外誠實說明：與官方客服 <strong>#100（TCQ 客服）</strong>對話時，因 #100 由我們直接託管於同台雲端伺服器（私鑰存於官方資料庫）並串接 Google Gemini 模型（已關閉對話存檔且不拿來訓練模型；Google 仍會依防濫用政策短期暫存），因此傳給 #100 的提問我們與模型商看得到；若對方是他人自架的 AI Bot，則是架設該 Bot 的主人與其選用的模型公司看得到。</p>
@@ -257,6 +265,7 @@
           <div><dt>換手機或清掉瀏覽器怎麼辦？</dt><dd>舊的那台還在，就在「備份與裝置」按「加裝置」：新手機掃 QR code，新電腦貼連結，再輸入 6 位數字確認。舊的那台不在了，有開 Google Drive 備份就連 Google 加密碼登入，不然就用備份檔加密碼。<a href="#login">看登入方式</a>。密碼弄丟我們救不回來。</dd></div>
           <div><dt>對方不在線怎麼辦？</dt><dd>兩邊都有號碼，訊息會幫你留 24 小時。對方只是訪客的話，要同時在線才收得到。</dd></div>
           <div><dt>沒有號碼可以聊嗎？</dt><dd>可以，點開別人的網址就是訪客。訪客沒有好友名單和通知，關掉分頁對話就沒了。聊到一半想留下來，按上方「領號碼，保留對話」，剛才的對話會保留。</dd></div>
+          <div><dt>不加好友要怎麼聊天？</dt><dd>把你的網址貼給對方，他點開就能聊。LINE、Telegram、Signal 也各有做法，整理在<a href="/chat-without-adding-friends/">不用加好友就能聊天的方法</a>。</dd></div>
           <div><dt>聊天時有哪些功能？</dt><dd>「傳紙條」不出聲，「敲門」會響。打開「即時逐字」，對方看得到你正在打的字。不想再收到某個號碼的訊息，按「封鎖」就好。</dd></div>
           <div><dt>可以傳語音嗎？</dt><dd>可以。按麥克風圖示切到語音，按住說話、放開送出，往上滑取消，一則最長 60 秒。語音跟文字一樣，送出前就加密。</dd></div>
           <div><dt>有群組或語音通話嗎？</dt><dd>目前沒有語音和視訊通話。一般號碼只有一對一；要多人一起聊，得自己架一個多頻道工作區。</dd></div>

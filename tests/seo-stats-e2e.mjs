@@ -19,7 +19,7 @@ async function main() {
     const res = await fetch(BASE + path);
     return { res, html: await res.text() };
   };
-  for (const [path, url] of [["/", "https://tcq.tw/"], ["/sdk/", "https://tcq.tw/sdk/"]]) {
+  for (const [path, url] of [["/", "https://tcq.tw/"], ["/sdk/", "https://tcq.tw/sdk/"], ["/chat-without-adding-friends/", "https://tcq.tw/chat-without-adding-friends/"]]) {
     const { res, html } = await get(path);
     assert.equal(res.headers.get("x-robots-tag"), null);
     assert.ok(res.headers.get("content-security-policy")?.includes("frame-ancestors 'none'"));
@@ -85,7 +85,8 @@ async function main() {
     await open("/", { dnt: true });
     assert.equal(hits.length, 0, "號碼頁、客服視窗、不要追蹤都不能送");
     await open("/sdk/");
-    assert.deepEqual(hits.map((h) => h.get("dl")), ["https://tcq.tw/sdk/"]);
+    await open("/chat-without-adding-friends/");
+    assert.deepEqual(hits.map((h) => h.get("dl")), ["https://tcq.tw/sdk/", "https://tcq.tw/chat-without-adding-friends/"]);
     assert.deepEqual(problems, []);
     pass("S-3. 號碼頁、客服視窗、開了不要追蹤都不送，也沒載入 Google 程式");
     console.log("\n✅ 收錄與統計全部通過\n");
