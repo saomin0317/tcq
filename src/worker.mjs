@@ -95,6 +95,21 @@ const SECURITY_HEADERS = {
   ].join("; ")
 };
 
+// 允許被指定網站嵌入的客服小視窗：/embed/<門牌>。其他頁面一律禁止嵌入
+const EMBED_HOSTS = {
+  "101": ["https://satsumacreative.tw"]
+};
+
+function withEmbedHeaders(response, ancestors) {
+  const res = withSecurityHeaders(response);
+  res.headers.delete("X-Frame-Options");
+  res.headers.set(
+    "Content-Security-Policy",
+    SECURITY_HEADERS["Content-Security-Policy"].replace("frame-ancestors 'none'", `frame-ancestors ${ancestors.join(" ")}`)
+  );
+  return res;
+}
+
 function withSecurityHeaders(response) {
   const headers = new Headers(response.headers);
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
@@ -1127,7 +1142,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.8.0",
+        version: "0.8.1",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,
@@ -2851,6 +2866,22 @@ export default {
       const id = env.TCQ_HUB.idFromName("TCQ_GLOBAL_V1");
       const stub = env.TCQ_HUB.get(id);
       return stub.fetch(request);
+    }
+
+    const embedMatch = path.match(/^\/embed\/(\d{1,9})$/);
+    if (embedMatch && request.method === "GET") {
+      const hosts = Object.hasOwn(EMBED_HOSTS, embedMatch[1]) ? EMBED_HOSTS[embedMatch[1]] : null;
+      if (!hosts) return withSecurityHeaders(new Response("Not found", { status: 404 }));
+      // EMBED_TEST_ORIGIN 只在本機測試用 --var 帶入，正式站不設
+      const ancestors = env.EMBED_TEST_ORIGIN ? [...hosts, env.EMBED_TEST_ORIGIN] : hosts;
+      const page = await env.ASSETS.fetch(new Request(new URL("/index.html", request.url)));
+      const html = (await page.text())
+        .replace("<body>", '<body class="is-embed">')
+        .replace("</head>", `<meta name="robots" content="noindex"><meta name="tcq-embed-hosts" content="${ancestors.join(" ")}"></head>`);
+      return withEmbedHeaders(
+        new Response(html, { status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" } }),
+        ancestors
+      );
     }
 
     const uinMatch = path.match(/^\/(\d{1,9})\/?$/);

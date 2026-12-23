@@ -86,6 +86,20 @@ const SYNC_CHANNEL_NAME = "tcq_state_sync_v1";
 const TAB_ID = randomId(8);
 const syncChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel(SYNC_CHANNEL_NAME) : null;
 
+/* 嵌入模式：/embed/<門牌>，放在合作網站的 iframe 裡當客服視窗。
+   只用獨立的訪客身分，不讀取也不寫入這台裝置上的正式門牌。 */
+const EMBED_UIN = window.location.pathname.match(/^\/embed\/(\d{1,9})$/)?.[1] || null;
+const EMBED_GUEST_KEY = "tcq_embed_guest_v1";
+const EMBED_REPLY_TIMEOUT_MS = 75 * 1000;
+const EMBED_CONFIG = {
+  "101": {
+    name: "小愛",
+    placeholder: "問薩摩的事...",
+    greeting: "Hi 👋 我是小愛,薩摩家的 AI 客服。想問什麼直接打,不用先留資料。",
+    chips: ["你們做什麼?", "LINE AI 客服多少錢?", "做一個網站要多久?", "怎麼開始合作?"]
+  }
+}[EMBED_UIN] || null;
+
 const LEGACY_UIN_MAP = {
   "80001": "100",
   "10001": "101",
@@ -573,7 +587,8 @@ async function persistState({ broadcast = true, mergeDisk = true, skipCloudPush 
   if (!state.identity) return false;
   if (state.identity.isGuest) {
     try {
-      sessionStorage.setItem(SS_GUEST_KEY, JSON.stringify(state));
+      if (EMBED_UIN) localStorage.setItem(EMBED_GUEST_KEY, JSON.stringify(state));
+      else sessionStorage.setItem(SS_GUEST_KEY, JSON.stringify(state));
       return true;
     } catch {
       return false;
@@ -1415,7 +1430,7 @@ async function boot() {
   window.addEventListener("keydown", onFirstGesture, { passive: true });
 
   // Register Service Worker & handle background wake message
-  if ("serviceWorker" in navigator) {
+  if ("serviceWorker" in navigator && !EMBED_UIN) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
     navigator.serviceWorker.addEventListener("message", (ev) => {
       if (ev.data?.type === "tcq-push-wake" && (!ws || ws.readyState !== WebSocket.OPEN)) {
@@ -1436,6 +1451,11 @@ async function boot() {
   });
 
   bindGlobalEvents();
+
+  if (EMBED_UIN) {
+    await startEmbedMode();
+    return;
+  }
 
   // 掃碼加裝置：公鑰在 # 之後，取出後立刻清掉網址
   const linkHostPub = /^\/link\/?$/.test(window.location.pathname) ? parseLinkText(window.location.hash) : null;
@@ -1697,6 +1717,10 @@ function normalizeLoadedState(raw) {
    ========================================================================== */
 
 function showGateView(initialError = "") {
+  if (EMBED_UIN) {
+    postToEmbedHost("failed");
+    return;
+  }
   disconnectWebSocket();
   closeAllP2P();
   activePeerUin = null;
@@ -2248,6 +2272,123 @@ async function handleRestoreSubmit(e) {
    Instant Guest Mode (/<uin>)
    ========================================================================== */
 
+function postToEmbedHost(event, data = {}) {
+  if (window.parent === window) return;
+  const hosts = (document.querySelector('meta[name="tcq-embed-hosts"]')?.content || "").split(" ").filter(Boolean);
+  for (const origin of hosts) {
+    try {
+      window.parent.postMessage({ type: "tcq-embed", uin: EMBED_UIN, event, ...data }, origin);
+    } catch {
+      // 不是這個來源就略過
+    }
+  }
+}
+
+let embedOpen = false;
+let embedReplyTimer = null;
+let embedPendingText = "";
+
+function recentEmbedQuestions() {
+  return (state.chats[EMBED_UIN] || []).filter((m) => m.dir === "out" && m.text).slice(-3).map((m) => m.text.slice(0, 500));
+}
+
+/** 讓客服端知道這個視窗還開著，才會把真人回覆補送過來 */
+function sendEmbedHello() {
+  if (!embedOpen || document.hidden || !wsAuthed) return;
+  sendSealedPacket(EMBED_UIN, { kind: "embed-hello", body: {}, ephemeral: true }).catch(() => {});
+}
+
+function onEmbedPresence() {
+  const online = isPeerOnline(EMBED_UIN);
+  postToEmbedHost(online ? "ready" : "offline");
+  if (online) sendEmbedHello();
+}
+
+function clearEmbedReplyTimer() {
+  clearTimeout(embedReplyTimer);
+  embedReplyTimer = null;
+}
+
+/** 太久沒有回音就請外層網站換備用客服，並把沒回到的問題帶過去 */
+function armEmbedReplyTimer(text) {
+  clearEmbedReplyTimer();
+  embedPendingText = text;
+  embedReplyTimer = setTimeout(() => postToEmbedHost("stalled", { text }), EMBED_REPLY_TIMEOUT_MS);
+}
+
+function renderEmbedGreeting(timeline, showChips) {
+  if (!EMBED_CONFIG) return;
+  const row = buildMessageElement({ id: "embed-greeting", dir: "in", kind: "note", text: EMBED_CONFIG.greeting, ts: Date.now() }, EMBED_UIN);
+  row.querySelector(".msg-meta")?.remove();
+  if (showChips) {
+    const wrap = document.createElement("div");
+    wrap.className = "action-chips";
+    for (const q of EMBED_CONFIG.chips) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "action-chip";
+      chip.textContent = q;
+      chip.addEventListener("click", () => sendChatMessage(q, "note"));
+      wrap.appendChild(chip);
+    }
+    row.appendChild(wrap);
+  }
+  timeline.appendChild(row);
+}
+
+async function startEmbedMode() {
+  if (EMBED_CONFIG) dom.composerInput.placeholder = EMBED_CONFIG.placeholder;
+  dom.composerInput.maxLength = 500;
+  dom.btnSendNote.textContent = "送出";
+
+  const humanBtn = $("btn-embed-human");
+  let confirmTimer = null;
+  const resetHuman = () => {
+    clearTimeout(confirmTimer);
+    confirmTimer = null;
+    humanBtn.textContent = "找真人";
+  };
+  humanBtn.addEventListener("click", () => {
+    if (!confirmTimer) {
+      humanBtn.textContent = "確定轉真人?";
+      confirmTimer = setTimeout(resetHuman, 4000);
+      return;
+    }
+    resetHuman();
+    sendChatMessage("找真人", "note");
+  });
+  $("btn-embed-close").addEventListener("click", () => postToEmbedHost("close"));
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") postToEmbedHost("close");
+  });
+
+  const allowed = (document.querySelector('meta[name="tcq-embed-hosts"]')?.content || "").split(" ");
+  window.addEventListener("message", (e) => {
+    if (e.source !== window.parent || !allowed.includes(e.origin) || e.data?.type !== "tcq-host") return;
+    if (e.data.event === "open") {
+      embedOpen = true;
+      sendEmbedHello();
+      dom.chatTimeline.scrollTop = dom.chatTimeline.scrollHeight;
+    } else if (e.data.event === "close") {
+      embedOpen = false;
+    } else if (e.data.event === "fill") {
+      dom.composerInput.value = String(e.data.text || "").slice(0, 500);
+      autoResizeTextarea();
+      dom.composerInput.focus();
+    }
+  });
+  setInterval(sendEmbedHello, 30 * 1000);
+  document.addEventListener("visibilitychange", sendEmbedHello);
+
+  await enterInstantGuestMode(EMBED_UIN);
+  const peer = state.contacts[EMBED_UIN];
+  if (peer && EMBED_CONFIG && peer.nick !== EMBED_CONFIG.name) {
+    peer.nick = EMBED_CONFIG.name;
+    renderChatHeader();
+  }
+  postToEmbedHost("loaded");
+}
+
 async function enterInstantGuestMode(targetUin) {
   const rawUin = String(targetUin || "").trim();
   const cleanUin = LEGACY_UIN_MAP[rawUin] || rawUin;
@@ -2268,7 +2409,7 @@ async function enterInstantGuestMode(targetUin) {
   // Reuse active guest session for this targetUin ONLY if guest ID matches deterministic hash (Fix #7)
   let restoredGuest = null;
   try {
-    const raw = sessionStorage.getItem(SS_GUEST_KEY);
+    const raw = EMBED_UIN ? localStorage.getItem(EMBED_GUEST_KEY) : sessionStorage.getItem(SS_GUEST_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed?.identity?.isGuest && parsed.identity.targetUin === cleanUin && parsed.identity.signPub) {
@@ -3176,7 +3317,8 @@ function renderChatTimeline() {
       ? `與 ${getDisplayNick(peer)}（${getUinLabel(peer.uin)}）的對話內容經 X25519 + AES-256-GCM 端對端加密與 Ed25519 收件綁定驗章。臨時訪客訊息僅於對方在線時即時轉發，不在線時不會保留；若需離線信箱留言，請點選上方按鈕免費領取正式門牌。`
       : `與 ${getDisplayNick(peer)}（${getUinLabel(peer.uin)}）的對話內容經 X25519 + AES-256-GCM 端對端加密與 Ed25519 收件綁定驗章；私鑰僅存雙方裝置，伺服器無法解密內容，亦不儲存對話紀錄與聯絡人清單。`;
   }
-  timeline.appendChild(secNote);
+  if (EMBED_UIN) renderEmbedGreeting(timeline, messages.length === 0);
+  else timeline.appendChild(secNote);
 
   for (const msg of messages) {
     timeline.appendChild(buildMessageElement(msg, activePeerUin));
@@ -3342,6 +3484,10 @@ function buildMessageElement(msg, peerUin = activePeerUin) {
       chip.className = "action-chip";
       chip.textContent = act.label;
       chip.addEventListener("click", () => {
+        if (EMBED_UIN && act.prompt === "/form") {
+          postToEmbedHost("form", { messages: recentEmbedQuestions() });
+          return;
+        }
         sendChatMessage(act.prompt, "note");
       });
       chipsWrap.appendChild(chip);
@@ -3363,7 +3509,7 @@ function buildMessageElement(msg, peerUin = activePeerUin) {
     meta.appendChild(p2pTag);
   }
 
-  if (msg.dir === "out") {
+  if (msg.dir === "out" && !(EMBED_UIN && !isDeliveryWarning(msg.delivery))) {
     const statusEl = document.createElement("span");
     statusEl.textContent = deliveryLabel(msg.delivery);
     if (isDeliveryWarning(msg.delivery)) {
@@ -3473,7 +3619,7 @@ function renderPeerLiveTyping() {
     return;
   }
   const peer = state.contacts[activePeerUin];
-  dom.liveTypingLabel.textContent = `${getDisplayNick(peer)} 正在即時輸入`;
+  dom.liveTypingLabel.textContent = EMBED_UIN ? `${getDisplayNick(peer)} 正在輸入` : `${getDisplayNick(peer)} 正在即時輸入`;
   dom.liveTypingText.textContent = entry.preview;
   dom.liveTypingBar.classList.remove("hidden");
 }
@@ -3608,6 +3754,7 @@ async function sendChatMessage(rawText, kind = "note") {
     } else {
       playNoteTick();
     }
+    if (EMBED_UIN) armEmbedReplyTimer(finalText);
     return true;
   } catch (err) {
     showFeedback(dom.composerFeedback, err.message || "訊息送出失敗。", "error");
@@ -4185,6 +4332,7 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
     }
 
     case "note": {
+      if (EMBED_UIN) clearEmbedReplyTimer();
       const accepted = appendOrUpdateMessage(from, {
         id: inner.id,
         dir: "in",
@@ -4244,6 +4392,8 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
     }
 
     case "typing": {
+      // 還在輸入代表對方活著，逾時重新起算；真正收到回覆才停
+      if (EMBED_UIN && embedReplyTimer) armEmbedReplyTimer(embedPendingText);
       const active = Boolean(body.active && body.preview);
       const existing = peerTypingMap.get(from);
       if (existing?.timer) clearTimeout(existing.timer);
@@ -5846,6 +5996,7 @@ function connectWebSocket() {
         hasReceivedInitialPresence = true;
         renderRoster();
         if (activePeerUin) renderChatHeader();
+        if (EMBED_UIN) onEmbedPresence();
 
         if (msg.type === "auth-ok") {
           flushPendingContactHellos();
@@ -5902,6 +6053,7 @@ function connectWebSocket() {
         }
 
         renderRoster();
+        if (EMBED_UIN) onEmbedPresence();
         if (activePeerUin === uin) {
           renderChatHeader();
           if (nextOnline && isTrustedForP2P(uin) && state.identity.id < uin) {
@@ -9207,7 +9359,7 @@ function bindGlobalEvents() {
       e.preventDefault();
       const val = dom.composerInput.value;
       const ok = await sendChatMessage(val, "note");
-      if (ok) {
+      if (ok && dom.composerInput.value === val) {
         dom.composerInput.value = "";
         autoResizeTextarea();
       }
@@ -9238,7 +9390,7 @@ function bindGlobalEvents() {
   dom.btnSendNote.addEventListener("click", async () => {
     const val = dom.composerInput.value;
     const ok = await sendChatMessage(val, "note");
-    if (ok) {
+    if (ok && dom.composerInput.value === val) {
       dom.composerInput.value = "";
       autoResizeTextarea();
     }
@@ -9247,7 +9399,7 @@ function bindGlobalEvents() {
   dom.btnSendKnock.addEventListener("click", async () => {
     const val = dom.composerInput.value;
     const ok = await sendChatMessage(val, "knock");
-    if (ok) {
+    if (ok && dom.composerInput.value === val) {
       dom.composerInput.value = "";
       autoResizeTextarea();
     }

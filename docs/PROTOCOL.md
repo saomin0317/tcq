@@ -34,7 +34,7 @@ All modules (`src/worker.mjs`, `public/*`, `bot/*`, `tests/*`) adhere to this co
 
 All endpoints return JSON `{ ok: true, ... }` or `{ ok: false, error: "繁體中文錯誤說明" }` with full security headers (`Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`).
 
-- **`GET /api/info`**: Returns `{ ok, service: "TCQ Encrypted Relay", version: "0.8.0", registeredCount, onlineCount, openRegistration, requireInvite, uinRange, availableUinCount, turnstileSiteKey, googleDriveClientId, vapidPublicKey, emailVaultEnabled, builtinBot100Active, bootstrapAvailable }`.
+- **`GET /api/info`**: Returns `{ ok, service: "TCQ Encrypted Relay", version: "0.8.1", registeredCount, onlineCount, openRegistration, requireInvite, uinRange, availableUinCount, turnstileSiteKey, googleDriveClientId, vapidPublicKey, emailVaultEnabled, builtinBot100Active, bootstrapAvailable }`.
 - **`GET /api/reg-challenge`** (optional `?invite=1`): Returns `{ ok, challenge, difficulty: 18, expiresAt, requireInvite, turnstileSiteKey }`.
 - **`GET /api/suggest-uin`** & **`GET /api/check-uin/:uin`**: Suggests or validates an available `100`–`999` UIN.
 - **`POST /api/bootstrap`**: Requires `X-Admin-Token` matching `env.ADMIN_BOOTSTRAP_TOKEN`.
@@ -91,3 +91,11 @@ All endpoints return JSON `{ ok: true, ... }` or `{ ok: false, error: "繁體中
 4. The user types the code shown on the new device into the existing device (3 attempts). Only on a match does the existing device send the account, chunked as AES-256-GCM with `seq/total` as AAD. If its private keys are non-extractable it first performs a normal `/api/rotate-keys`.
 
 **Sync** packets are `kind: "self-sync"`, sealed to the account's own `encPub`, signed by its own `signPub` and relayed with `to === own uin`; the server delivers them only to that UIN's other devices. Ops: `msg`, `msgs`, `read`, `block`, `unblock`, `sync-req` (last 14 days, live devices only), `new-keys` (sent to live devices right before a link-triggered rotation). After any rotation, device sockets still authenticated with the old key are closed with `4010`.
+
+---
+
+## 7. Embedded Support Window
+
+`GET /embed/<uin>` serves the client in a compact chat-only layout for use inside a partner site's `<iframe>`. Only UINs listed in `EMBED_HOSTS` (`src/worker.mjs`) are served, and only that entry's origins are allowed by `frame-ancestors`; every other page keeps `frame-ancestors 'none'`. The page always runs as a temporary guest (kept in that frame's `localStorage`) and never reads the citizen identity on the device.
+
+`postMessage` events, restricted to the allowed origins: frame → host `{ type: "tcq-embed", event }` with `loaded`, `ready`, `offline`, `failed`, `stalled` (no reply for 75 s, includes `text`), `form`, `close`; host → frame `{ type: "tcq-host", event }` with `open`, `close`, `fill`. While open, the frame sends the bot an ephemeral `embed-hello` packet every 30 s.

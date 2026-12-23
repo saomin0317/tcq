@@ -3773,6 +3773,85 @@ html {
   border: 1px solid var(--border-strong);
 }
 
+/* ==========================================================================
+   嵌入模式（/embed/<門牌>）：只留對話與輸入框
+   ========================================================================== */
+body:not(.is-embed) .embed-only {
+  display: none !important;
+}
 
+.is-embed .topbar,
+.is-embed .guest-banner,
+.is-embed .roster-pane,
+.is-embed .gate-view,
+.is-embed .draft-home,
+.is-embed .skip-link,
+.is-embed .toast-stack,
+.is-embed #btn-mobile-back,
+.is-embed #chat-peer-uin,
+.is-embed #chat-transport-badge,
+.is-embed #btn-live-typing-toggle,
+.is-embed #btn-attach-file,
+.is-embed #btn-send-knock,
+.is-embed .live-typing-text,
+.is-embed .composer-foot:not(.embed-only) {
+  display: none !important;
+}
 
+.is-embed .workspace {
+  display: block;
+  height: 100dvh;
+  min-height: 0;
+  padding: 0;
+}
 
+.is-embed .workspace.hidden {
+  display: none;
+}
+
+.is-embed .stage-pane,
+.is-embed .chat-view {
+  height: 100dvh !important;
+  max-height: none !important;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+}
+
+.is-embed .chat-header {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.is-embed .chat-peer-left {
+  flex: 1;
+  width: auto;
+}
+
+.is-embed .chat-header-controls {
+  flex: none;
+  width: auto;
+  flex-wrap: nowrap;
+  overflow: visible;
+  padding: 0;
+  white-space: nowrap;
+}
+
+.is-embed .composer-row {
+  grid-template-columns: 1fr auto;
+}
+
+.is-embed .composer-row > div:first-child {
+  display: none;
+}
+
+.is-embed .composer-input {
+  font-size: 16px;
+}
+
+.is-embed .composer-foot {
+  justify-content: flex-end;
+}
