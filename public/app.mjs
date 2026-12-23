@@ -1452,11 +1452,6 @@ async function boot() {
     await loadGdriveSyncConfigForCurrentUin();
 
     enterWorkspaceView();
-    if (isLegacyTestHost) {
-      showToast("正式網域 https://tcq.tw 已啟用！可點右上角「救援包」匯出備份檔後至 tcq.tw 還原使用。", {
-        duration: 12000
-      });
-    }
     connectWebSocket();
     await refreshAllContactsFromDirectory();
 
