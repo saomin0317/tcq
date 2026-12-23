@@ -9,16 +9,20 @@
   <meta property="og:description" content="一組三位數號碼與專屬網址。對方點開就能跟你端對端加密對話，免註冊、免裝 App、沒有已讀回條。">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://tcq.tw/">
-  <meta property="og:image" content="https://tcq.tw/og-cover.png">
+  <meta property="og:image" content="https://tcq.tw/og-cover.png?v=25">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="TCQ.tw — 點開網址就能聊，連我們都看不到內容">
   <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://tcq.tw/og-cover.png?v=25">
   <meta name="theme-color" content="#1b2f5b">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="TCQ.tw">
-  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=24">
-  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=24">
-  <link rel="manifest" href="/manifest.webmanifest?v=24">
-  <link rel="stylesheet" href="/styles.css?v=24">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=25">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=25">
+  <link rel="manifest" href="/manifest.webmanifest?v=25">
+  <link rel="stylesheet" href="/styles.css?v=25">
 </head>
 <body>
   <a href="#main-content" class="skip-link">跳至主要內容</a>
@@ -310,7 +314,7 @@
           <div><dt>關掉網頁，手機會跳通知嗎？</dt><dd>可以。登入後點右上角「救援包」即可開啟「背景空訊號推播通知」（iPhone 請先用 Safari「加入主畫面」再從桌面圖示開啟）。離線收到正式號碼傳來的留言或敲門時會通知你（臨時訪客敲門預設不打擾，可於推播設定另外勾選開啟）；伺服器僅發送不含寄件人與明文內容的空訊號喚醒你的手機。</dd></div>
           <div><dt>換手機或清掉瀏覽器怎麼辦？</dt><dd>用下載的 .tcqkey 救援包加上密碼就能還原；登入後也能在「救援包」開啟選用的個人 Google Drive 自動加密同步。密碼弄丟我們救不回來。</dd></div>
           <div><dt>對方不在線怎麼辦？</dt><dd>兩邊都有號碼，訊息會幫你留 24 小時。對方只是訪客的話，要同時在線才收得到。</dd></div>
-          <div><dt>可以傳照片或檔案嗎？</dt><dd>可以。一般加密轉送單檔上限 512 KB，iPhone 拍的幾 MB 大張照片會先在手機上自動壓縮成清晰畫質再加密送出；互加熟人、建立直接連線之後單檔上限是 25 MB，原圖與一般檔案都能直接傳。</dd></div>
+          <div><dt>可以傳照片或檔案嗎？</dt><dd>可以。一般加密轉送與多頻道工作區單檔上限 512 KB，iPhone 拍的幾 MB 大張照片會先在手機上自動壓縮成清晰畫質再加密送出；一對一互加熟人、建立直接連線之後單檔上限是 25 MB，原圖與一般檔案都能直接傳。</dd></div>
           <div><dt>號碼會被收回嗎？</dt><dd>空號剩不到 100 個時，超過 90 天沒上線的才可能收回，偶爾開一下就好。如果人增加，會視情況開放 4 位數號碼。</dd></div>
           <div><dt>可以給我的 AI 用嗎？</dt><dd>可以，AI 也能有自己的號碼，跑在你家電腦、筆電或 NAS 就行，免設定 Webhook。請參考 <a href="/sdk/">TCQ Bot SDK 開發套件（MIT 開放下載）</a>，只需 Node.js v22+、零外部相依即可在 60 秒內上線。</dd></div>
           <div><dt>公司或團隊可以拿來當內部頻道嗎？</dt><dd>可以。請到 <a href="/sdk/#workspace">開發套件頁的工作區區塊</a> 下載單檔工作區節點，跑在公司自己的電腦或 NAS 上就能建立多個頻道、置頂公告、發通行碼邀同事加入，離職時也能一鍵撤銷權限；對話紀錄全部留在公司主機，不按人頭收費。</dd></div>
@@ -613,6 +617,6 @@
   <!-- Non-Blocking Toast Stack -->
   <div class="toast-stack" id="toast-stack" aria-live="polite" aria-atomic="true"></div>
 
-  <script type="module" src="/app.mjs?v=24"></script>
+  <script type="module" src="/app.mjs?v=25"></script>
 </body>
 </html>

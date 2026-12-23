@@ -22,7 +22,9 @@ All modules (`src/worker.mjs`, `public/*`, `bot/*`, `tests/*`) adhere to this co
 - **What is never stored**: Message plaintexts, contact lists (rosters/social graphs), read receipts, phone numbers, email addresses, or invite-redemption graphs.
 - **Transient anti-abuse & routing metadata**:
   - During live WebSocket relay, the server routes frames in memory using authenticated session attachments (`id`, `status`, `watchCsv`).
-  - Registration anti-Sybil protection stores a salted one-way `SHA-256` hash (`ip_hash`) of the client IPv4 address or IPv6 `/64` subnet prefix (never plaintext IP) in `ip_reg_log` for 24 hours, plus `pow_challenges` (5-minute TTL). Rolling Durable Object `alarm()` schedules continue running even while the server is idle until all expired `ip_reg_log`, `pow_challenges`, and `sealed_mailbox` rows are purged.
+  - Registration anti-Sybil protection stores a salted one-way `SHA-256` hash (`ip_hash`) of the client IPv4 address or IPv6 `/64` subnet prefix (never plaintext IP) in `ip_reg_log` for **24 hours**, `email_rate_log` (`uin`, `ip_hash`, no email address) for **24 hours**, and `pow_challenges` for **5 minutes**.
+  - Temporary guest anti-flood protection (`guest_conn_log`) stores `{ ip_hash, target_uin, guest_id }` for **1 hour** to cap new distinct guest sessions per IP/subnet (`80 / 10 min` for opted-in public nodes/bots, `15 / 10 min` for private Citizens) and per private Citizen target (`60 / min`).
+  - Rolling Durable Object `alarm()` schedules continue running even while the server is idle until all expired `ip_reg_log`, `guest_conn_log`, `email_rate_log`, `pow_challenges`, `used_http_sigs`, and `sealed_mailbox` rows are purged.
   - Offline mailbox (`sealed_mailbox`, citizens only, 24h TTL, max 50 total / max 10 per sender in box / max 10 per sender per hour in `mailbox_hourly_quota`) stores a salted `SHA-256` sender-recipient `pair_tag` alongside the outer ciphertext `{ eph, iv, ct }`, and deletes rows only upon authenticated `mailbox-ack` (or 24h expiry).
 
 ---
@@ -31,11 +33,11 @@ All modules (`src/worker.mjs`, `public/*`, `bot/*`, `tests/*`) adhere to this co
 
 All endpoints return JSON `{ ok: true, ... }` or `{ ok: false, error: "繁體中文錯誤說明" }` with full security headers (`Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`).
 
-- **`GET /api/info`**: Returns `{ ok, service: "TCQ Encrypted Relay", version: "0.7.4", registeredCount, onlineCount, openRegistration, requireInvite, uinRange, availableUinCount, turnstileSiteKey, googleDriveClientId, vapidPublicKey, emailVaultEnabled, builtinBot100Active, bootstrapAvailable }`.
+- **`GET /api/info`**: Returns `{ ok, service: "TCQ Encrypted Relay", version: "0.7.5", registeredCount, onlineCount, openRegistration, requireInvite, uinRange, availableUinCount, turnstileSiteKey, googleDriveClientId, vapidPublicKey, emailVaultEnabled, builtinBot100Active, bootstrapAvailable }`.
 - **`GET /api/reg-challenge`** (optional `?invite=1`): Returns `{ ok, challenge, difficulty: 18, expiresAt, requireInvite, turnstileSiteKey }`.
 - **`GET /api/suggest-uin`** & **`GET /api/check-uin/:uin`**: Suggests or validates an available `100`–`999` UIN.
 - **`POST /api/bootstrap`**: Requires `X-Admin-Token` matching `env.ADMIN_BOOTSTRAP_TOKEN`.
-- **`POST /api/register`**: Validates IPv4 / IPv6 `/64` rate quota, global hourly open-registration (20/hr) and invite-registration (30/hr) caps, single-use 18-bit PoW challenge, optional Turnstile token, 32-byte `Ed25519`/`X25519` public keys, and `Ed25519` signature over `register:${desiredUin}:${inviteCode}:${powChallenge}:${signPub}:${encPub}`. Returns `newInvites: []` on day 0 to prevent Sybil invite multiplication.
+- **`POST /api/register`**: Validates IPv4 / IPv6 `/64` rate quota, global hourly open-registration (`150/hr`) and invite-registration (`150/hr`) caps, single-use 18-bit PoW challenge, optional Turnstile token, 32-byte `Ed25519`/`X25519` public keys, and `Ed25519` signature over `register:${desiredUin}:${inviteCode}:${powChallenge}:${signPub}:${encPub}`. Returns `newInvites: []` on day 0 to prevent Sybil invite multiplication.
 - **`POST /api/claim-invites`**: Signed over `claim-invites:${uin}:${ts}`; awards 3 invite codes once an account is `>= 7` days old and has cross-day connection activity (`last_seen - created_at >= 24h`).
 - **`POST /api/rotate-keys`**: Crash-safe dual-signed key rotation for existing Citizens:
   - Body: `{ uin, newSignPub, newEncPub, ts, oldSig, newSig }` (`newSignPub !== current sign_pub`).

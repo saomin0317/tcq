@@ -526,7 +526,77 @@ async function main() {
       assert.equal(gotBroadcast.text, "v0.7.0 全數功能準備上線！");
       assert.equal(gotBroadcast.senderUin, owner.uin);
 
-      return `工作區 #${hub.uin} 多頻道建立與 E2EE 跨成員即時同步驗證通過`;
+      // (d) Owner 於 #release 頻道傳送照片／檔案 -> Colleague 應即時收到 workspace-msg (kind: "file")，且切換頻道回補歷史可完整取得
+      const sampleBytes = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+      const sampleB64 = sampleBytes.toString("base64");
+      const fileSeal = await sealEnvelope({
+        senderIdentity: owner,
+        recipientId: hub.uin,
+        recipientEncPubX: hubAcc.encPub,
+        packet: {
+          kind: "file",
+          body: {
+            channel: "release",
+            name: "release-shot.png",
+            mime: "image/png",
+            size: sampleBytes.length,
+            dataB64: sampleB64
+          }
+        }
+      });
+      ownerWs.send({ type: "relay", reqId: randomId(8), to: hub.uin, seal: fileSeal });
+
+      let gotFileBroadcast = null;
+      while (!gotFileBroadcast) {
+        const f = await colWs.waitFor((m) => m.type === "sealed", "workspace-msg file broadcast");
+        const dec = await openEnvelope({ seal: f.seal, recipientIdentity: colleague, expectedSignPubX: hubAcc.signPub });
+        if (dec.kind === "workspace-msg" && dec.body.channel === "release" && dec.body.kind === "file") {
+          gotFileBroadcast = dec.body;
+        }
+      }
+      assert.equal(gotFileBroadcast.file.name, "release-shot.png");
+      assert.equal(gotFileBroadcast.file.dataB64, sampleB64);
+
+      // 驗證頻道歷史回補亦包含該照片／檔案
+      const syncSeal = await sealEnvelope({
+        senderIdentity: colleague,
+        recipientId: hub.uin,
+        recipientEncPubX: hubAcc.encPub,
+        packet: { kind: "workspace-cmd", body: { action: "sync", channel: "release" } }
+      });
+      colWs.send({ type: "relay", reqId: randomId(8), to: hub.uin, seal: syncSeal });
+      let syncedRelease = null;
+      while (!syncedRelease) {
+        const f = await colWs.waitFor((m) => m.type === "sealed", "workspace-state release sync");
+        const dec = await openEnvelope({ seal: f.seal, recipientIdentity: colleague, expectedSignPubX: hubAcc.signPub });
+        if (dec.kind === "workspace-state" && dec.body.activeChannel === "release") {
+          syncedRelease = dec.body;
+        }
+      }
+      assert.ok(
+        syncedRelease.history.some((h) => h.kind === "file" && h.file?.name === "release-shot.png" && h.file?.dataB64 === sampleB64),
+        "工作區頻道歷史回補應包含已上傳的照片／檔案"
+      );
+
+      // (e) 傳送空或無效附件應明確回報錯誤，絕不可無聲丟棄
+      const badFileSeal = await sealEnvelope({
+        senderIdentity: owner,
+        recipientId: hub.uin,
+        recipientEncPubX: hubAcc.encPub,
+        packet: { kind: "file", body: { channel: "release", name: "empty.bin", dataB64: "" } }
+      });
+      ownerWs.send({ type: "relay", reqId: randomId(8), to: hub.uin, seal: badFileSeal });
+      let gotFileErr = null;
+      while (!gotFileErr) {
+        const f = await ownerWs.waitFor((m) => m.type === "sealed", "invalid file error reply");
+        const dec = await openEnvelope({ seal: f.seal, recipientIdentity: owner, expectedSignPubX: hubAcc.signPub });
+        if (dec.kind === "note" && dec.body.text.includes("❌")) {
+          gotFileErr = dec.body.text;
+        }
+      }
+      assert.ok(gotFileErr.includes("附件"), "無效工作區附件應回傳明確錯誤說明");
+
+      return `工作區 #${hub.uin} 多頻道建立、文字與照片／檔案同步及歷史回補驗證通過`;
     } finally {
       await ownerWs.close();
       await colWs.close();

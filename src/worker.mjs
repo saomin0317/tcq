@@ -935,7 +935,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.7.4",
+        version: "0.7.5",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,

@@ -53,8 +53,53 @@ const OUTBOUND_WINDOW_MS = 1000;
 const OUTBOUND_MAX_PER_WINDOW = 55;
 const MAX_SEND_RETRIES = 4;
 const NON_MEMBER_REPLY_COOLDOWN_MS = 30 * 1000;
+const WORKSPACE_MAX_FILE_BYTES = 512 * 1024;
+const WORKSPACE_MAX_FILE_B64_CHARS = Math.ceil(WORKSPACE_MAX_FILE_BYTES / 3) * 4 + 64;
+const WORKSPACE_INLINE_HISTORY_B64_BUDGET = 450 * 1024;
+const BASE64_CLEAN_RE = /^[A-Za-z0-9+/=_-]+$/;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function parseIncomingWorkspaceFile(rawBody) {
+  if (!rawBody || typeof rawBody !== "object") {
+    return { ok: false, error: "附件格式無效，請重新選擇照片或檔案。" };
+  }
+  const rawB64 = String(rawBody.dataB64 || "").replace(/\s+/g, "");
+  if (!rawB64) {
+    return { ok: false, error: "附件內容為空，請重新選擇照片或檔案。" };
+  }
+  const pad = rawB64.endsWith("==") ? 2 : rawB64.endsWith("=") ? 1 : 0;
+  const byteLen = Math.floor((rawB64.length * 3) / 4) - pad;
+  if (rawB64.length > WORKSPACE_MAX_FILE_B64_CHARS || byteLen > WORKSPACE_MAX_FILE_BYTES) {
+    return {
+      ok: false,
+      error:
+        "工作區頻道單檔上限為 512 KB（手機大照片於網頁端會自動壓縮後送出）；超過 512 KB 的大型原檔請改用同事間一對一 P2P 直連傳送（上限 25 MB）。"
+    };
+  }
+  if (!BASE64_CLEAN_RE.test(rawB64) || byteLen <= 0) {
+    return { ok: false, error: "附件編碼格式無效，無法同步至工作區頻道。" };
+  }
+  const name =
+    String(rawBody.name || "attachment")
+      .replace(/[\p{C}]/gu, "")
+      .trim()
+      .slice(0, 120) || "attachment";
+  const mime =
+    String(rawBody.mime || "application/octet-stream")
+      .replace(/[\p{C}]/gu, "")
+      .trim()
+      .slice(0, 80) || "application/octet-stream";
+  return {
+    ok: true,
+    file: {
+      name,
+      mime,
+      size: byteLen,
+      dataB64: rawB64
+    }
+  };
+}
 
 function foldNickForAntiSpoof(raw) {
   const nfkc = String(raw || "").normalize("NFKC").toLowerCase();
@@ -242,6 +287,7 @@ export class CompanyWorkspaceHub {
         sender_nick TEXT NOT NULL,
         kind TEXT NOT NULL DEFAULT 'text',
         text TEXT NOT NULL,
+        file_json TEXT,
         pinned INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
       );
@@ -255,6 +301,12 @@ export class CompanyWorkspaceHub {
         expires_at INTEGER NOT NULL
       );
     `);
+
+    try {
+      this.db.exec(`ALTER TABLE messages ADD COLUMN file_json TEXT`);
+    } catch {
+      // Column already exists
+    }
 
     const now = Date.now();
     const chCount = this.db.prepare(`SELECT COUNT(*) AS c FROM channels`).get()?.c || 0;
@@ -462,32 +514,54 @@ export class CompanyWorkspaceHub {
   getChannelHistory(channelName, limit = 40) {
     const rows = this.db
       .prepare(
-        `SELECT id, channel, sender_uin, sender_nick, kind, text, pinned, created_at
+        `SELECT id, channel, sender_uin, sender_nick, kind, text, file_json, pinned, created_at
          FROM messages
          WHERE channel = ?
          ORDER BY created_at DESC
          LIMIT ?`
       )
       .all(channelName, Math.min(Math.max(1, limit), 100));
-    return rows.reverse().map((r) => ({
-      id: r.id,
-      channel: r.channel,
-      senderUin: r.sender_uin,
-      senderNick: r.sender_nick,
-      kind: r.kind,
-      text: r.text,
-      pinned: Boolean(r.pinned),
-      ts: r.created_at
-    }));
+    return rows.reverse().map((r) => {
+      let file = null;
+      if (r.file_json) {
+        try {
+          file = JSON.parse(r.file_json);
+        } catch {
+          file = null;
+        }
+      }
+      return {
+        id: r.id,
+        channel: r.channel,
+        senderUin: r.sender_uin,
+        senderNick: r.sender_nick,
+        kind: r.kind,
+        text: r.text,
+        ...(file ? { file } : {}),
+        pinned: Boolean(r.pinned),
+        ts: r.created_at
+      };
+    });
   }
 
-  _insertMessage({ id = randomId(10), channel, senderUin, senderNick, kind = "text", text, pinned = 0, ts = Date.now() }) {
+  _insertMessage({
+    id = randomId(10),
+    channel,
+    senderUin,
+    senderNick,
+    kind = "text",
+    text,
+    file = null,
+    pinned = 0,
+    ts = Date.now()
+  }) {
+    const fileJson = file ? JSON.stringify(file) : null;
     this.db
       .prepare(
-        `INSERT INTO messages (id, channel, sender_uin, sender_nick, kind, text, pinned, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO messages (id, channel, sender_uin, sender_nick, kind, text, file_json, pinned, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(id, channel, senderUin, senderNick, kind, text, pinned ? 1 : 0, ts);
+      .run(id, channel, senderUin, senderNick, kind, text, fileJson, pinned ? 1 : 0, ts);
     return {
       id,
       channel,
@@ -495,6 +569,7 @@ export class CompanyWorkspaceHub {
       senderNick,
       kind,
       text,
+      ...(file ? { file } : {}),
       pinned: Boolean(pinned),
       ts
     };
@@ -527,10 +602,46 @@ export class CompanyWorkspaceHub {
     const member = this.getMember(toUin);
     if (!member) return;
     const payload = this._buildStatePayload(member, channelOverride);
+
+    // 控制單一 workspace-state 封包內嵌之檔案 Base64 總量，確保絕不超過中繼伺服器 MAX_SEAL_CHARS 上限；
+    // 超出預算或單檔較大的歷史照片／檔案則緊接以獨立 workspace-msg (isHistorySync: true) 逐筆回補。
+    let usedB64Chars = 0;
+    const keptIds = new Set();
+    const deferredFiles = [];
+    for (let i = payload.history.length - 1; i >= 0; i--) {
+      const item = payload.history[i];
+      if (item.kind === "file" && item.file?.dataB64) {
+        const len = item.file.dataB64.length;
+        if (usedB64Chars + len <= WORKSPACE_INLINE_HISTORY_B64_BUDGET) {
+          usedB64Chars += len;
+          keptIds.add(item.id);
+        } else {
+          deferredFiles.unshift(item);
+        }
+      } else {
+        keptIds.add(item.id);
+      }
+    }
+
+    const safePayload =
+      deferredFiles.length > 0
+        ? { ...payload, history: payload.history.filter((h) => keptIds.has(h.id)) }
+        : payload;
+
     await this._enqueueSendPacket(toUin, {
       kind: "workspace-state",
-      body: payload
+      body: safePayload
     });
+
+    for (const fileItem of deferredFiles) {
+      await this._enqueueSendPacket(toUin, {
+        kind: "workspace-msg",
+        body: {
+          ...fileItem,
+          isHistorySync: true
+        }
+      });
+    }
   }
 
   async _broadcastChannelMessage(record) {
@@ -613,7 +724,10 @@ export class CompanyWorkspaceHub {
 
     // 1. 嚴格攔截未註冊臨時訪客
     if (isGuest) {
-      if ((inner.kind === "note" || inner.kind === "knock") && this._canReplyToNonMember(fromId)) {
+      if (
+        (inner.kind === "note" || inner.kind === "knock" || inner.kind === "file") &&
+        this._canReplyToNonMember(fromId)
+      ) {
         await this._sendNoteQueued(
           fromId,
           `🔒 這裡是「${this.workspaceName}」私有工作區節點。\n臨時訪客無法存取內部頻道，請先免費領取正式門牌號碼，並向管理員索取團隊通行碼（/join-workspace JOIN-XXXX-YYYY）。`,
@@ -730,6 +844,50 @@ export class CompanyWorkspaceHub {
         await this._broadcastChannelMessage(rec);
         return;
       }
+      return;
+    }
+
+    // 處理頻道照片與檔案上傳（單檔上限 512 KB，手機大照片於前端自動壓縮後送達）
+    if (inner.kind === "file") {
+      if (!member) {
+        if (this._canReplyToNonMember(fromId)) {
+          await this._sendNoteQueued(
+            fromId,
+            `🔒 這裡是「${this.workspaceName}」私有工作區節點。\n請先輸入團隊通行碼完成入群驗證後再傳送照片或檔案：\n/join-workspace JOIN-XXXX-YYYY`,
+            { lowPriority: true }
+          );
+        }
+        return;
+      }
+
+      const parsed = parseIncomingWorkspaceFile(inner.body);
+      if (!parsed.ok) {
+        await this._sendNoteQueued(fromId, `❌ ${parsed.error}`);
+        return;
+      }
+
+      const requestedCh = normalizeChannelName(inner.body?.channel);
+      const targetCh =
+        requestedCh && this.db.prepare(`SELECT 1 FROM channels WHERE name = ? AND archived = 0`).get(requestedCh)
+          ? requestedCh
+          : member.active_channel &&
+              this.db.prepare(`SELECT 1 FROM channels WHERE name = ? AND archived = 0`).get(member.active_channel)
+            ? member.active_channel
+            : "general";
+      if (targetCh !== member.active_channel) {
+        this.db.prepare(`UPDATE members SET active_channel = ? WHERE uin = ?`).run(targetCh, fromId);
+        member.active_channel = targetCh;
+      }
+
+      const record = this._insertMessage({
+        channel: targetCh,
+        senderUin: fromId,
+        senderNick: member.nick,
+        kind: "file",
+        text: `[附件] ${parsed.file.name}`,
+        file: parsed.file
+      });
+      await this._broadcastChannelMessage(record);
       return;
     }
 

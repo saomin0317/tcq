@@ -3625,12 +3625,28 @@ async function compressPhotoForMaxBytes(file, maxBytes) {
   }
 }
 
+function sanitizeIncomingWorkspaceFile(rawFile) {
+  if (!rawFile || typeof rawFile !== "object") return null;
+  const dataB64 = typeof rawFile.dataB64 === "string" ? rawFile.dataB64.trim() : "";
+  const maxWsB64Len = Math.ceil(RELAY_FILE_LIMIT * 1.4);
+  if (!dataB64 || dataB64.length > maxWsB64Len) return null;
+  return {
+    name: String(rawFile.name || "attachment").slice(0, 120),
+    mime: String(rawFile.mime || "application/octet-stream").slice(0, 80),
+    size: Number(rawFile.size || 0),
+    dataB64
+  };
+}
+
 async function sendFileMessage(file) {
   if (!activePeerUin || !file) return;
   const targetPeer = activePeerUin;
   showFeedback(dom.composerFeedback, "");
 
-  const p2pOpen = isTrustedForP2P(targetPeer) && p2pPeers.get(targetPeer)?.dc?.readyState === "open";
+  const isTrustedWs = Boolean(state.contacts[targetPeer]?.trustedWorkspace);
+  const wsMeta = isTrustedWs ? state.workspaces?.[targetPeer] || null : null;
+  const wsChannel = wsMeta ? (wsMeta.activeChannel || "general") : null;
+  const p2pOpen = !isTrustedWs && isTrustedForP2P(targetPeer) && p2pPeers.get(targetPeer)?.dc?.readyState === "open";
   const maxBytes = p2pOpen ? P2P_FILE_LIMIT : RELAY_FILE_LIMIT;
 
   let sendBlob = file;
@@ -3652,7 +3668,9 @@ async function sendFileMessage(file) {
       } catch {
         showFeedback(
           dom.composerFeedback,
-          `照片大小為 ${formatBytes(file.size)}，無法自動壓至目前${p2pOpen ? "P2P 直連" : "密封中繼"}上限（${formatBytes(maxBytes)}）以內。${p2pOpen ? "" : "互加熟人建立 P2P 直連後可傳送 25 MB 原圖與大檔。"}`,
+          isTrustedWs
+            ? `照片大小為 ${formatBytes(file.size)}，無法自動壓至多頻道工作區單檔上限（${formatBytes(maxBytes)}）以內；大型原圖請改與同事一對一熟人 P2P 直連傳送（上限 25 MB）。`
+            : `照片大小為 ${formatBytes(file.size)}，無法自動壓至目前${p2pOpen ? "P2P 直連" : "密封中繼"}上限（${formatBytes(maxBytes)}）以內。${p2pOpen ? "" : "互加熟人建立 P2P 直連後可傳送 25 MB 原圖與大檔。"}`,
           "error"
         );
         return;
@@ -3660,7 +3678,9 @@ async function sendFileMessage(file) {
     } else {
       showFeedback(
         dom.composerFeedback,
-        `檔案大小為 ${formatBytes(file.size)}，目前${p2pOpen ? "P2P 直連" : "密封中繼"}單檔上限為 ${formatBytes(maxBytes)}。${p2pOpen ? "" : "雙方互列熟人且同時在線建立 P2P 直連後，單檔上限可達 25 MB。"}`,
+        isTrustedWs
+          ? `檔案大小為 ${formatBytes(file.size)}，多頻道工作區單檔上限為 ${formatBytes(maxBytes)}（照片會自動壓縮）；大型檔案請改與同事一對一熟人 P2P 直連傳送（上限 25 MB）。`
+          : `檔案大小為 ${formatBytes(file.size)}，目前${p2pOpen ? "P2P 直連" : "密封中繼"}單檔上限為 ${formatBytes(maxBytes)}。${p2pOpen ? "" : "雙方互列熟人且同時在線建立 P2P 直連後，單檔上限可達 25 MB。"}`,
         "error"
       );
       return;
@@ -3679,9 +3699,10 @@ async function sendFileMessage(file) {
 
     const { ts, via } = await sendSealedPacket(targetPeer, {
       kind: "file",
-      body: filePayload,
+      body: wsChannel ? { ...filePayload, channel: wsChannel } : filePayload,
       id: packetId,
-      ephemeral: false
+      ephemeral: false,
+      forceRelay: isTrustedWs
     });
 
     if (via === "relay") {
@@ -3693,6 +3714,13 @@ async function sendFileMessage(file) {
       dir: "out",
       kind: "file",
       file: filePayload,
+      ...(wsChannel
+        ? {
+            wsChannel,
+            wsSenderUin: state.identity.id,
+            wsSenderNick: sanitizeNick(state.profile.nick) || `#${state.identity.id}`
+          }
+        : {}),
       ts,
       via,
       delivery: via === "p2p" ? "p2p" : "sending"
@@ -4313,6 +4341,8 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
         for (const h of body.history.slice(-80)) {
           const histId = `ws:${from}:${String(h?.id || "")}`;
           if (!h?.id || existingIds.has(histId)) continue;
+          const wsFile = h.kind === "file" ? sanitizeIncomingWorkspaceFile(h.file) : null;
+          if (h.kind === "file" && !wsFile) continue;
           const isSelf = String(h.senderUin) === String(state.identity?.id);
           // Skip duplicating self messages already present locally
           if (
@@ -4321,7 +4351,11 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
               (m) =>
                 m.dir === "out" &&
                 m.wsChannel === h.channel &&
-                m.text === h.text
+                (wsFile
+                  ? m.kind === "file" &&
+                    m.file?.name === wsFile.name &&
+                    Number(m.file?.size || 0) === Number(wsFile.size || 0)
+                  : m.text === h.text)
             )
           ) {
             continue;
@@ -4330,8 +4364,9 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
           state.chats[from].push({
             id: histId,
             dir: "in",
-            kind: h.kind === "knock" ? "knock" : "note",
+            kind: wsFile ? "file" : h.kind === "knock" ? "knock" : "note",
             text: String(h.text || ""),
+            ...(wsFile ? { file: wsFile } : {}),
             wsChannel: String(h.channel || activeChannel),
             wsSenderUin: String(h.senderUin || ""),
             wsSenderNick: isSelf ? `${h.senderNick || "本人"} [歷史同步]` : String(h.senderNick || ""),
@@ -4377,14 +4412,23 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
       const senderUin = String(body.senderUin || "");
       const msgText = String(body.text || "");
       const msgTs = Number(body.ts || inner.ts);
+      const isHistorySync = Boolean(body.isHistorySync);
+      const wsFile = body.kind === "file" ? sanitizeIncomingWorkspaceFile(body.file) : null;
+      if (body.kind === "file" && !wsFile) {
+        break;
+      }
       const isSelf = senderUin === String(state.identity?.id);
       if (isSelf) {
         const hasLocalOutCopy = (state.chats[from] || []).some(
           (m) =>
             m.dir === "out" &&
             m.wsChannel === ch &&
-            m.text === msgText &&
-            Math.abs(Number(m.ts || 0) - msgTs) < 120000
+            (wsFile
+              ? m.kind === "file" &&
+                m.file?.name === wsFile.name &&
+                Number(m.file?.size || 0) === Number(wsFile.size || 0)
+              : m.text === msgText) &&
+            (isHistorySync || Math.abs(Number(m.ts || 0) - msgTs) < 120000)
         );
         if (hasLocalOutCopy) {
           break;
@@ -4395,12 +4439,13 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
       const accepted = appendOrUpdateMessage(from, {
         id: canonicalWsId,
         dir: "in",
-        kind: body.kind === "knock" ? "knock" : "note",
+        kind: wsFile ? "file" : body.kind === "knock" ? "knock" : "note",
         text: msgText,
+        ...(wsFile ? { file: wsFile } : {}),
         wsChannel: ch,
         wsSenderUin: senderUin,
         wsSenderNick: isSelf
-          ? `${body.senderNick || "本人"} [工作區同步]`
+          ? `${body.senderNick || "本人"} [${isHistorySync ? "歷史同步" : "工作區同步"}]`
           : String(body.senderNick || ""),
         pinned: Boolean(body.pinned),
         ts: msgTs,
@@ -4408,7 +4453,18 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
       });
       if (!accepted) break;
 
-      if (!isSelf) {
+      if (isHistorySync && Array.isArray(state.chats[from])) {
+        const directMsgs = state.chats[from].filter((m) => !m.wsChannel);
+        const wsMsgs = state.chats[from]
+          .filter((m) => Boolean(m.wsChannel))
+          .sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0))
+          .slice(-240);
+        state.chats[from] = [...directMsgs, ...wsMsgs].sort(
+          (a, b) => Number(a.ts || 0) - Number(b.ts || 0)
+        );
+      }
+
+      if (!isSelf && !isHistorySync) {
         if (body.kind === "knock") {
           playKnockChime();
         }
@@ -4417,7 +4473,9 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
         }
         notifyBackgroundSignal(
           `${state.workspaces?.[from]?.workspaceName || getDisplayNick(peerContact)} · #${ch}`,
-          `${body.senderNick || "成員"} 發佈了新訊息`,
+          wsFile
+            ? `${body.senderNick || "成員"} 分享了附件：${wsFile.name}`
+            : `${body.senderNick || "成員"} 發佈了新訊息`,
           from
         );
       }
