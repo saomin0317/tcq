@@ -78,7 +78,7 @@ function toStandardBase64(utf8Str) {
   const bytes = enc.encode(utf8Str);
   let bin = "";
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return typeof btoa === "function" ? btoa(bin) : Buffer.from(bytes).toString("base64");
+  return typeof btoa === "function" ? btoa(bin) : globalThis.Buffer.from(bytes).toString("base64");
 }
 
 export function isServerEmailDeliveryConfigured(env = {}) {

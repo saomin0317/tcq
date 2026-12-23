@@ -598,18 +598,43 @@ export class CompanyWorkspaceHub {
     };
   }
 
-  async _sendWorkspaceState(toUin, channelOverride = null) {
+  async _sendWorkspaceState(
+    toUin,
+    channelOverride = null,
+    { knownIds = null, includeHistory = true, includeFiles = true } = {}
+  ) {
     const member = this.getMember(toUin);
     if (!member) return;
     const payload = this._buildStatePayload(member, channelOverride);
 
+    if (!includeHistory) {
+      await this._enqueueSendPacket(toUin, {
+        kind: "workspace-state",
+        body: { ...payload, history: [] }
+      });
+      return;
+    }
+
+    const knownSet = new Set(
+      Array.isArray(knownIds)
+        ? knownIds
+            .slice(0, 200)
+            .map((x) => String(x || "").trim())
+            .filter(Boolean)
+        : []
+    );
+
+    const missingHistory = payload.history.filter(
+      (item) => !knownSet.has(String(item.id)) && (includeFiles || item.kind !== "file")
+    );
+
     // 控制單一 workspace-state 封包內嵌之檔案 Base64 總量，確保絕不超過中繼伺服器 MAX_SEAL_CHARS 上限；
-    // 超出預算或單檔較大的歷史照片／檔案則緊接以獨立 workspace-msg (isHistorySync: true) 逐筆回補。
+    // 僅回補收件端尚未持有的訊息與照片（knownIds 去重），超出單包預算之檔案再以獨立 workspace-msg (isHistorySync: true) 逐筆補齊。
     let usedB64Chars = 0;
     const keptIds = new Set();
     const deferredFiles = [];
-    for (let i = payload.history.length - 1; i >= 0; i--) {
-      const item = payload.history[i];
+    for (let i = missingHistory.length - 1; i >= 0; i--) {
+      const item = missingHistory[i];
       if (item.kind === "file" && item.file?.dataB64) {
         const len = item.file.dataB64.length;
         if (usedB64Chars + len <= WORKSPACE_INLINE_HISTORY_B64_BUDGET) {
@@ -623,10 +648,13 @@ export class CompanyWorkspaceHub {
       }
     }
 
-    const safePayload =
-      deferredFiles.length > 0
-        ? { ...payload, history: payload.history.filter((h) => keptIds.has(h.id)) }
-        : payload;
+    const safePayload = {
+      ...payload,
+      history:
+        deferredFiles.length > 0
+          ? missingHistory.filter((h) => keptIds.has(h.id))
+          : missingHistory
+    };
 
     await this._enqueueSendPacket(toUin, {
       kind: "workspace-state",
@@ -743,7 +771,16 @@ export class CompanyWorkspaceHub {
 
     if (inner.kind === "contact-hello") {
       if (member) {
-        await this._sendWorkspaceState(fromId);
+        if (inner.body?.trustedWorkspace === false) {
+          await this._sendWorkspaceState(fromId, null, {
+            includeHistory: false,
+            includeFiles: false
+          });
+        } else {
+          await this._sendWorkspaceState(fromId, null, {
+            knownIds: inner.body?.knownIds
+          });
+        }
       }
       return;
     }
@@ -798,7 +835,9 @@ export class CompanyWorkspaceHub {
           this.db.prepare(`UPDATE members SET active_channel = ? WHERE uin = ?`).run(ch, fromId);
           member.active_channel = ch;
         }
-        await this._sendWorkspaceState(fromId, member.active_channel);
+        await this._sendWorkspaceState(fromId, member.active_channel, {
+          knownIds: inner.body?.knownIds
+        });
         return;
       }
 
@@ -819,7 +858,12 @@ export class CompanyWorkspaceHub {
         }
         this.db.prepare(`UPDATE members SET active_channel = ? WHERE uin = ?`).run(ch, fromId);
         await Promise.all(
-          this.listMembers().map((m) => this._sendWorkspaceState(m.uin, m.uin === fromId ? ch : null))
+          this.listMembers().map((m) =>
+            this._sendWorkspaceState(m.uin, m.uin === fromId ? ch : null, {
+              includeHistory: m.uin === fromId,
+              includeFiles: false
+            })
+          )
         );
         return;
       }
@@ -978,7 +1022,10 @@ export class CompanyWorkspaceHub {
     const isAdmin = isOwner || member.role === "admin";
 
     if (cmd === "/help" || cmd === "/start") {
-      await this._sendWorkspaceState(member.uin);
+      await this._sendWorkspaceState(member.uin, null, {
+        includeHistory: false,
+        includeFiles: false
+      });
       await this._sendNoteQueued(
         member.uin,
         [
@@ -1036,7 +1083,10 @@ export class CompanyWorkspaceHub {
             `${c.name === member.active_channel ? "👉 " : "   "}#${c.name} (${c.messageCount} 則)${c.topic ? ` — ${c.topic}` : ""}`
         )
         .join("\n");
-      await this._sendWorkspaceState(member.uin);
+      await this._sendWorkspaceState(member.uin, null, {
+        includeHistory: false,
+        includeFiles: false
+      });
       await this._sendNoteQueued(member.uin, `📂 工作區頻道列表：\n${list}`);
       return;
     }
@@ -1069,7 +1119,12 @@ export class CompanyWorkspaceHub {
         }
         this.db.prepare(`UPDATE members SET active_channel = ? WHERE uin = ?`).run(ch, member.uin);
         await Promise.all(
-          this.listMembers().map((m) => this._sendWorkspaceState(m.uin, m.uin === member.uin ? ch : null))
+          this.listMembers().map((m) =>
+            this._sendWorkspaceState(m.uin, m.uin === member.uin ? ch : null, {
+              includeHistory: m.uin === member.uin,
+              includeFiles: false
+            })
+          )
         );
         await this._sendNoteQueued(member.uin, `✅ 已建立並切換至頻道 #${ch}`);
         return;
@@ -1196,6 +1251,10 @@ export class CompanyWorkspaceHub {
 
       const uses = Math.min(Math.max(1, Number(rest[0]) || 5), 50);
       const tok = this.mintJoinToken({ role: "member", maxUses: uses, createdBy: member.uin });
+      await this._sendWorkspaceState(member.uin, null, {
+        includeHistory: false,
+        includeFiles: false
+      });
       await this._sendNoteQueued(
         member.uin,
         `🔑 已產生團隊入群通行碼（48 小時內有效，可使用 ${uses} 次）：\n${tok}\n\n請同事在對話視窗輸入：\n/join-workspace ${tok}`

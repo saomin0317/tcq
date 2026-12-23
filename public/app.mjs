@@ -2542,6 +2542,7 @@ async function upsertContactFromAccount(account, preferredTier = null) {
     isBot: Boolean(account.isBot),
     isGuest: false,
     tier,
+    trustedWorkspace: Boolean(existing?.trustedWorkspace),
     publicProfile: account.publicProfile || existing?.publicProfile || null,
     addedAt: existing?.addedAt || Date.now()
   };
@@ -2610,7 +2611,7 @@ async function openOrAddContactByUin(rawUin, tier = null, sendHello = true) {
     selectPeerChat(uin);
     showFeedback(dom.addContactFeedback, "");
 
-    if (sendHello && !state.identity?.isGuest && !account.isBot) {
+    if (sendHello && !state.identity?.isGuest && (!account.isBot || state.contacts[uin]?.tier === "work")) {
       queueOrSendContactHello(uin);
       showToast(`已加入 #${uin} 並送出加密聯絡人名片`, { variant: "success" });
     }
@@ -2629,12 +2630,15 @@ async function queueOrSendContactHello(peerUin) {
     return;
   }
   pendingContactHellos.delete(peerUin);
+  const isTrustedWs = Boolean(state.contacts[peerUin]?.trustedWorkspace);
   try {
     await sendSealedPacket(peerUin, {
       kind: "contact-hello",
       body: {
         nick: state.profile.nick || `公民 ${state.identity.id}`,
-        statusText: state.presence.statusText || ""
+        statusText: state.presence.statusText || "",
+        trustedWorkspace: isTrustedWs,
+        ...(isTrustedWs ? { knownIds: getKnownWorkspaceMessageIds(peerUin) } : {})
       },
       ephemeral: false
     });
@@ -2883,6 +2887,30 @@ function notifyBackgroundSignal(title, bodyText, peerUin = null) {
   }
 }
 
+function getKnownWorkspaceMessageIds(hubUin, channelName = null) {
+  const list = state.chats?.[hubUin];
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const prefix = `ws:${hubUin}:`;
+  const ids = [];
+  const seen = new Set();
+  for (let i = list.length - 1; i >= 0 && ids.length < 160; i--) {
+    const m = list[i];
+    if (!m) continue;
+    if (channelName && m.wsChannel && m.wsChannel !== channelName) continue;
+    let rawId = "";
+    if (typeof m.id === "string" && m.id.startsWith(prefix)) {
+      rawId = m.id.slice(prefix.length);
+    } else if (typeof m.wsHubId === "string" && m.wsHubId) {
+      rawId = m.wsHubId;
+    }
+    if (rawId && !seen.has(rawId)) {
+      seen.add(rawId);
+      ids.push(rawId);
+    }
+  }
+  return ids;
+}
+
 function renderWorkspaceChannelBar() {
   const bar = document.getElementById("chat-workspace-bar");
   if (!bar) return;
@@ -2921,7 +2949,11 @@ function renderWorkspaceChannelBar() {
       renderWorkspaceChannelBar();
       sendSealedPacket(activePeerUin, {
         kind: "workspace-cmd",
-        body: { action: "sync", channel: "general" },
+        body: {
+          action: "sync",
+          channel: "general",
+          knownIds: getKnownWorkspaceMessageIds(activePeerUin, "general")
+        },
         ephemeral: false
       }).catch(() => {});
     });
@@ -2966,7 +2998,11 @@ function renderWorkspaceChannelBar() {
       persistState();
       sendSealedPacket(activePeerUin, {
         kind: "workspace-cmd",
-        body: { action: "switch-channel", channel: ch.name },
+        body: {
+          action: "switch-channel",
+          channel: ch.name,
+          knownIds: getKnownWorkspaceMessageIds(activePeerUin, ch.name)
+        },
         ephemeral: false
       }).catch(() => {});
     });
@@ -4414,7 +4450,7 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
       }
       const isSelf = senderUin === String(state.identity?.id);
       if (isSelf) {
-        const hasLocalOutCopy = (state.chats[from] || []).some(
+        const localOutMsg = (state.chats[from] || []).find(
           (m) =>
             m.dir === "out" &&
             m.wsChannel === ch &&
@@ -4425,7 +4461,11 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
               : m.text === msgText) &&
             (isHistorySync || Math.abs(Number(m.ts || 0) - msgTs) < 120000)
         );
-        if (hasLocalOutCopy) {
+        if (localOutMsg) {
+          if (body.id && localOutMsg.wsHubId !== String(body.id)) {
+            localOutMsg.wsHubId = String(body.id);
+            needsPersist = true;
+          }
           break;
         }
       }
@@ -8194,6 +8234,10 @@ function bindGlobalEvents() {
     renderChatHeader();
     if (nextTier === "close" && state.presence.status === "invisible") {
       broadcastVipPresenceToCloseFriends(targetPeer);
+    }
+    if (nextTier === "work" && peer.isBot && !state.identity?.isGuest) {
+      queueOrSendContactHello(targetPeer);
+      renderWorkspaceChannelBar();
     }
     // When promoting a stranger from "other" to trusted "close"/"work" while not invisible, proactively sync nickname
     if (

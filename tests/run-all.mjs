@@ -25,7 +25,7 @@ function pickFreePort() {
   });
 }
 
-async function waitForReady(url, proc = null, timeoutMs = 20000) {
+async function waitForReady(url, proc = null, timeoutMs = 45000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (proc && proc.exitCode !== null) {
@@ -78,8 +78,31 @@ async function main() {
   const PORT = Number(process.env.TCQ_TEST_PORT) || (await pickFreePort());
   const BASE_URL = `http://127.0.0.1:${PORT}`;
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "tcq-all-tests-"));
-  const npxBin = process.platform === "win32" ? "npx.cmd" : "npx";
+  const wranglerBin = path.resolve(
+    "node_modules",
+    ".bin",
+    process.platform === "win32" ? "wrangler.cmd" : "wrangler"
+  );
   let server = null;
+
+  console.log("=== TCQ 靜態檢查 (ESLint no-undef) ===");
+  const eslintBin = path.resolve(
+    "node_modules",
+    ".bin",
+    process.platform === "win32" ? "eslint.cmd" : "eslint"
+  );
+  await new Promise((resolve, reject) => {
+    const lintChild = spawn(
+      eslintBin,
+      ["public", "src", "bot", "workspace", "scripts", "tests"],
+      { stdio: "inherit" }
+    );
+    lintChild.on("exit", (code) =>
+      code === 0 ? resolve() : reject(new Error(`ESLint 靜態檢查未通過 (exit code ${code})`))
+    );
+    lintChild.on("error", reject);
+  });
+  console.log("[PASS] ESLint no-undef 靜態檢查全數通過\n");
 
   // 啟動本地隔離的即寄即忘郵件閘道接收器（故意延遲 250ms 回應，實彈壓測 12 併發請求原子預扣限流！）
   let lastCapturedEmail = null;
@@ -123,9 +146,8 @@ async function main() {
 
   try {
     server = spawn(
-      npxBin,
+      wranglerBin,
       [
-        "wrangler",
         "dev",
         "--local",
         "--port",
@@ -158,6 +180,8 @@ async function main() {
       TCQ_URL: BASE_URL,
       MOCK_EMAIL_CAPTURE_URL: `http://127.0.0.1:${mailPort}/last`
     });
+    console.log("");
+    await runScript("tests/browser-e2e.mjs", { TCQ_URL: BASE_URL });
   } finally {
     mockMailSrv.close();
     await stopProc(server);

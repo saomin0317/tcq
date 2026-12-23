@@ -42,7 +42,7 @@ export function toBase64Url(bytes) {
   for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
   const b64 = typeof btoa === "function"
     ? btoa(bin)
-    : Buffer.from(u8).toString("base64");
+    : globalThis.Buffer.from(u8).toString("base64");
   return b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
@@ -55,7 +55,7 @@ export function fromBase64Url(str) {
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
   }
-  return new Uint8Array(Buffer.from(b64, "base64"));
+  return new Uint8Array(globalThis.Buffer.from(b64, "base64"));
 }
 
 export function randomId(bytesLen = 10) {

@@ -48,9 +48,12 @@ async function fetchJson(pathname, init = {}) {
   return { status: res.status, data };
 }
 
-async function waitForServerReady(timeoutMs = 20000) {
+async function waitForServerReady(proc = null, timeoutMs = 45000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (proc && proc.exitCode !== null) {
+      throw new Error(`wrangler dev 已提前結束 (exit code ${proc.exitCode})`);
+    }
     try {
       const res = await fetch(`${BASE_URL}/api/info`, { signal: AbortSignal.timeout(1500) });
       if (res.ok) return;
@@ -63,16 +66,26 @@ async function waitForServerReady(timeoutMs = 20000) {
 }
 
 async function startWrangler(persistDir) {
-  const npxBin = process.platform === "win32" ? "npx.cmd" : "npx";
+  const wranglerBin = path.resolve(
+    "node_modules",
+    ".bin",
+    process.platform === "win32" ? "wrangler.cmd" : "wrangler"
+  );
   const child = spawn(
-    npxBin,
-    ["wrangler", "dev", "--local", "--port", String(PORT), "--persist-to", persistDir, "--ip", "127.0.0.1"],
+    wranglerBin,
+    ["dev", "--local", "--port", String(PORT), "--persist-to", persistDir, "--ip", "127.0.0.1"],
     {
       stdio: "ignore",
-      env: { ...process.env, CI: "1" }
+      env: {
+        ...process.env,
+        CI: "1",
+        WRANGLER_SEND_METRICS: "false",
+        WRANGLER_LOG_PATH: path.join(persistDir, "wrangler-logs"),
+        XDG_CONFIG_HOME: persistDir
+      }
     }
   );
-  await waitForServerReady();
+  await waitForServerReady(child, 45000);
   return child;
 }
 

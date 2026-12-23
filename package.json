@@ -1,6 +1,6 @@
 {
   "name": "tcq-hub",
-  "version": "0.7.6",
+  "version": "0.7.7",
   "private": true,
   "type": "module",
   "description": "TCQ — End-to-End Encrypted Companion Messenger & Self-Hosted AI Bot Network",
@@ -13,13 +13,18 @@
     "tauri:icons": "node scripts/gen-tauri-icons.mjs",
     "tauri:dev": "npx @tauri-apps/cli@^2 dev",
     "tauri:build": "npx @tauri-apps/cli@^2 build",
+    "lint": "eslint public src bot workspace scripts tests",
     "test": "node tests/run-all.mjs",
     "test:e2e": "node tests/e2e-verify.mjs",
     "test:security": "node tests/security-regression.mjs",
     "test:phase2": "node tests/phase2-features.mjs",
+    "test:browser": "node tests/browser-e2e.mjs",
     "test:hibernation": "node tests/hibernation-persistence.mjs"
   },
   "devDependencies": {
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1",
+    "playwright-core": "^1.66.1",
     "wrangler": "^4.14.0"
   }
 }

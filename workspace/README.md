@@ -16,7 +16,7 @@ WORKSPACE_OWNER_UIN=101 \
 node workspace/company-workspace-hub.mjs
 ```
 
-若未指定 `WORKSPACE_OWNER_UIN`，終端機會自動印出一組一次性創始管理員認領碼（`OWNER-XXXX-YYYY`），用你的個人門牌傳送 `/join-workspace OWNER-XXXX-YYYY` 即可完成綁定。
+啟動後用你的個人門牌（如 `#101`）將工作區門牌加入左側「**工作**」分層聯絡人，並點選聊天視窗上方的「**信任並啟用多頻道模式**」即可開啟頻道切換列；若啟動時未指定 `WORKSPACE_OWNER_UIN`，終端機會自動印出一組一次性創始管理員認領碼（`OWNER-XXXX-YYYY`），傳送 `/join-workspace OWNER-XXXX-YYYY` 即可完成綁定並自動啟用頻道列。
 
 ---
 
