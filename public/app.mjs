@@ -1354,7 +1354,7 @@ function openPrivacyPolicyDrawer() {
       <div class="kv-line"><span class="kv-key">個人對話與附件</span><span class="kv-val">發送前於瀏覽器端加密，一般門牌互聊伺服器無私鑰可解開</span></div>
       <div class="kv-line"><span class="kv-key">好友名單與分組</span><span class="kv-val">完整名單只存在你的瀏覽器、備份檔（.tcqkey）或自選綁定的個人 Google Drive。上線時伺服器會拿到名單上的號碼（不含暱稱與分組）以回報誰在線，離線就清掉，不寫進資料庫</span></div>
       <div class="kv-line"><span class="kv-key">你的裝置</span><span class="kv-val">每台一組隨機代號與最後上線時間，用來同步對話；不含機型，14 天沒上線就刪。還沒上線的那台會各留一份加密副本，最多 24 小時</span></div>
-      <div class="kv-line"><span class="kv-key">手機與電子郵件</span><span class="kv-val">領號與聊天不收（若日後使用選用的信箱寄送加密備份檔，信箱僅當下轉交郵件商寄出，資料庫不存不綁定）</span></div>
+      <div class="kv-line"><span class="kv-key">手機與電子郵件</span><span class="kv-val">領號與聊天不收。只有你選擇把備份寄到 Email 時才會用到信箱，交給寄信商（Resend）寄出那一封，我們的資料庫不存，也不綁定號碼</span></div>
     `;
 
     const sec2 = document.createElement("section");
