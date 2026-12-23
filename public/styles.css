@@ -3199,6 +3199,163 @@ body.gate-panel-open {
   }
 }
 
+.gp-notice {
+  margin-bottom: 20px;
+  padding: 14px 16px;
+  border: 1px solid var(--d-line);
+  border-left: 4px solid var(--d-amber);
+  border-radius: 4px;
+  background: var(--d-paper);
+  font-size: 16px;
+}
+
+.gp-notice-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.gp-notice-acts .d-btn {
+  padding: 12px 16px;
+  font-size: 16px;
+}
+
+#link-restore-field:not(:first-child) {
+  margin-top: 14px;
+}
+
+#btn-toggle-link-field.hidden + #link-restore-field {
+  margin-top: 0;
+}
+
+/* ---------- 備份表單 ---------- */
+
+.backup-lead p,
+.backup-section .field-label {
+  font-size: 15px;
+}
+
+.backup-pass-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+
+.backup-pass-row .btn {
+  white-space: nowrap;
+}
+
+.backup-pass-row .input,
+.backup-places .input {
+  font-size: 16px;
+}
+
+.backup-places {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.backup-places legend {
+  margin-bottom: 8px;
+  padding: 0;
+}
+
+.backup-places label,
+.backup-bot {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-ctrl);
+  font-size: 15px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.backup-places label.hidden {
+  display: none;
+}
+
+.backup-places label:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.backup-places input[type="checkbox"],
+.backup-bot input {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  margin: 2px 0 0;
+}
+
+.backup-places small {
+  display: block;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.backup-section .btn-lg {
+  width: 100%;
+  min-height: 48px;
+  font-size: 16px;
+}
+
+.backup-done {
+  margin: 0;
+  padding-left: 1.2em;
+  font-size: 15px;
+  line-height: 1.7;
+}
+
+.backup-url {
+  text-align: center;
+  color: var(--text-secondary);
+}
+
+.drawer-more summary {
+  font-size: 13.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.drawer-more[open] summary {
+  margin-bottom: 10px;
+}
+
+.drawer-confirm {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(8, 9, 12, 0.5);
+}
+
+.drawer-confirm-card {
+  display: grid;
+  gap: 12px;
+  width: min(340px, 100%);
+  padding: 20px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-ctrl);
+  background: var(--bg-elev);
+}
+
+.drawer-confirm-card h4 {
+  font-size: 18px;
+}
+
+.drawer-confirm-card .btn {
+  min-height: 44px;
+}
+
 /* 掃碼加裝置 */
 .devlink-qr {
   width: min(240px, 100%);

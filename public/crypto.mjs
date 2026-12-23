@@ -11,7 +11,7 @@
  * - Mandatory expectedSignPubX / resolver check & timestamp skew window in `openEnvelope`.
  * - 256-byte bucketed payload padding to reduce ciphertext length side-channels.
  * - Non-extractable `CryptoKey` support for browser IndexedDB private key storage.
- * - Rescue Vault (.tcqkey): 600,000-iteration PBKDF2-HMAC-SHA256 + AES-256-GCM, >=12-char passphrase, no plaintext UIN metadata.
+ * - Rescue Vault (.tcqkey): 600,000-iteration PBKDF2-HMAC-SHA256 + AES-256-GCM, >=8-char letter+digit passphrase, no plaintext UIN metadata.
  * - Built-in SHA-256 Proof-of-Work (`solvePow` / `verifyPow`) for Sybil-resistant registration.
  */
 
@@ -445,16 +445,32 @@ export async function openEnvelope({
   return inner;
 }
 
+const COMMON_PASSWORD_WORDS =
+  /^(a+|abc|abcd|abcde|abcdef|qwe|qwer|qwert|qwerty|asd|asdf|asdfgh|zxc|zxcv|zxcvbn|qaz|qazwsx|pass|password|passw|admin|root|test|user|welcome|letmein|iloveyou|love|hello|taiwan|tcq)$/;
+
 /**
- * Encrypt local Rescue Vault (.tcqkey) with user-chosen passphrase (>= 12 chars)
+ * 備份檔可以離線一直猜，所以擋掉太短、只有數字和太常見的密碼。
+ * 回傳錯誤說明；空字串代表可以用。
+ */
+export function checkBackupPassword(passphrase) {
+  const pwd = String(passphrase || "");
+  if (pwd.length < 8) return "密碼至少要 8 個字，要有英文和數字。";
+  if (new Set(pwd).size < 4) return "這組密碼太好猜了，請換一組。";
+  if (pwd.length >= 12 && /\D/.test(pwd)) return "";
+  if (!/[A-Za-z]/.test(pwd) || !/\d/.test(pwd)) return "密碼要同時有英文和數字。";
+  if (COMMON_PASSWORD_WORDS.test(pwd.toLowerCase().replace(/[^a-z]/g, ""))) return "這組密碼太常見，很容易被猜到，請換一組。";
+  return "";
+}
+
+/**
+ * Encrypt local Rescue Vault (.tcqkey) with a user-chosen passphrase (see checkBackupPassword)
  * Uses 600,000 PBKDF2-HMAC-SHA256 iterations + AES-256-GCM.
  * Strips plaintext UIN from outer wrapper to prevent file-level identity correlation.
  */
 export async function encryptRescueVault(vaultObject, passphrase) {
   const pwd = String(passphrase || "");
-  if (pwd.length < 12) {
-    throw new Error("救援包密碼長度至少需 12 個字元，以防範離線暴力破解");
-  }
+  const weak = checkBackupPassword(pwd);
+  if (weak) throw new Error(weak);
   const iterations = 600000;
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));

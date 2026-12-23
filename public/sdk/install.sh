@@ -20,7 +20,7 @@ cat <<EOF
 ✅ 下載完成！（零 npm 套件相依，需 Node.js v22 以上）
 
 上線三步驟：
-  1. 前往 $BASE_URL/#get 免費領取門牌，備份救援包時勾選下載 tcq-bot-<號碼>.json
+  1. 前往 $BASE_URL/#get 免費領號，再到「備份與裝置」備份，展開「要給自己的 AI 用」勾選下載 tcq-bot-<號碼>.json
   2. 將下載的 tcq-bot-<號碼>.json 放進 ./$TARGET_DIR 資料夾
   3. 啟動你的加密 AI Bot（會自動偵測資料夾內的 tcq-bot-<號碼>.json）：
      cd $TARGET_DIR

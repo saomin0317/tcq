@@ -62,6 +62,13 @@ async function login(page, acc) {
   await connected(page, acc.uin);
 }
 
+/** 還沒重新備份時會先被攔一次 */
+async function closeDrawer(page) {
+  await page.locator("#btn-drawer-close").first().click({ timeout: 1500 }).catch(() => {});
+  const leave = page.locator('.drawer-confirm [data-role="leave"]');
+  if (await leave.isVisible()) await leave.click();
+}
+
 async function openChat(page, uin) {
   const back = page.locator("#btn-mobile-back");
   if (await back.isVisible().catch(() => false)) await back.click();
@@ -223,9 +230,10 @@ async function main() {
       assert.notEqual(a.signPub, before.signPub, "鎖定的私鑰應換新");
       assert.ok(!a.pending && !a.hasJwk && !b.hasJwk, "兩台私鑰都應鎖定且無殘留");
       assert.ok(has(friend.uin, "加手機之前的訊息", "out")(b), "舊對話應帶到手機");
-      await pc.page.locator('[data-role="backup"]').click();
-      await pc.page.locator('input[name="pass1"]').waitFor();
+      await pc.page.locator('input[name="backupPass"]').waitFor();
       await pc.page.locator("#btn-drawer-close").first().click();
+      await pc.page.locator('.drawer-confirm [data-role="leave"]').click();
+      assert.ok(await pc.page.locator("#backup-banner").isVisible(), "換鑰後沒重新備份應留下提醒");
     });
 
     await step("L-2. 兩台重新整理後仍維持登入", async () => {
@@ -323,7 +331,7 @@ async function main() {
 
       await tablet.page.goto("about:blank");
       await sleep(300);
-      await pc.page.locator("#btn-drawer-close").click({ timeout: 1500 }).catch(() => {});
+      await closeDrawer(pc.page);
       const four = await newDevice("第四台");
       const url2 = await showQr(pc.page);
       await four.page.goto(url2);
@@ -332,7 +340,7 @@ async function main() {
       await tablet.page.goto(BASE);
       await tablet.page.getByText("這台的金鑰已失效").first().waitFor({ timeout: 10000 });
 
-      await pc.page.locator("#btn-drawer-close").click({ timeout: 1500 }).catch(() => {});
+      await closeDrawer(pc.page);
       const url3 = await showQr(pc.page);
       await tablet.page.goto(url3);
       await tablet.page.getByText("我知道，繼續").click();
@@ -347,7 +355,7 @@ async function main() {
     });
 
     await step("L-4. 數字錯 3 次即取消、關掉畫面即失效、首頁貼連結也能加入", async () => {
-      await pc.page.locator("#btn-drawer-close").click({ timeout: 1500 }).catch(() => {});
+      await closeDrawer(pc.page);
       let url = await showQr(pc.page);
       const other = await newDevice("路人", mobile);
       await other.page.goto(url);
@@ -365,7 +373,7 @@ async function main() {
       await pc.page.locator(".devlink-qr svg").waitFor();
       await pc.page.locator('[data-role="copy"]').click();
       url = await pc.page.evaluate(() => navigator.clipboard.readText());
-      await pc.page.locator("#btn-drawer-close").first().click();
+      await closeDrawer(pc.page);
       await sleep(300);
       assert.equal((await linkSocketResult(await linkRoomId(parseLinkText(url)))).reason, "not_found", "關掉畫面後 QR 應失效");
       assert.equal((await linkSocketResult(await linkRoomId((await generateLinkKeyPair()).pub))).reason, "not_found");
@@ -374,6 +382,7 @@ async function main() {
       await other.page.goto(BASE);
       await other.page.locator('a[href="#login"]').first().click();
       await shot(other.page, "9-phone-gate");
+      if (!(await other.page.locator("#link-restore-input").isVisible())) await other.page.locator("#btn-toggle-link-field").click();
       await other.page.locator("#link-restore-input").fill(url);
       await other.page.locator("#form-link-restore button").click();
       await enterCode(pc.page, await readCode(other.page));
@@ -382,7 +391,7 @@ async function main() {
     });
 
     await step("S-5. 在電腦封鎖 → 手機同步封鎖", async () => {
-      await pc.page.locator("#btn-drawer-close").click({ timeout: 1500 }).catch(() => {});
+      await closeDrawer(pc.page);
       await openChat(pc.page, friend.uin);
       await pc.page.locator("#btn-block-contact").click();
       await pc.page.locator("#btn-block-contact").click();

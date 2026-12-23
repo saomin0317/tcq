@@ -19,7 +19,7 @@ export const GDRIVE_VAULT_FORMAT = "tcq-gdrive-vault-v1";
 export const GDRIVE_KDF_ITERATIONS = 600000;
 export const MIN_GDRIVE_KDF_ITERATIONS = 600000;
 export const MAX_GDRIVE_KDF_ITERATIONS = 2000000;
-export const MIN_SYNC_PASSPHRASE_LEN = 12;
+export const MIN_SYNC_PASSPHRASE_LEN = 8;
 
 export const LS_OAUTH_STATE_KEY = "tcq_gdrive_oauth_state_v1";
 export const LS_CUSTOM_CLIENT_ID_KEY = "tcq_gdrive_client_id_v1";

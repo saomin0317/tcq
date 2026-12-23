@@ -15,6 +15,7 @@ import {
   signText,
   sealEnvelope,
   openEnvelope,
+  checkBackupPassword,
   encryptRescueVault,
   decryptRescueVault,
   toBase64Url,
@@ -286,6 +287,7 @@ function createEmptyState() {
     archivedGuests: [], // [{ contact, messages, archivedAt }] (max 100, recoverable)
     invites: [],  // [{ code, used, giftedTo, createdAt }]
     inviteClaimEligibleAt: null,
+    backup: { neededAt: 0, doneAt: 0 }, // 有新鑰匙還沒備份時 neededAt > doneAt
     workspaces: {}, // hubUin -> { workspaceName, role, activeChannel, channels, members }
     chats: {}     // uin -> Message[]
   };
@@ -330,6 +332,15 @@ const dom = {
   btnHeroReroll: $("btn-hero-reroll"),
   btnHeroChat100: $("btn-hero-chat-100"),
   claimWinTitle: $("claim-win-title"),
+  backupBanner: $("backup-banner"),
+  backupBannerText: $("backup-banner-text"),
+  btnBackupNow: $("btn-backup-now"),
+  inAppNotice: $("inapp-notice"),
+  btnInAppOpen: $("btn-inapp-open"),
+  btnInAppCopy: $("btn-inapp-copy"),
+  iosTabNotice: $("ios-tab-notice"),
+  btnToggleLinkField: $("btn-toggle-link-field"),
+  linkField: $("link-restore-field"),
   gatePanel: $("gate-panel"),
   gatePanelBackdrop: $("gate-panel-backdrop"),
   btnGatePanelClose: $("btn-gate-panel-close"),
@@ -551,6 +562,11 @@ function runVaultWriteExclusive(fn) {
 function mergeDiskIntoCurrentState(disk) {
   if (!disk || !disk.identity || disk.identity.isGuest) return;
   if (!state.identity || disk.identity.id !== state.identity.id) return;
+
+  state.backup = {
+    neededAt: Math.max(Number(state.backup?.neededAt || 0), Number(disk.backup?.neededAt || 0)),
+    doneAt: Math.max(Number(state.backup?.doneAt || 0), Number(disk.backup?.doneAt || 0))
+  };
 
   // Merge contacts added by other tabs (skip any removed/blocked in this tab)
   const diskContacts = disk.contacts || {};
@@ -1190,8 +1206,58 @@ function updateAudioButton() {
    Slide-Over Drawer System
    ========================================================================== */
 
-function openDrawer(title, renderFn, { keepBackupJwks = false } = {}) {
+function needsBackup() {
+  if (!state.identity || state.identity.isGuest) return false;
+  return Number(state.backup?.neededAt || 0) > Number(state.backup?.doneAt || 0);
+}
+
+function markBackupNeeded() {
+  state.backup = { neededAt: Math.max(Date.now(), Number(state.backup?.doneAt || 0) + 1), doneAt: Number(state.backup?.doneAt || 0) };
+}
+
+function renderBackupBanner() {
+  const show = needsBackup();
+  dom.backupBanner.classList.toggle("hidden", !show);
+  if (show) {
+    dom.backupBannerText.textContent = `還沒備份。換手機或清掉瀏覽器，${getUinLabel(state.identity.id)} 就回不來了。`;
+  }
+  dom.workspace.classList.toggle("has-guest-banner", show || Boolean(state.identity?.isGuest));
+}
+
+let drawerGuardsBackup = false;
+
+/** 使用者按 ×、灰底或 Esc；還沒備份時先攔一次 */
+function requestCloseDrawer() {
+  if (!drawerGuardsBackup || !needsBackup()) {
+    closeDrawer();
+    return;
+  }
+  if (dom.drawerPanel.querySelector(".drawer-confirm")) return;
+  const box = document.createElement("div");
+  box.className = "drawer-confirm";
+  box.setAttribute("role", "alertdialog");
+  box.setAttribute("aria-label", "還沒備份");
+  box.innerHTML = `
+    <div class="drawer-confirm-card">
+      <h4>還沒備份</h4>
+      <p>換手機或清掉瀏覽器，${escapeHtml(getUinLabel(state.identity.id))} 就回不來了，我們也救不回來。</p>
+      <button type="button" class="btn btn-primary" data-role="stay">先備份</button>
+      <button type="button" class="btn" data-role="leave">我知道，先聊</button>
+    </div>
+  `;
+  box.querySelector('[data-role="stay"]').addEventListener("click", () => {
+    box.remove();
+    dom.drawerBody.querySelector('input[name="backupPass"]')?.focus();
+  });
+  box.querySelector('[data-role="leave"]').addEventListener("click", closeDrawer);
+  dom.drawerPanel.appendChild(box);
+  box.querySelector('[data-role="stay"]').focus();
+}
+
+function openDrawer(title, renderFn, { keepBackupJwks = false, guardBackup = false } = {}) {
   cancelLinkSession();
+  dom.drawerPanel.querySelector(".drawer-confirm")?.remove();
+  drawerGuardsBackup = guardBackup;
   if (!keepBackupJwks) {
     ephemeralBackupJwks = null;
   }
@@ -1246,6 +1312,11 @@ function clearGatePanelHash() {
   }
 }
 
+function setLinkFieldOpen(open) {
+  dom.linkField.classList.toggle("hidden", !open);
+  dom.btnToggleLinkField.setAttribute("aria-expanded", String(open));
+}
+
 /** 登入說明分手機與電腦兩種，預設依目前裝置判斷 */
 function setLoginDevice(device) {
   for (const btn of dom.gatePanel.querySelectorAll("[data-login-device]")) {
@@ -1254,6 +1325,9 @@ function setLoginDevice(device) {
   for (const el of dom.gatePanel.querySelectorAll("[data-device-only]")) {
     el.classList.toggle("hidden", el.dataset.deviceOnly !== device);
   }
+  // 手機掃碼就好，貼連結的欄位先收起來
+  dom.btnToggleLinkField.classList.toggle("hidden", device !== "phone");
+  setLinkFieldOpen(device !== "phone");
 }
 
 function switchGatePanelTab(tab) {
@@ -1278,9 +1352,9 @@ function openPrivacyPolicyDrawer() {
       <h4>1. 我們看不到、也不預設收集的資料</h4>
       <p class="field-hint">一般門牌互聊採裝置端端對端加密架構（X25519 金鑰協商 + AES-256-GCM 密封加密 + Ed25519 收件綁定簽章），以下資料不會以明文留存於伺服器：</p>
       <div class="kv-line"><span class="kv-key">個人對話與附件</span><span class="kv-val">發送前於瀏覽器端加密，一般門牌互聊伺服器無私鑰可解開</span></div>
-      <div class="kv-line"><span class="kv-key">好友名單與分組</span><span class="kv-val">完整名單只存在你的瀏覽器、.tcqkey 救援包或自選綁定的個人 Google Drive。上線時伺服器會拿到名單上的號碼（不含暱稱與分組）以回報誰在線，離線就清掉，不寫進資料庫</span></div>
+      <div class="kv-line"><span class="kv-key">好友名單與分組</span><span class="kv-val">完整名單只存在你的瀏覽器、備份檔（.tcqkey）或自選綁定的個人 Google Drive。上線時伺服器會拿到名單上的號碼（不含暱稱與分組）以回報誰在線，離線就清掉，不寫進資料庫</span></div>
       <div class="kv-line"><span class="kv-key">你的裝置</span><span class="kv-val">每台一組隨機代號與最後上線時間，用來同步對話；不含機型，14 天沒上線就刪。還沒上線的那台會各留一份加密副本，最多 24 小時</span></div>
-      <div class="kv-line"><span class="kv-key">手機與電子郵件</span><span class="kv-val">領號與聊天不收（若日後使用選用的信箱寄送加密救援包，信箱僅當下轉交郵件商寄出，資料庫不存不綁定）</span></div>
+      <div class="kv-line"><span class="kv-key">手機與電子郵件</span><span class="kv-val">領號與聊天不收（若日後使用選用的信箱寄送加密備份檔，信箱僅當下轉交郵件商寄出，資料庫不存不綁定）</span></div>
     `;
 
     const sec2 = document.createElement("section");
@@ -1313,7 +1387,7 @@ function openTermsDisclaimerDrawer() {
     sec1.className = "drawer-section";
     sec1.innerHTML = `
       <h4>1. 私鑰自管與遺失免責</h4>
-      <p class="field-hint">TCQ 不保管使用者私鑰與密碼。換裝置或清除瀏覽器資料後，須憑自行備份之 .tcqkey 救援包與原設定密碼還原；兩者任一遺失時，平台於技術上無法代為重設或救回帳號與對話。</p>
+      <p class="field-hint">TCQ 不保管使用者私鑰與密碼。換裝置或清除瀏覽器資料後，須憑自行保存之備份檔（.tcqkey）與原設定密碼還原；兩者任一遺失時，平台於技術上無法代為重設或救回帳號與對話。</p>
     `;
 
     const sec2 = document.createElement("section");
@@ -1328,7 +1402,7 @@ function openTermsDisclaimerDrawer() {
     sec3.innerHTML = `
       <h4>3. 門牌資源回收與服務可用性</h4>
       <p class="field-hint">• 免費核發之 100–999 號段於全站剩餘空號低於 100 組時，系統得自動釋出連續超過 90 天未連線之閒置門牌；若使用人數持續增加，系統亦將視情況開放 4 位數門牌號段。</p>
-      <p class="field-hint">• 本服務由薩摩創意（Satsuma Creative）依現況提供，不保證網路零中斷，重要聯絡人與紀錄請定期匯出救援包自行備份。</p>
+      <p class="field-hint">• 本服務由薩摩創意（Satsuma Creative）依現況提供，不保證網路零中斷，重要聯絡人與紀錄請定期重新備份。</p>
     `;
 
     const sec4 = document.createElement("section");
@@ -1344,6 +1418,9 @@ function openTermsDisclaimerDrawer() {
 
 function closeDrawer() {
   cancelLinkSession();
+  dom.drawerPanel.querySelector(".drawer-confirm")?.remove();
+  drawerGuardsBackup = false;
+  renderBackupBanner();
   ephemeralBackupJwks = null;
   dom.drawerBackdrop.classList.remove("open");
   dom.drawerPanel.classList.remove("open");
@@ -1402,11 +1479,12 @@ async function reconcilePendingKeyRotation({ allowClearOnConfirmedOld = false } 
         encPrivKey: pending.encPrivKey,
         prevEncKeys: nextPrevEncKeys
       };
+      if (!pending.fromOtherDevice) markBackupNeeded();
       await persistState({ mergeDisk: false });
       shouldBroadcastKeyRotated = !pending.fromOtherDevice;
       closeAllP2P();
       if (!pending.forDeviceLink) {
-        showToast("已完成金鑰輪換自動對帳，先前下載的 .tcqkey 救援包已正式啟用", { variant: "success" });
+        showToast("已完成金鑰輪換自動對帳，請到「備份與裝置」重新備份", { variant: "success" });
       }
       return "committed";
     }
@@ -1458,11 +1536,12 @@ async function reconcilePendingKeyRotation({ allowClearOnConfirmedOld = false } 
               encPrivKey: pending.encPrivKey,
               prevEncKeys: nextPrevEncKeys
             };
+            if (!pending.fromOtherDevice) markBackupNeeded();
             await persistState({ mergeDisk: false });
             shouldBroadcastKeyRotated = true;
             closeAllP2P();
             if (!pending.forDeviceLink) {
-              showToast("已完成金鑰輪換自動對帳，先前下載的 .tcqkey 救援包已正式啟用", { variant: "success" });
+              showToast("已完成金鑰輪換自動對帳，請到「備份與裝置」重新備份", { variant: "success" });
             }
             return "committed";
           }
@@ -1486,11 +1565,12 @@ async function reconcilePendingKeyRotation({ allowClearOnConfirmedOld = false } 
         encPrivKey: pending.encPrivKey,
         prevEncKeys: nextPrevEncKeys
       };
+      if (!pending.fromOtherDevice) markBackupNeeded();
       await persistState({ mergeDisk: false });
       shouldBroadcastKeyRotated = true;
       closeAllP2P();
       if (!pending.forDeviceLink) {
-        showToast("已自動補送並完成金鑰輪換對帳，先前下載的救援包已正式啟用", { variant: "success" });
+        showToast("已自動補送並完成金鑰輪換對帳，請到「備份與裝置」重新備份", { variant: "success" });
       }
       return "committed";
     }
@@ -1830,6 +1910,7 @@ function showGateView(initialError = "") {
   dom.btnInvitesTop.classList.add("hidden");
   dom.btnVaultTop.classList.add("hidden");
   dom.guestBanner.classList.add("hidden");
+  dom.backupBanner.classList.add("hidden");
 
   showFeedback(dom.gateGlobalFeedback, initialError, initialError ? "error" : "");
   loadGateInfoAndPlaza();
@@ -2213,6 +2294,7 @@ async function handleRegisterSubmit(e) {
       encPrivJwk: bundle.encPrivJwk
     };
 
+    markBackupNeeded();
     await persistState({ mergeDisk: false });
     if (window.location.pathname !== "/") {
       window.history.replaceState({}, "", "/");
@@ -2220,7 +2302,7 @@ async function handleRegisterSubmit(e) {
 
     enterWorkspaceView();
     connectWebSocket();
-    openPostRegisterDrawer(assignedUin, res.newInvites || [], ephemeralBackupJwks);
+    openPostRegisterDrawer(assignedUin);
   } catch (err) {
     showFeedback(dom.regFeedback, err.message, "error");
     if (dom.regUinHint && String(err.message || "").includes("已被領取")) {
@@ -2243,7 +2325,7 @@ async function handleRegisterSubmit(e) {
 
 async function verifyAndCommitRestoredVault(decrypted, { requireConfirmIfExisting = true, onNeedConfirm = null } = {}) {
   if (!decrypted?.identity?.id || !decrypted?.identity?.signPrivJwk || !decrypted?.identity?.encPrivJwk) {
-    throw new Error("救援包內容缺少完整身分金鑰。");
+    throw new Error("備份檔內容缺少完整身分金鑰。");
   }
 
   const normalized = normalizeLoadedState(decrypted);
@@ -2253,7 +2335,7 @@ async function verifyAndCommitRestoredVault(decrypted, { requireConfirmIfExistin
   // Verify restored public key matches server account directory BEFORE overwriting local state (Fix #15)
   const lookup = await apiFetch(`/api/lookup/${encodeURIComponent(targetId)}`);
   if (!lookup.account || lookup.account.signPub !== restoredSignPub) {
-    throw new Error(`此救援包中的金鑰與伺服器門牌 #${targetId} 的公鑰紀錄不符，已拒絕還原。`);
+    throw new Error(`此備份檔中的金鑰與伺服器門牌 #${targetId} 的公鑰紀錄不符，已拒絕還原。`);
   }
 
   const existingSaved = await dbGet(DB_KEY_CITIZEN);
@@ -2281,6 +2363,7 @@ async function verifyAndCommitRestoredVault(decrypted, { requireConfirmIfExistin
     encPrivKey
   };
 
+  normalized.backup = { neededAt: 0, doneAt: Date.now() };
   disconnectWebSocket();
   closeAllP2P();
   removedInThisTab.clear();
@@ -2307,16 +2390,16 @@ async function handleRestoreSubmit(e) {
   const file = dom.restoreFile.files?.[0];
   const passphrase = dom.restorePassphrase.value;
   if (!file) {
-    showFeedback(dom.restoreFeedback, "請先選擇 .tcqkey 救援包檔案。", "error");
+    showFeedback(dom.restoreFeedback, "請先選擇備份檔（.tcqkey）。", "error");
     return;
   }
   if (!passphrase) {
-    showFeedback(dom.restoreFeedback, "請輸入救援包密碼。", "error");
+    showFeedback(dom.restoreFeedback, "請輸入備份檔密碼。", "error");
     return;
   }
 
   dom.btnSubmitRestore.disabled = true;
-  dom.btnSubmitRestore.textContent = "正在解密並驗證救援包...";
+  dom.btnSubmitRestore.textContent = "正在解密並驗證備份檔...";
   showFeedback(dom.restoreFeedback, "");
 
   try {
@@ -2348,7 +2431,7 @@ async function handleRestoreSubmit(e) {
           try {
             await verifyAndCommitRestoredVault(decrypted, { requireConfirmIfExisting: false });
           } catch (err2) {
-            showFeedback(dom.restoreFeedback, err2.message || "救援包還原失敗。", "error");
+            showFeedback(dom.restoreFeedback, err2.message || "備份檔還原失敗。", "error");
           }
         });
         cancelBtn.addEventListener("click", () => showFeedback(dom.restoreFeedback, ""));
@@ -2359,10 +2442,10 @@ async function handleRestoreSubmit(e) {
       }
     });
   } catch (err) {
-    showFeedback(dom.restoreFeedback, err.message || "救援包解密失敗。", "error");
+    showFeedback(dom.restoreFeedback, err.message || "備份檔解密失敗。", "error");
   } finally {
     dom.btnSubmitRestore.disabled = false;
-    dom.btnSubmitRestore.textContent = "用救援包登入";
+    dom.btnSubmitRestore.textContent = "用備份檔登入";
   }
 }
 
@@ -2705,6 +2788,7 @@ async function upgradeGuestWithInvite(
     } catch {
       // Ignore
     }
+    markBackupNeeded();
     await persistState();
 
     if (window.location.pathname !== "/") {
@@ -2720,7 +2804,7 @@ async function upgradeGuestWithInvite(
     connectWebSocket();
 
     showToast(`已升級為正式公民門牌 #${newUin}，原本的對話紀錄已完整保留`, { variant: "success" });
-    openPostRegisterDrawer(newUin, res.newInvites || [], ephemeralBackupJwks);
+    openPostRegisterDrawer(newUin);
     return true;
   } catch (err) {
     showFeedback(feedbackEl, err.message || "升級失敗，請檢查邀請碼。", "error");
@@ -2747,7 +2831,7 @@ function enterWorkspaceView() {
   dom.btnInvitesTop.classList.toggle("hidden", isGuest);
   dom.btnVaultTop.classList.toggle("hidden", isGuest);
   dom.guestBanner.classList.toggle("hidden", !isGuest);
-  dom.workspace.classList.toggle("has-guest-banner", isGuest);
+  renderBackupBanner();
 
   if (isGuest) {
     dom.guestBannerText.textContent = `臨時訪客模式（${state.identity.id}）· 臨時訪客訊息僅於對方在線時即時轉發，不在線時不會保留；若需離線信箱留言，請點選右側按鈕免費領取正式門牌。`;
@@ -2944,7 +3028,7 @@ async function openOrAddContactByUin(rawUin, tier = null, sendHello = true) {
     return false;
   }
   if (state.blockedUins?.[uin]) {
-    showFeedback(dom.addContactFeedback, `門牌 #${uin} 已在封鎖名單中，請先於「救援包」面板解除封鎖。`, "error");
+    showFeedback(dom.addContactFeedback, `門牌 #${uin} 已在封鎖名單中，請先於「備份與裝置」面板解除封鎖。`, "error");
     return false;
   }
 
@@ -5725,6 +5809,8 @@ async function rotateKeysForDeviceLink() {
     };
     await persistState({ mergeDisk: false });
   }
+  markBackupNeeded();
+  await persistState({ mergeDisk: false });
   if (gdriveCfg?.hasRemoteIdVault) {
     gdriveCfg.hasRemoteIdVault = false; // 雲端那份是舊鑰，已不能還原
     await saveGdriveSyncConfig();
@@ -5805,7 +5891,7 @@ async function openAddDeviceDrawer() {
         <div class="inline-feedback hidden" data-role="fb"></div>
         ${
           willRotate
-            ? `<p class="field-hint" data-role="rotate-note">這台的私鑰已鎖定，所以會自動換一把新的給兩台用。好友不用重加，但先前的救援包檔案和 Google Drive 裡的鑰匙備份會失效，完成後請重新備份。${
+            ? `<p class="field-hint" data-role="rotate-note">這台的私鑰已鎖定，所以會自動換一把新的給兩台用。好友不用重加，但先前的備份檔和 Google Drive 裡的鑰匙備份會失效，完成後接著重新備份一次就好。${
                 ownDeviceCount > 1 ? "其他已登入的裝置請先打開 TCQ，否則那台要重新掃碼。" : ""
               }</p>`
             : ""
@@ -5818,7 +5904,7 @@ async function openAddDeviceDrawer() {
       body.appendChild(sec);
       startAddDeviceSession(sec, willRotate);
     },
-    { keepBackupJwks: true }
+    { keepBackupJwks: true, guardBackup: true }
   );
 }
 
@@ -5954,30 +6040,36 @@ async function startAddDeviceSession(sec, willRotate) {
 }
 
 function renderAddDeviceSuccess(sec, rotated) {
+  const label = escapeHtml(getUinLabel(state.identity.id));
   sec.innerHTML = `
-    <div class="inline-feedback success">新裝置已登入 ${escapeHtml(getUinLabel(state.identity.id))}。之後兩台的對話會自動同步。</div>
-    ${
-      rotated
-        ? `<p class="field-hint">金鑰已更新，先前下載的救援包和 Google Drive 裡的私鑰備份都不能用了，請現在重新下載。</p>
-           <button type="button" class="btn btn-primary" data-role="backup">重新下載救援包</button>`
-        : `<button type="button" class="btn btn-primary" data-role="close">完成</button>`
-    }
+    <div class="inline-feedback success">新裝置已登入 ${label}。之後兩台的對話會自動同步。</div>
+    ${rotated ? `<p>還差一步：以前的備份已經不能用了，現在重新備份一次。</p>` : `<button type="button" class="btn btn-primary" data-role="close">完成</button>`}
   `;
-  sec.querySelector('[data-role="backup"]')?.addEventListener("click", () => openVaultDrawer());
   sec.querySelector('[data-role="close"]')?.addEventListener("click", () => closeDrawer());
+  if (rotated) buildBackupForm(sec.parentElement);
   showToast("新裝置已加入", { variant: "success" });
+}
+
+/** LINE、FB、IG 等 App 內建的瀏覽器：在裡面領號或登入，下次會找不到 */
+function isInAppBrowser() {
+  return /\bLine\/|FBAN|FBAV|Instagram|MicroMessenger/i.test(navigator.userAgent);
+}
+
+/** iPhone／iPad 的 Safari 分頁（不是從主畫面圖示打開的） */
+function isIosBrowserTab() {
+  return (
+    (/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)) &&
+    !window.matchMedia("(display-mode: standalone)").matches &&
+    !navigator.standalone
+  );
 }
 
 /** 新裝置端：開啟 /link#<公鑰> 或在首頁貼上連結 */
 async function openJoinDeviceDrawer(hostPub) {
   const saved = await dbGet(DB_KEY_CITIZEN);
   const current = saved?.identity && !saved.identity.isGuest ? saved.identity.id : null;
-  const ua = navigator.userAgent;
-  const inApp = /\bLine\/|FBAN|FBAV|Instagram|MicroMessenger/i.test(ua);
-  const isIosTab =
-    (/iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) &&
-    !window.matchMedia("(display-mode: standalone)").matches &&
-    !navigator.standalone;
+  const inApp = isInAppBrowser();
+  const isIosTab = isIosBrowserTab();
   const url = `${window.location.origin}/link#${hostPub}`;
 
   openDrawer("登入這台裝置", (body) => {
@@ -6004,7 +6096,7 @@ async function openJoinDeviceDrawer(hostPub) {
     }
     if (current || isIosTab) {
       const warn = current
-        ? `<div class="inline-feedback error">這台目前登入的是 #${escapeHtml(current)}。如果要加入的是同一個號碼，對話會合併；如果是另一個號碼，#${escapeHtml(current)} 會從這台移除，沒有救援包就救不回來。</div>`
+        ? `<div class="inline-feedback error">這台目前登入的是 #${escapeHtml(current)}。如果要加入的是同一個號碼，對話會合併；如果是另一個號碼，#${escapeHtml(current)} 會從這台移除，沒有備份檔就救不回來。</div>`
         : "";
       const ios = isIosTab
         ? `<p class="field-hint">想在 iPhone 收到通知的話，請先「複製連結」，把 TCQ 加入主畫面，再從桌面圖示打開並貼上連結。主畫面版和 Safari 的資料是分開的。</p>`
@@ -6313,7 +6405,7 @@ function connectWebSocket() {
       dom.wsLabel.textContent = "驗證失敗";
       const reasonMsg =
         code === 4004
-          ? "伺服器查無此門牌號碼，已停止自動重連。請重新入籍或匯入正確的救援包。"
+          ? "伺服器查無此門牌號碼，已停止自動重連。請重新入籍或匯入正確的備份檔。"
           : code === 4001
             ? "這台的金鑰已失效，可能是在另一台裝置換過。請在那台按「加裝置」，再用這台掃碼；這台的對話都還在。"
             : "門牌身分參數無效，已停止自動重連。";
@@ -6641,7 +6733,7 @@ async function sendEncryptedVaultToEmail(encryptedObj, rawEmail) {
   const email = String(rawEmail || "").trim();
   if (!email) return { skipped: true };
   if (!state.identity || state.identity.isGuest) {
-    throw new Error("僅正式門牌可使用加密救援包寄送功能");
+    throw new Error("僅正式門牌可使用加密備份檔寄送功能");
   }
   const canonicalJson = JSON.stringify({
     format: encryptedObj.format,
@@ -6898,10 +6990,10 @@ function buildLegacyInstantLockBox(parentEl, onLocked = null) {
   lockWrap.style.marginTop = "10px";
   lockWrap.innerHTML = `
     <div data-role="lock-step1">
-      <button type="button" class="btn btn-sm" data-role="arm-lock">我先前已下載過救援包，立即鎖定本機私鑰</button>
+      <button type="button" class="btn btn-sm" data-role="arm-lock">我先前已下載過備份檔，立即鎖定本機私鑰</button>
     </div>
     <div class="inline-feedback hidden" data-role="lock-step2" style="margin-top:8px;">
-      <div style="margin-bottom:8px;">確定先前已妥善保存 .tcqkey 救援包？鎖定後此瀏覽器將無法再匯出舊私鑰（未來仍可透過線上換發新金鑰重新備份）。</div>
+      <div style="margin-bottom:8px;">確定先前已妥善保存備份檔（.tcqkey）？鎖定後此瀏覽器將無法再匯出舊私鑰（未來仍可透過線上換發新金鑰重新備份）。</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         <button type="button" class="btn btn-primary btn-sm" data-role="confirm-lock">確認立即鎖定私鑰</button>
         <button type="button" class="btn btn-sm" data-role="cancel-lock">取消</button>
@@ -6940,160 +7032,313 @@ function buildLegacyInstantLockBox(parentEl, onLocked = null) {
   parentEl.appendChild(lockWrap);
 }
 
-function buildVaultBackupSection(
-  parentEl,
-  headingText = "封存加密救援包（.tcqkey）",
-  backupJwks = null,
-  { showInstantLockOption = false, onLocked = null } = {}
-) {
-  const hasExtractableJwks = Boolean(
-    (backupJwks && backupJwks.signPrivJwk && backupJwks.encPrivJwk) ||
-    (state.identity?.signPrivJwk && state.identity?.encPrivJwk)
-  );
+/** 雲端已有備份、但密碼對不上時丟出，畫面會問要不要用這台的資料取代 */
+class DrivePasswordMismatch extends Error {}
 
-  if (hasExtractableJwks) {
-    const sec = document.createElement("section");
-    sec.className = "drawer-section";
-    sec.innerHTML = `
-      <h4>${escapeHtml(headingText)}</h4>
-      <p class="field-hint">救援包裡有你的號碼鑰匙、好友名單、邀請碼和全部對話，用你設的密碼鎖住。下載完成後，這個瀏覽器裡的鑰匙就會鎖起來，不能再匯出。</p>
-      <form class="gate-form" novalidate>
-        <div class="field">
-          <label class="field-label">設定救援密碼（至少 12 字元）</label>
-          <input type="password" name="pass1" class="input input-sm" placeholder="輸入至少 12 字元的強密碼" autocomplete="new-password" required>
-        </div>
-        <div class="field">
-          <label class="field-label">再次確認救援密碼</label>
-          <input type="password" name="pass2" class="input input-sm" placeholder="再次輸入密碼" autocomplete="new-password" required>
-        </div>
-        <div class="field ${serverInfo?.emailVaultEnabled ? "" : "hidden"}">
-          <label class="field-label">同步寄送加密救援包至信箱（選填 · 即寄即忘，伺服器不留存信箱）</label>
-          <input type="email" name="vaultEmail" class="input input-sm" placeholder="選填：name@example.com（寄出後不綁定帳號）" autocomplete="off">
-        </div>
-        <label class="field-hint" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-          <input type="checkbox" name="alsoBotJson">
-          <span>同步下載自架 AI Bot 身分金鑰檔（可搭配 <a href="/sdk/" target="_blank" rel="noopener">Bot SDK</a> 直接掛載）</span>
-        </label>
-        <div class="inline-feedback hidden" data-role="fb"></div>
-        <button type="submit" class="btn btn-primary">加密並下載 .tcqkey 救援包</button>
-      </form>
-    `;
-
-    const form = sec.querySelector("form");
-    const fb = sec.querySelector('[data-role="fb"]');
-    const submitBtn = sec.querySelector('button[type="submit"]');
-
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const p1 = form.elements.pass1.value;
-      const p2 = form.elements.pass2.value;
-      if (p1.length < 12) {
-        showFeedback(fb, "救援密碼長度至少需 12 個字元，以防範離線暴力破解。", "error");
-        return;
-      }
-      if (p1 !== p2) {
-        showFeedback(fb, "兩次輸入的密碼不一致。", "error");
-        return;
-      }
-
-      submitBtn.disabled = true;
-      submitBtn.textContent = "正在加密救援包...";
-      showFeedback(fb, "");
-
-      try {
-        const jwks = backupJwks || state.identity;
-        const exportPayload = {
-          ...state,
-          identity: {
-            id: state.identity.id,
-            isGuest: false,
-            signPub: state.identity.signPub,
-            encPub: state.identity.encPub,
-            signPrivJwk: jwks.signPrivJwk,
-            encPrivJwk: jwks.encPrivJwk
-          }
-        };
-        const encrypted = await encryptRescueVault(exportPayload, p1);
-        downloadRescueVaultFile(encrypted, `tcq-${state.identity.id}.tcqkey`);
-        if (form.elements.alsoBotJson?.checked) {
-          downloadRescueVaultFile(
-            {
-              uin: state.identity.id,
-              signPub: state.identity.signPub,
-              encPub: state.identity.encPub,
-              signPrivJwk: jwks.signPrivJwk,
-              encPrivJwk: jwks.encPrivJwk,
-              unusedInvites: getUnusedInvites().map((i) => i.code),
-              serverUrl: window.location.origin,
-              updatedAt: new Date().toISOString()
-            },
-            `tcq-bot-${state.identity.id}.json`
-          );
-        }
-
-        // Immediately lock private keys as non-extractable CryptoKey after backup download!
-        await upgradeIdentityToNonExtractable(state.identity);
-        ephemeralBackupJwks = null;
-        await persistState({ mergeDisk: false });
-
-        let emailNote = "";
-        const vaultEmail = String(form.elements.vaultEmail?.value || "").trim();
-        if (vaultEmail) {
-          try {
-            await sendEncryptedVaultToEmail(encrypted, vaultEmail);
-            emailNote = ` 並已即寄即忘寄送一份加密附件至 ${vaultEmail}（伺服器未留存信箱）。`;
-          } catch (mailErr) {
-            emailNote = mailErr?.unconfigured
-              ? "（註：伺服器目前未啟用雲端郵件閘道，請手動將剛下載的 .tcqkey 寄至信箱備份。）"
-              : `（信箱寄送未成功：${mailErr.message}，請妥善保存剛下載的本機檔案。）`;
-          }
-        }
-
-        showFeedback(
-          fb,
-          `救援包 tcq-${state.identity.id}.tcqkey 已下載，此瀏覽器內的私鑰已同步鎖定為不可匯出（CryptoKey）防竊狀態。${emailNote}`,
-          "success"
-        );
-        showToast("救援包已加密下載，本機私鑰已鎖定防竊", { variant: "success" });
-        if (typeof onLocked === "function") {
-          onLocked();
-        }
-      } catch (err) {
-        showFeedback(fb, err.message || "加密救援包失敗。", "error");
-      } finally {
-        submitBtn.disabled = false;
-        submitBtn.textContent = "加密並下載 .tcqkey 救援包";
-      }
-    });
-
-    if (showInstantLockOption) {
-      buildLegacyInstantLockBox(sec, onLocked);
+/** 換鑰前先確認 Google Drive 這邊沒問題，並備妥同步用的金鑰 */
+async function prepareDriveBackup(token, password, replaceRemote) {
+  const existing = await findAppDataFileByName(token, await computeDriveDataFileName(state.identity.id));
+  if (existing?.id && !replaceRemote) {
+    const env = await downloadAppDataJson(token, existing.id);
+    let unlocked;
+    try {
+      unlocked = await unlockDriveSyncSnapshotWithPassphrase(env, password);
+    } catch {
+      throw new DrivePasswordMismatch("你的 Google Drive 裡已經有備份，用的是另一組密碼。");
     }
+    await mergeCloudSnapshotIntoCurrentState(unlocked.snapshot);
+    return { ...unlocked, remoteDataFileId: existing.id };
+  }
+  return { ...(await deriveNonExtractableSyncKey(password)), remoteDataFileId: existing?.id || "" };
+}
 
-    parentEl.appendChild(sec);
-    return;
+async function saveBackupToDrive(token, drive, vault) {
+  // 自動同步若正在寫，等它寫完，免得舊密碼的內容蓋回來
+  for (let i = 0; gdriveSyncInFlight && i < 100; i++) await new Promise((r) => setTimeout(r, 100));
+  const fileName = await computeDriveIdVaultFileName(state.identity.id);
+  const existing = await findAppDataFileByName(token, fileName);
+  const saved = await upsertAppDataJson(token, {
+    existingFileId: existing?.id || "",
+    fileName,
+    jsonObj: vault,
+    appProperties: { tcqType: "idvault-v1" }
+  });
+  gdriveCfg = {
+    enabled: true,
+    uin: state.identity.id,
+    saltB64: drive.saltB64,
+    iterations: drive.iterations,
+    syncKey: drive.syncKey,
+    remoteDataFileId: drive.remoteDataFileId,
+    hasRemoteIdVault: true,
+    remoteIdVaultFileId: saved?.id || existing?.id || "",
+    lastSyncedAt: 0
+  };
+  await saveGdriveSyncConfig();
+  if (!(await pushSnapshotToGoogleDriveNow({ interactive: false }))) throw new Error("對話沒有上傳，請再試一次");
+}
+
+/** 信件附件上限 240 KB：先拿掉照片與檔案，還是太大就只留號碼和好友 */
+async function encryptVaultForEmail(payload, password) {
+  const chats = {};
+  for (const [uin, list] of Object.entries(payload.chats || {})) {
+    chats[uin] = list.map((m) => (m?.file?.dataB64 ? { ...m, file: { ...m.file, dataB64: "", dataOmittedFromCloud: true } } : m));
+  }
+  const slim = { ...payload, chats, archivedGuests: [] };
+  const vault = await encryptRescueVault(slim, password);
+  if (JSON.stringify(vault).length < 230 * 1024) return vault;
+  return encryptRescueVault({ ...slim, chats: {} }, password);
+}
+
+/**
+ * 做一次備份：同一組密碼，存到選擇的每個地方。
+ * 私鑰已鎖定時會先換一把新的（好友不用重加），所以要全部備妥才換。
+ */
+async function performBackup({ password, toFile, toDrive, email, botJson, replaceRemote, onStep }) {
+  // Google 視窗必須在點擊當下打開，前面不能有其他等待
+  const token = toDrive
+    ? getCachedDriveAccessToken() ||
+      (await authorizeGoogleDrivePopup({ clientId: resolveGoogleClientId(), prompt: "select_account" }))
+    : "";
+  onStep("備份中...");
+  const drive = toDrive ? await prepareDriveBackup(token, password, replaceRemote) : null;
+
+  let jwks = getExportableJwks();
+  if (!jwks) {
+    deviceLinkRotating = true;
+    try {
+      jwks = await rotateKeysForDeviceLink();
+    } finally {
+      deviceLinkRotating = false;
+    }
   }
 
-  // Hardened runtime: private keys are locked as Non-Extractable CryptoKeys in IndexedDB
-  // 1. Prominent Dual-Signed Online Key Rotation & Fresh .tcqkey Download (POST /api/rotate-keys)
-  const rotateSec = document.createElement("section");
-  rotateSec.className = "drawer-section";
+  const payload = {
+    ...state,
+    backup: { neededAt: 0, doneAt: Date.now() },
+    identity: {
+      id: state.identity.id,
+      isGuest: false,
+      signPub: state.identity.signPub,
+      encPub: state.identity.encPub,
+      signPrivJwk: jwks.signPrivJwk,
+      encPrivJwk: jwks.encPrivJwk
+    }
+  };
+  const vault = await encryptRescueVault(payload, password);
+  const results = [];
+  const attempt = async (okText, failText, run) => {
+    try {
+      await run();
+      results.push({ ok: true, text: okText });
+    } catch (err) {
+      results.push({ ok: false, text: `${failText}：${err?.message || "請再試一次"}` });
+    }
+  };
 
-  if (state.identity?.pendingRotation?.signPub) {
-    // R4 Medium #1(b): If a pending rotation already exists, NEVER generate a 2nd keypair that overwrites it!
-    rotateSec.innerHTML = `
-      <h4>接續未完成的金鑰輪換對帳</h4>
-      <div class="inline-feedback">
-        偵測到上一筆尚未完成伺服器對帳的新金鑰。請務必妥善保留你剛才下載的 <span class="mono">.tcqkey</span> 救援包切勿刪除；點選下方按鈕將直接接續該把新金鑰完成對帳，不會覆寫新鑰。
+  if (toFile) {
+    await attempt(`備份檔已下載：tcq-${state.identity.id}.tcqkey`, "備份檔沒有下載成功", async () =>
+      downloadRescueVaultFile(vault, `tcq-${state.identity.id}.tcqkey`)
+    );
+  }
+  if (botJson) {
+    await attempt(`AI Bot 金鑰檔已下載：tcq-bot-${state.identity.id}.json`, "AI Bot 金鑰檔沒有下載成功", async () =>
+      downloadRescueVaultFile(
+        {
+          uin: state.identity.id,
+          signPub: state.identity.signPub,
+          encPub: state.identity.encPub,
+          signPrivJwk: jwks.signPrivJwk,
+          encPrivJwk: jwks.encPrivJwk,
+          unusedInvites: getUnusedInvites().map((i) => i.code),
+          serverUrl: window.location.origin,
+          updatedAt: new Date().toISOString()
+        },
+        `tcq-bot-${state.identity.id}.json`
+      )
+    );
+  }
+  if (drive) {
+    await attempt("已存到你的 Google Drive，之後會自動更新", "Google Drive 沒有存成功", () => saveBackupToDrive(token, drive, vault));
+  }
+  if (email) {
+    await attempt(`已寄到 ${email}，請去信箱確認有收到（也看一下垃圾信）`, "Email 沒有寄成功", async () =>
+      sendEncryptedVaultToEmail(await encryptVaultForEmail(payload, password), email)
+    );
+  }
+
+  const saved = results.some((r) => r.ok && !r.text.startsWith("AI Bot"));
+  if (saved) {
+    await upgradeIdentityToNonExtractable(state.identity);
+    state.backup = { neededAt: 0, doneAt: Date.now() };
+    await persistState({ mergeDisk: false });
+  }
+  // 有任何一項失敗就先留著鑰匙，重試時不必再換鑰（換了會讓剛存好的那份失效）
+  if (results.every((r) => r.ok)) ephemeralBackupJwks = null;
+  renderBackupBanner();
+  return { saved, results };
+}
+
+/** 備份表單：一組密碼、勾選要放哪裡、一顆按鈕 */
+function buildBackupForm(parentEl, { showBotKey = false, onDone = null } = {}) {
+  const sec = document.createElement("section");
+  sec.className = "drawer-section backup-section";
+  sec.innerHTML = `
+    <form class="gate-form" data-role="backup-form" novalidate>
+      <input type="text" name="username" autocomplete="username" value="TCQ #${escapeHtml(state.identity.id)}" class="sr-only" tabindex="-1" aria-hidden="true" readonly>
+      <div class="field">
+        <label class="field-label" for="backup-pass">設一組備份密碼</label>
+        <div class="backup-pass-row">
+          <input id="backup-pass" type="password" name="backupPass" class="input" autocomplete="new-password" aria-describedby="backup-pass-hint">
+          <button type="button" class="btn" data-role="show-pass" aria-pressed="false">顯示</button>
+        </div>
+        <span class="field-hint" id="backup-pass-hint">至少 8 個字，要有英文和數字。忘了我們救不回來，請記好。</span>
       </div>
+      <fieldset class="backup-places">
+        <legend class="field-label">備份放哪裡（可以多選）</legend>
+        <label><input type="checkbox" name="toFile" checked> <span>下載成檔案</span></label>
+        <label class="hidden" data-role="drive-opt"><input type="checkbox" name="toDrive"> <span>存到我的 Google Drive<small>換裝置最方便，對話也會自動更新</small></span></label>
+        <label class="hidden" data-role="email-opt"><input type="checkbox" name="toEmail"> <span>寄到我的 Email<small>寄出後我們不留信箱</small></span></label>
+        <input type="email" name="email" class="input hidden" placeholder="name@example.com" autocomplete="email" aria-label="收件 Email">
+      </fieldset>
+      ${
+        showBotKey
+          ? `<details class="drawer-more"><summary>要給自己的 AI 用</summary>
+              <label class="backup-bot"><input type="checkbox" name="alsoBotJson"> <span>同步下載自架 AI Bot 身分金鑰檔（<a href="/sdk/" target="_blank" rel="noopener">教學</a>）</span></label></details>`
+          : ""
+      }
+      <div class="inline-feedback hidden" data-role="fb" role="alert"></div>
+      <button type="button" class="btn hidden" data-role="replace">用這台的資料取代雲端備份</button>
+      <button type="submit" class="btn btn-primary btn-lg">完成備份</button>
+    </form>
+  `;
+  parentEl.appendChild(sec);
+
+  const form = sec.querySelector("form");
+  const el = form.elements;
+  const fb = sec.querySelector('[data-role="fb"]');
+  const submitBtn = sec.querySelector('button[type="submit"]');
+  const replaceBtn = sec.querySelector('[data-role="replace"]');
+  const showBtn = sec.querySelector('[data-role="show-pass"]');
+
+  const showPlaces = () => {
+    sec.querySelector('[data-role="drive-opt"]').classList.toggle("hidden", !resolveGoogleClientId());
+    sec.querySelector('[data-role="email-opt"]').classList.toggle("hidden", !serverInfo?.emailVaultEnabled);
+    if (gdriveCfg?.enabled && resolveGoogleClientId()) el.toDrive.checked = true;
+  };
+  showPlaces();
+  if (!serverInfo) {
+    apiFetch("/api/info")
+      .then((info) => {
+        serverInfo = info;
+        showPlaces();
+      })
+      .catch(() => {});
+  }
+  el.toEmail.addEventListener("change", () => {
+    el.email.classList.toggle("hidden", !el.toEmail.checked);
+    if (el.toEmail.checked) el.email.focus();
+  });
+  showBtn.addEventListener("click", () => {
+    const show = el.backupPass.type === "password";
+    el.backupPass.type = show ? "text" : "password";
+    showBtn.textContent = show ? "隱藏" : "顯示";
+    showBtn.setAttribute("aria-pressed", String(show));
+  });
+
+  const run = async (replaceRemote) => {
+    const password = el.backupPass.value;
+    const email = el.toEmail.checked ? el.email.value.trim() : "";
+    const weak = checkBackupPassword(password);
+    let problem = weak;
+    if (!problem && !el.toFile.checked && !el.toDrive.checked && !el.toEmail.checked) problem = "請至少選一個放備份的地方。";
+    if (!problem && el.toEmail.checked && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) problem = "請填正確的 Email。";
+    if (problem) {
+      showFeedback(fb, problem, "error");
+      (weak ? el.backupPass : el.email).focus();
+      return;
+    }
+    replaceBtn.classList.add("hidden");
+    submitBtn.disabled = true;
+    submitBtn.textContent = "備份中...";
+    showFeedback(fb, "");
+    try {
+      const { saved, results } = await performBackup({
+        password,
+        toFile: el.toFile.checked,
+        toDrive: el.toDrive.checked,
+        email,
+        botJson: Boolean(el.alsoBotJson?.checked),
+        replaceRemote,
+        onStep: (text) => {
+          submitBtn.textContent = text;
+        }
+      });
+      const failed = results.filter((r) => !r.ok);
+      if (saved && !failed.length) {
+        renderBackupDone(sec, results, onDone);
+        return;
+      }
+      // 已經成功的取消勾選，再按一次只補沒成功的
+      showFeedback(fb, results.map((r) => `${r.ok ? "✓" : "✕"} ${r.text}`).join("\n"), "error");
+      fb.style.whiteSpace = "pre-line";
+      for (const r of results.filter((x) => x.ok)) {
+        if (r.text.startsWith("備份檔")) el.toFile.checked = false;
+        if (r.text.startsWith("AI Bot")) el.alsoBotJson.checked = false;
+        if (r.text.startsWith("已存到")) el.toDrive.checked = false;
+        if (r.text.startsWith("已寄到")) el.toEmail.checked = false;
+      }
+    } catch (err) {
+      const mismatch = err instanceof DrivePasswordMismatch;
+      replaceBtn.classList.toggle("hidden", !mismatch);
+      showFeedback(
+        fb,
+        mismatch
+          ? `${err.message}請改用那一組。忘記的話，可以用這台的資料取代：雲端有、這台沒有的對話會消失，其他裝置要重新開啟同步。`
+          : err?.message || "備份沒有完成，請再試一次。",
+        "error"
+      );
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "完成備份";
+    }
+  };
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    run(false);
+  });
+  replaceBtn.addEventListener("click", () => run(true));
+  return sec;
+}
+
+function renderBackupDone(sec, results, onDone) {
+  const url = `${window.location.origin}/${state.identity.id}`;
+  sec.innerHTML = `
+    <h4 tabindex="-1">備份好了</h4>
+    <ul class="backup-done">${results.map((r) => `<li>${escapeHtml(r.text)}</li>`).join("")}</ul>
+    <button type="button" class="btn btn-primary btn-lg" data-role="share">複製我的網址，傳給朋友</button>
+    <p class="mono backup-url">${escapeHtml(url)}</p>
+  `;
+  sec.querySelector('[data-role="share"]').addEventListener("click", () => copyToClipboard(url, "網址已複製，貼給朋友就能聊"));
+  sec.querySelector("h4").focus({ preventScroll: true });
+  onDone?.();
+}
+
+function buildVaultBackupSection(parentEl, { showInstantLockOption = false, onLocked = null } = {}) {
+  if (state.identity?.pendingRotation?.signPub) {
+    const rotateSec = document.createElement("section");
+    rotateSec.className = "drawer-section";
+    rotateSec.innerHTML = `
+      <h4>上次的備份還沒做完</h4>
+      <p>網路中斷，號碼的鑰匙換到一半。按一下接續完成，再重新備份。</p>
       <div class="inline-feedback hidden" data-role="rot-fb"></div>
-      <button type="button" class="btn btn-primary" data-role="btn-resume-rot">接續完成新金鑰對帳</button>
+      <button type="button" class="btn btn-primary" data-role="btn-resume-rot">接續完成</button>
     `;
     const rotFb = rotateSec.querySelector('[data-role="rot-fb"]');
     const resumeBtn = rotateSec.querySelector('[data-role="btn-resume-rot"]');
     resumeBtn.addEventListener("click", async () => {
       resumeBtn.disabled = true;
-      resumeBtn.textContent = "正在與伺服器目錄對帳...";
+      resumeBtn.textContent = "處理中...";
       showFeedback(rotFb, "");
       const outcome = await reconcilePendingKeyRotation();
       if (outcome === "committed") {
@@ -7108,241 +7353,42 @@ function buildVaultBackupSection(
       }
       showFeedback(
         rotFb,
-        "目前網路連線仍不穩定或回應無法解析，已繼續保留此筆新金鑰；請妥善保存先前下載的 .tcqkey 救援包，待網路恢復後再按一次即可。",
+        "網路還是不穩，請稍後再按一次。",
         "error"
       );
       resumeBtn.disabled = false;
-      resumeBtn.textContent = "接續完成新金鑰對帳";
+      resumeBtn.textContent = "接續完成";
     });
     parentEl.appendChild(rotateSec);
-  } else {
-    rotateSec.innerHTML = `
-      <h4>換發新金鑰並下載完整 .tcqkey 救援包</h4>
-      <p class="field-hint">若你先前尚未備份 .tcqkey（或欲更換新金鑰），可用此瀏覽器現有私鑰簽章向伺服器換發全新金鑰對，並立即下載含新私鑰、聯絡人與對話紀錄的完整 .tcqkey 救援包（聯絡人端將自動驗證舊鑰簽章證明鏈，無須重加好友）。</p>
-      <form class="gate-form" data-role="rotate-form" novalidate>
-        <div class="field">
-          <label class="field-label">新救援包密碼（至少 12 字元）</label>
-          <input type="password" name="rotPass1" class="input input-sm" placeholder="輸入至少 12 字元的強密碼" autocomplete="new-password" required>
-        </div>
-        <div class="field">
-          <label class="field-label">再次確認密碼</label>
-          <input type="password" name="rotPass2" class="input input-sm" placeholder="再次輸入密碼" autocomplete="new-password" required>
-        </div>
-        <div class="field ${serverInfo?.emailVaultEnabled ? "" : "hidden"}">
-          <label class="field-label">同步寄送新救援包至信箱（選填 · 即寄即忘，不留綁定）</label>
-          <input type="email" name="vaultEmail" class="input input-sm" placeholder="選填：name@example.com（寄完即焚）" autocomplete="off">
-        </div>
-        <label class="field-hint" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-          <input type="checkbox" name="alsoBotJson">
-          <span>同步下載自架 AI Bot 身分金鑰檔（可搭配 <a href="/sdk/" target="_blank" rel="noopener">Bot SDK</a> 直接掛載）</span>
-        </label>
-        <div class="inline-feedback hidden" data-role="rot-fb"></div>
-        <button type="submit" class="btn btn-primary">簽章換發新金鑰並下載 .tcqkey</button>
-      </form>
-    `;
-
-    const rotForm = rotateSec.querySelector('[data-role="rotate-form"]');
-    const rotFb = rotateSec.querySelector('[data-role="rot-fb"]');
-    const rotBtn = rotateSec.querySelector('button[type="submit"]');
-
-    rotForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      // Guard against double-submit or race where pendingRotation already exists
-      if (state.identity?.pendingRotation?.signPub) {
-        const outcome = await reconcilePendingKeyRotation();
-        if (outcome === "committed") {
-          disconnectWebSocket();
-          connectWebSocket();
-        }
-        openVaultDrawer();
-        return;
-      }
-
-      const p1 = rotForm.elements.rotPass1.value;
-      const p2 = rotForm.elements.rotPass2.value;
-      if (p1.length < 12) {
-        showFeedback(rotFb, "新救援包密碼長度至少需 12 個字元。", "error");
-        return;
-      }
-      if (p1 !== p2) {
-        showFeedback(rotFb, "兩次輸入的密碼不一致。", "error");
-        return;
-      }
-
-      rotBtn.disabled = true;
-      rotBtn.textContent = "正在加密下載新救援包並暫存金鑰...";
-      showFeedback(rotFb, "");
-
-      try {
-        // Phase 1: Generate new keypair, sign locally, download .tcqkey FIRST, and commit pendingRotation to IndexedDB BEFORE calling server!
-        const newBundle = await generateIdentityBundle();
-        const ts = Date.now();
-        const msgText = `rotate-keys:${state.identity.id}:${newBundle.signPub}:${newBundle.encPub}:${ts}`;
-        const oldSig = await signText(msgText, getSigningKey(state.identity));
-        const newSig = await signText(msgText, newBundle.signPrivJwk);
-
-        const retiredEntry = {
-          encPub: state.identity.encPub,
-          encPrivKey: state.identity.encPrivKey || undefined,
-          encPrivJwk: state.identity.encPrivKey ? undefined : state.identity.encPrivJwk,
-          retiredAt: ts
-        };
-        const nextPrevEncKeys = pruneRetiredEncKeys([...(state.identity.prevEncKeys || []), retiredEntry], ts);
-
-        const exportPayload = {
-          ...state,
-          identity: {
-            id: state.identity.id,
-            isGuest: false,
-            signPub: newBundle.signPub,
-            encPub: newBundle.encPub,
-            signPrivJwk: newBundle.signPrivJwk,
-            encPrivJwk: newBundle.encPrivJwk
-          }
-        };
-        const encrypted = await encryptRescueVault(exportPayload, p1);
-        downloadRescueVaultFile(encrypted, `tcq-${state.identity.id}.tcqkey`);
-        if (rotForm.elements.alsoBotJson?.checked) {
-          downloadRescueVaultFile(
-            {
-              uin: state.identity.id,
-              signPub: newBundle.signPub,
-              encPub: newBundle.encPub,
-              signPrivJwk: newBundle.signPrivJwk,
-              encPrivJwk: newBundle.encPrivJwk,
-              unusedInvites: getUnusedInvites().map((i) => i.code),
-              serverUrl: window.location.origin,
-              updatedAt: new Date().toISOString()
-            },
-            `tcq-bot-${state.identity.id}.json`
-          );
-        }
-
-        const pendingKeys = await importNonExtractableIdentity(
-          newBundle.signPrivJwk,
-          newBundle.encPrivJwk
-        );
-        state.identity.pendingRotation = {
-          signPub: newBundle.signPub,
-          encPub: newBundle.encPub,
-          signPrivKey: pendingKeys.signPrivKey,
-          encPrivKey: pendingKeys.encPrivKey,
-          ts
-        };
-
-        const savedPending = await persistState({ mergeDisk: false });
-        if (!savedPending) {
-          delete state.identity.pendingRotation;
-          throw new Error("無法將新金鑰暫存至本機 IndexedDB，尚未向伺服器送出換鑰請求。");
-        }
-
-        // Phase 2: Commit rotation to server
-        rotBtn.textContent = "正在向伺服器提交金鑰輪換...";
-        try {
-          await apiFetch("/api/rotate-keys", {
-            method: "POST",
-            body: {
-              uin: state.identity.id,
-              newSignPub: newBundle.signPub,
-              newEncPub: newBundle.encPub,
-              ts,
-              oldSig,
-              newSig
-            }
-          });
-        } catch (netErr) {
-          // R4 Medium #1: NEVER delete pendingRotation without first verifying `/api/lookup`!
-          const recon = await reconcilePendingKeyRotation({
-            allowClearOnConfirmedOld: !netErr?.transient
-          });
-          if (recon === "committed") {
-            disconnectWebSocket();
-            connectWebSocket();
-            openVaultDrawer();
-            return;
-          }
-          if (recon === "cleared_confirmed_old") {
-            showFeedback(
-              rotFb,
-              `經向目錄查驗確認伺服器並未切換金鑰（原金鑰仍有效）：${netErr.message || ""}`,
-              "error"
-            );
-            rotBtn.disabled = false;
-            rotBtn.textContent = "簽章換發新金鑰並下載 .tcqkey";
-            return;
-          }
-
-          showFeedback(
-            rotFb,
-            "網路或回應結果不明，新金鑰已安全保留於此瀏覽器；請務必妥善保留剛才下載的 .tcqkey 救援包切勿刪除，待網路恢復後按接續對帳或重新整理即可完成切換。",
-            "error"
-          );
-          rotBtn.disabled = false;
-          rotBtn.textContent = "接續完成新金鑰對帳";
-          return;
-        }
-
-        // Server confirmed: promote pendingRotation -> active & retain old X25519 key in prevEncKeys for 30 days
-        state.identity = {
-          id: state.identity.id,
-          isGuest: false,
-          signPub: newBundle.signPub,
-          encPub: newBundle.encPub,
-          signPrivKey: pendingKeys.signPrivKey,
-          encPrivKey: pendingKeys.encPrivKey,
-          prevEncKeys: nextPrevEncKeys
-        };
-        ephemeralBackupJwks = null;
-        await persistState({ mergeDisk: false });
-        await syncRotatedVaultToGoogleDriveIfActive(encrypted);
-
-        const rotEmail = String(rotForm.elements.vaultEmail?.value || "").trim();
-        if (rotEmail) {
-          try {
-            await sendEncryptedVaultToEmail(encrypted, rotEmail);
-            showToast(`已即寄即忘寄出加密救援包至 ${rotEmail}`, { variant: "success" });
-          } catch (mailErr) {
-            showToast(
-              mailErr?.unconfigured
-                ? "本機 .tcqkey 已下載（伺服器尚未設定雲端郵件閘道）"
-                : `信箱寄送未成功：${mailErr.message}`,
-              { variant: "error" }
-            );
-          }
-        }
-
-        shouldBroadcastKeyRotated = true;
-        closeAllP2P();
-        disconnectWebSocket();
-        connectWebSocket();
-
-        showToast("已換發全新金鑰並下載完整 .tcqkey 救援包", { variant: "success" });
-        openVaultDrawer();
-      } catch (err) {
-        showFeedback(rotFb, err.message || "換發新金鑰失敗，請稍後再試。", "error");
-        rotBtn.disabled = false;
-        rotBtn.textContent = "簽章換發新金鑰並下載 .tcqkey";
-      }
-    });
-    parentEl.appendChild(rotateSec);
+    return;
   }
 
+  const heading = document.createElement("h4");
+  heading.textContent = "備份";
+  const sec = buildBackupForm(parentEl, { showBotKey: true, onDone: onLocked });
+  sec.prepend(heading);
+  if (getExportableJwks()) {
+    if (showInstantLockOption) buildLegacyInstantLockBox(sec, onLocked);
+    return;
+  }
+  const note = document.createElement("p");
+  note.className = "field-hint";
+  note.textContent = "每次重新備份都會換一把新鑰匙，以前的備份檔就不能用了，留最新的那份就好。";
+  heading.after(note);
+  buildChatArchiveSection(parentEl);
+}
+
+function buildChatArchiveSection(parentEl) {
   // 2. Contacts & Chat History Encrypted Archive (.tcqarchive)
-  const sec = document.createElement("section");
-  sec.className = "drawer-section";
+  const sec = document.createElement("details");
+  sec.className = "drawer-section drawer-more";
   sec.innerHTML = `
-    <h4>金鑰防護與對話紀錄加密封存</h4>
-    <div class="inline-feedback">
-      此瀏覽器中的 Ed25519 / X25519 私鑰已鎖定為不可匯出（non-extractable CryptoKey）狀態以防範 XSS 竊取。若僅需備份聯絡人與聊天紀錄（不含私鑰），可使用下方封存工具。
-    </div>
+    <summary>只匯出好友和對話（不含號碼鑰匙）</summary>
+    <p class="field-hint">這個檔案不能拿來登入，只是留一份紀錄。</p>
     <form class="gate-form" data-role="archive-form" novalidate>
       <div class="field">
-        <label class="field-label">封存密碼（至少 12 字元 · 僅含聯絡人與對話紀錄）</label>
-        <input type="password" name="pass1" class="input input-sm" placeholder="輸入至少 12 字元的密碼" autocomplete="new-password" required>
-      </div>
-      <div class="field">
-        <label class="field-label">再次確認密碼</label>
-        <input type="password" name="pass2" class="input input-sm" placeholder="再次輸入密碼" autocomplete="new-password" required>
+        <label class="field-label">密碼（至少 8 個字，英文加數字）</label>
+        <input type="password" name="pass1" class="input input-sm" placeholder="" autocomplete="new-password" required>
       </div>
       <div class="inline-feedback hidden" data-role="fb"></div>
       <button type="submit" class="btn btn-sm">匯出加密聯絡人與對話封存（.tcqarchive）</button>
@@ -7356,13 +7402,9 @@ function buildVaultBackupSection(
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const p1 = form.elements.pass1.value;
-    const p2 = form.elements.pass2.value;
-    if (p1.length < 12) {
-      showFeedback(fb, "封存密碼長度至少需 12 個字元。", "error");
-      return;
-    }
-    if (p1 !== p2) {
-      showFeedback(fb, "兩次輸入的密碼不一致。", "error");
+    const weak = checkBackupPassword(p1);
+    if (weak) {
+      showFeedback(fb, weak, "error");
       return;
     }
     submitBtn.disabled = true;
@@ -7413,13 +7455,13 @@ function openLegacyKeyUpgradeDrawer() {
     notice.className = "drawer-section";
     notice.innerHTML = `
       <div class="inline-feedback">
-        安全升級提醒：請先設定密碼下載 <span class="mono">.tcqkey</span> 救援包，下載完成後系統才會將此瀏覽器內的私鑰鎖定為不可匯出（CryptoKey）防竊狀態。
+        安全升級提醒：請先設定密碼下載備份檔，下載完成後系統才會將此瀏覽器內的私鑰鎖定為不可匯出（CryptoKey）防竊狀態。
       </div>
       <p class="field-hint">在尚未完成備份或確認鎖定前，系統不會主動刪除你原本可匯出的私鑰，以確保舊版門牌不會遺失救援機會。</p>
     `;
     body.appendChild(notice);
 
-    buildVaultBackupSection(body, "下載完整 .tcqkey 救援包並鎖定私鑰", legacyJwks, {
+    buildVaultBackupSection(body, {
       showInstantLockOption: true,
       onLocked: () => {
         setTimeout(() => {
@@ -7951,11 +7993,11 @@ function buildGoogleDriveSyncSection(parentEl, activeBackupJwks = null) {
     <form class="gate-form" data-role="gd-setup-form" autocomplete="off" novalidate>
       <div class="field">
         <label class="field-label">雲端備份加密密碼（至少 ${MIN_SYNC_PASSPHRASE_LEN} 個字元；若先前已備份過請輸入原密碼）</label>
-        <input type="password" name="gdPass1" class="input input-sm" minlength="12" placeholder="建議與救援包密碼相同，方便好記" autocomplete="new-password" required>
+        <input type="password" name="gdPass1" class="input input-sm" minlength="8" placeholder="建議與備份檔密碼相同，方便好記" autocomplete="new-password" required>
       </div>
       <div class="field">
         <label class="field-label">再次確認雲端備份密碼</label>
-        <input type="password" name="gdPass2" class="input input-sm" minlength="12" placeholder="再次輸入相同密碼" autocomplete="new-password" required>
+        <input type="password" name="gdPass2" class="input input-sm" minlength="8" placeholder="再次輸入相同密碼" autocomplete="new-password" required>
       </div>
 
       ${serverHasCid ? `<button type="button" class="btn-link" data-role="gd-show-cid" style="align-self:flex-start;padding-left:0;font-size:12px;">進階：使用自訂 Google OAuth Client ID</button>` : ""}
@@ -8093,11 +8135,7 @@ function buildGoogleDriveSyncSection(parentEl, activeBackupJwks = null) {
       await pushSnapshotToGoogleDriveNow({ interactive: false });
 
       showToast("已啟用 Google Drive 自動加密同步", { variant: "success" });
-      if (dom.drawerTitle?.textContent?.startsWith("領到了")) {
-        openPostRegisterDrawer(state.identity.id, (state.invites || []).map((i) => i.code), activeBackupJwks);
-      } else {
-        openVaultDrawer();
-      }
+      openVaultDrawer();
     } catch (err) {
       showFeedback(setupFb, err.message || "連接 Google Drive 失敗", "error");
     } finally {
@@ -8115,7 +8153,7 @@ async function handleGoogleDriveRestoreSubmit(e) {
   if (pwd.length < MIN_SYNC_PASSPHRASE_LEN) {
     showFeedback(
       dom.gdriveRestoreFeedback,
-      `請輸入至少 ${MIN_SYNC_PASSPHRASE_LEN} 個字元的雲端備份加密密碼`,
+      "請輸入當時設的備份密碼。",
       "error"
     );
     return;
@@ -8148,7 +8186,7 @@ async function handleGoogleDriveRestoreSubmit(e) {
     if (idVaultFiles.length === 0) {
       showFeedback(
         dom.gdriveRestoreFeedback,
-        "此 Google 帳號的專屬空間內沒有號碼鑰匙的備份，沒辦法直接登入。請改用下方的救援包檔案，登入後再到「救援包」把雲端的對話抓回來。",
+        "此 Google 帳號的專屬空間內沒有號碼鑰匙的備份，沒辦法直接登入。請改用下方的備份檔，登入後再到「備份與裝置」把雲端的對話抓回來。",
         "error"
       );
       return;
@@ -8171,7 +8209,7 @@ async function handleGoogleDriveRestoreSubmit(e) {
     }
 
     if (!matchedVault) {
-      throw new Error("解密失敗：雲端備份密碼不正確，或檔案已損毀");
+      throw new Error("備份密碼不對，請再試一次。");
     }
 
     await verifyAndCommitRestoredVault(matchedVault, { requireConfirmIfExisting: false });
@@ -8247,7 +8285,7 @@ function openVaultDrawer() {
           }
         : null;
 
-  openDrawer("救援包與身分金鑰", (body) => {
+  openDrawer("備份與裝置", (body) => {
     const infoSec = document.createElement("section");
     infoSec.className = "drawer-section";
     infoSec.innerHTML = `
@@ -8264,8 +8302,6 @@ function openVaultDrawer() {
     infoSec.querySelector("#drawer-copy-url").addEventListener("click", () => {
       copyToClipboard(shareUrl, "個人門牌直連網址已複製");
     });
-    body.appendChild(infoSec);
-
     if (!state.identity.isGuest) {
       const devSec = document.createElement("section");
       devSec.className = "drawer-section";
@@ -8281,69 +8317,15 @@ function openVaultDrawer() {
         openAddDeviceDrawer();
       });
       body.prepend(devSec);
+      buildVaultBackupSection(body, { showInstantLockOption: hasLegacyUnlocked });
       buildWebPushNotificationSection(body);
-      buildGoogleDriveSyncSection(body, activeBackup);
-
-      buildVaultBackupSection(body, "封存加密救援包（.tcqkey）", activeBackup, {
-        showInstantLockOption: hasLegacyUnlocked,
-        onLocked: () => openVaultDrawer()
-      });
-
-      // Fix Audit #14: 僅於伺服器已啟用外部郵件閘道（emailVaultEnabled === true）時顯示信箱寄送救援包區塊
-      if (serverInfo?.emailVaultEnabled) {
-        const emailExistingSec = document.createElement("section");
-        emailExistingSec.className = "drawer-section";
-        emailExistingSec.innerHTML = `
-          <h4>將現有 .tcqkey 救援包寄送至信箱（即寄即忘）</h4>
-          <p class="field-hint">不需更換金鑰，直接選擇你手邊已加密的 <span class="mono">.tcqkey</span> 檔案寄出一份雲端信箱備份。收件信箱將納入簽章防竄改，且伺服器寄出後不留存信箱位址。</p>
-          <form class="gate-form" autocomplete="off" novalidate>
-            <div class="field">
-              <label class="field-label">選擇已加密的 .tcqkey 檔案</label>
-              <input type="file" name="existingVaultFile" accept=".tcqkey,.json,application/json" class="input input-sm" required>
-            </div>
-            <div class="field">
-              <label class="field-label">收件 Email 信箱</label>
-              <input type="email" name="targetEmail" class="input input-sm" placeholder="name@example.com" autocomplete="off" required>
-            </div>
-            <div class="inline-feedback hidden" data-role="mail-fb"></div>
-            <button type="submit" class="btn btn-sm">簽章並即寄即忘寄出</button>
-          </form>
-        `;
-        const mailForm = emailExistingSec.querySelector("form");
-        const mailFb = emailExistingSec.querySelector('[data-role="mail-fb"]');
-        const mailBtn = mailForm.querySelector('button[type="submit"]');
-        mailForm.addEventListener("submit", async (ev) => {
-          ev.preventDefault();
-          const file = mailForm.elements.existingVaultFile.files?.[0];
-          const targetEmail = String(mailForm.elements.targetEmail.value || "").trim();
-          if (!file || !targetEmail) {
-            showFeedback(mailFb, "請選擇 .tcqkey 檔案並填寫收件信箱。", "error");
-            return;
-          }
-          mailBtn.disabled = true;
-          mailBtn.textContent = "驗證密文並寄送中...";
-          showFeedback(mailFb, "");
-          try {
-            const parsed = JSON.parse(await file.text());
-            await sendEncryptedVaultToEmail(parsed, targetEmail);
-            mailForm.reset();
-            showFeedback(mailFb, `已將加密救援包寄送至 ${targetEmail}（伺服器零信箱留存）。`, "success");
-            showToast("加密救援包已寄出", { variant: "success" });
-          } catch (err) {
-            showFeedback(mailFb, err.message || "寄送失敗。", "error");
-          } finally {
-            mailBtn.disabled = false;
-            mailBtn.textContent = "簽章並即寄即忘寄出";
-          }
-        });
-        body.appendChild(emailExistingSec);
-      }
+      if (gdriveCfg?.enabled || (serverInfo && !resolveGoogleClientId())) buildGoogleDriveSyncSection(body, activeBackup);
 
       // Re-import / Switch .tcqkey Rescue Vault with pubkey verification & 2-step confirmation
       const importSec = document.createElement("section");
       importSec.className = "drawer-section";
       importSec.innerHTML = `
-        <h4>匯入或切換 .tcqkey 救援包</h4>
+        <h4>匯入或切換備份檔（.tcqkey）</h4>
         <p class="field-hint">還原前將向伺服器比對門牌公鑰，確認一致後才允許覆寫此裝置資料。</p>
         <form class="gate-form" novalidate>
           <div class="field">
@@ -8351,7 +8333,7 @@ function openVaultDrawer() {
             <input type="file" name="vaultFile" accept=".tcqkey,.json,application/json" class="input input-sm" required>
           </div>
           <div class="field">
-            <label class="field-label">救援包密碼</label>
+            <label class="field-label">備份檔密碼</label>
             <input type="password" name="passphrase" class="input input-sm" placeholder="輸入封存時設定的密碼" autocomplete="current-password" required>
           </div>
           <div class="inline-feedback hidden" data-role="imp-fb"></div>
@@ -8411,7 +8393,7 @@ function openVaultDrawer() {
             }
           });
         } catch (err) {
-          showFeedback(impFb, err.message || "救援包驗證失敗。", "error");
+          showFeedback(impFb, err.message || "備份檔驗證失敗。", "error");
         } finally {
           impBtn.disabled = false;
           impBtn.textContent = "驗證並準備還原";
@@ -8478,12 +8460,12 @@ function openVaultDrawer() {
     dangerSec.className = "drawer-section";
     dangerSec.innerHTML = `
       <h4>裝置資料管理</h4>
-      <p class="field-hint">登出將清除此瀏覽器內的金鑰與本機對話紀錄。請務必先確認你已妥善保存 .tcqkey 救援包，否則門牌將無法找回。</p>
+      <p class="field-hint">登出將清除此瀏覽器內的金鑰與本機對話紀錄。請務必先確認你已妥善保存備份檔（.tcqkey），否則門牌將無法找回。</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;" data-role="step1">
         <button type="button" class="btn btn-danger btn-sm" data-role="arm-logout">登出並清除此裝置資料</button>
       </div>
       <div class="inline-feedback error hidden" data-role="step2">
-        <div style="margin-bottom:8px;">確定已備份 .tcqkey 救援包？清除後無法復原。</div>
+        <div style="margin-bottom:8px;">確定已保存備份檔（.tcqkey）？清除後無法復原。</div>
         <div style="display:flex;gap:8px;">
           <button type="button" class="btn btn-danger btn-sm" data-role="confirm-logout">確認清除並返回首頁</button>
           <button type="button" class="btn btn-sm" data-role="cancel-logout">取消</button>
@@ -8538,7 +8520,7 @@ function openVaultDrawer() {
       showToast("已清除本機裝置資料");
     });
 
-    body.appendChild(dangerSec);
+    body.append(infoSec, dangerSec);
   }, { keepBackupJwks: Boolean(activeBackup) });
 }
 
@@ -8620,49 +8602,14 @@ function openArchivedGuestsDrawer() {
   });
 }
 
-function openPostRegisterDrawer(uin, newInvites, backupJwks = null) {
+function openPostRegisterDrawer(uin) {
   openDrawer(`領到了 · #${uin}`, (body) => {
-    const welcome = document.createElement("section");
-    welcome.className = "drawer-section";
-    welcome.innerHTML = `
-      <div class="inline-feedback success">
-        <strong>#${escapeHtml(uin)}</strong> 是你的了。你的網址是 <span class="mono">${escapeHtml(window.location.origin)}/${escapeHtml(uin)}</span>，貼給朋友就能聊。
-      </div>
-      <p class="field-hint">先別關掉這一頁：請現在設一組至少 12 個字的密碼，下載救援包。換手機或清掉瀏覽器時，要靠這個檔案加密碼才能登入，弄丟了我們救不回來。</p>
-    `;
-    body.appendChild(welcome);
-
-    buildVaultBackupSection(body, "第一步：立即備份 .tcqkey 救援包", backupJwks || ephemeralBackupJwks);
-    buildGoogleDriveSyncSection(body, backupJwks || ephemeralBackupJwks);
-    buildWebPushNotificationSection(body);
-
-    if (newInvites.length > 0) {
-      const invSec = document.createElement("section");
-      invSec.className = "drawer-section";
-      invSec.innerHTML = `<h4>你獲贈的 ${newInvites.length} 組新邀請碼</h4>`;
-      for (const code of newInvites) {
-        const row = document.createElement("div");
-        row.className = "invite-wallet-row";
-        row.innerHTML = `
-          <span class="mono" style="font-weight:600;">${escapeHtml(code)}</span>
-          <button type="button" class="btn btn-sm">複製</button>
-        `;
-        row.querySelector("button").addEventListener("click", () => copyToClipboard(code, "邀請碼已複製"));
-        invSec.appendChild(row);
-      }
-      body.appendChild(invSec);
-    } else {
-      const claimHintSec = document.createElement("section");
-      claimHintSec.className = "drawer-section";
-      claimHintSec.innerHTML = `
-        <h4>專屬邀請碼領取規則</h4>
-        <div class="inline-feedback">
-          為防範自動化腳本刷號，新門牌註冊滿 7 天且具跨日上線紀錄後，可於「邀請碼錢包」一鍵領取 3 張專屬邀請碼。
-        </div>
-      `;
-      body.appendChild(claimHintSec);
-    }
-  }, { keepBackupJwks: true });
+    const lead = document.createElement("section");
+    lead.className = "backup-lead";
+    lead.innerHTML = `<p><strong>#${escapeHtml(uin)}</strong> 是你的了。最後一步，備份起來，換手機時才拿得回來。</p>`;
+    body.appendChild(lead);
+    buildBackupForm(body, { onDone: () => lead.remove() });
+  }, { keepBackupJwks: true, guardBackup: true });
 }
 
 function openInvitesDrawer() {
@@ -9006,7 +8953,7 @@ function openGuestUpgradeDrawer(prefillInvite = "") {
     const sec = document.createElement("section");
     sec.className = "drawer-section";
     sec.innerHTML = `
-      <p class="field-hint" data-role="up-lead">挑一個 100 到 999 的號碼，就有自己的網址、好友名單和 24 小時離線留言。剛才的對話會留著。領到後請馬上設密碼、下載救援包，換手機時要靠它登入。</p>
+      <p class="field-hint" data-role="up-lead">挑一個 100 到 999 的號碼，就有自己的網址、好友名單和 24 小時離線留言。剛才的對話會留著。領到後請馬上設密碼、下載備份檔，換手機時要靠它登入。</p>
       <form class="gate-form" novalidate>
         <div class="field">
           <label class="field-label">自選門牌號碼（限定 100–999，0–99 為保留號段）</label>
@@ -9263,6 +9210,21 @@ function bindGlobalEvents() {
   });
   dom.btnGatePanelClose.addEventListener("click", closeGatePanel);
   dom.gatePanelBackdrop.addEventListener("click", closeGatePanel);
+  dom.btnToggleLinkField.addEventListener("click", () => {
+    const open = dom.linkField.classList.contains("hidden");
+    setLinkFieldOpen(open);
+    if (open) dom.linkRestoreInput.focus();
+  });
+  const inApp = isInAppBrowser();
+  dom.inAppNotice.classList.toggle("hidden", !inApp);
+  dom.btnInAppOpen.classList.toggle("hidden", !/\bLine\//i.test(navigator.userAgent));
+  dom.btnInAppOpen.addEventListener("click", () => {
+    window.location.href = `${window.location.origin}/?openExternalBrowser=1${window.location.hash}`;
+  });
+  dom.btnInAppCopy.addEventListener("click", () =>
+    copyToClipboard(`${window.location.origin}/${window.location.hash}`, "網址已複製，請到 Safari 或 Chrome 貼上")
+  );
+  dom.iosTabNotice.classList.toggle("hidden", inApp || !isIosBrowserTab());
   setLoginDevice(window.matchMedia("(hover: hover) and (pointer: fine)").matches ? "computer" : "phone");
   for (const btn of dom.gatePanel.querySelectorAll("[data-login-device]")) {
     btn.addEventListener("click", () => setLoginDevice(btn.dataset.loginDevice));
@@ -9592,11 +9554,12 @@ function bindGlobalEvents() {
   dom.btnClearProfile.addEventListener("click", () => handlePublishProfile(true));
 
   // Drawer Close
-  dom.btnDrawerClose.addEventListener("click", closeDrawer);
-  dom.drawerBackdrop.addEventListener("click", closeDrawer);
+  dom.btnDrawerClose.addEventListener("click", requestCloseDrawer);
+  dom.drawerBackdrop.addEventListener("click", requestCloseDrawer);
+  dom.btnBackupNow.addEventListener("click", openVaultDrawer);
   window.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (dom.drawerPanel.classList.contains("open")) closeDrawer();
+    if (dom.drawerPanel.classList.contains("open")) requestCloseDrawer();
     else if (dom.gatePanel.classList.contains("open")) closeGatePanel();
   });
 

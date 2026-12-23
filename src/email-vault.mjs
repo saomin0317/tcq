@@ -94,25 +94,28 @@ export function isServerEmailDeliveryConfigured(env = {}) {
  * 即寄即忘寄出前端已加密之 .tcqkey 救援包附件（不傳入亦不在信件外層揭露明文門牌號碼，除非使用者自選備註）
  */
 export async function dispatchEncryptedVaultEmail(env, { toEmail, canonicalVaultJson }) {
-  const fromEmail = String(env.VAULT_FROM_EMAIL || "TCQ Vault <vault@tcq.tw>").trim();
+  const fromEmail = String(env.VAULT_FROM_EMAIL || "TCQ <backup@tcq.tw>").trim();
   const dateTag = new Date().toISOString().slice(0, 10);
   const attachmentName = `tcq-rescue-vault-${dateTag}.tcqkey`;
   const attachmentBase64 = toStandardBase64(canonicalVaultJson + "\n");
 
-  const subject = "TCQ 端對端加密救援包備份（.tcqkey）";
+  const subject = "你的 TCQ 備份檔";
   const textBody = [
     "你好，",
     "",
-    "這封信附帶了你在 TCQ.tw 裝置端加密產生的帳號救援包檔案（.tcqkey）。",
+    "附件是你剛才在 TCQ.tw 做的備份。換手機或換電腦時這樣用：",
     "",
-    "【重要隱私與還原說明】",
-    "1. 即寄即忘：TCQ 伺服器在轉交此郵件後不會留存你的 Email 信箱，也不會將此信箱與你的門牌號碼綁定。",
-    "2. 零知識加密：附件已在你的瀏覽器內以 600,000 次 PBKDF2-HMAC-SHA256 + AES-256-GCM 鎖定，外層不含明文門牌，平台無法解密。",
-    "3. 如何還原：更換手機或清除瀏覽器後，前往 https://tcq.tw 點選「匯入救援包」，選擇本信附件並輸入你設定的救援密碼（至少 12 字元）即可完整還原。",
+    "1. 把附件（.tcqkey）存到要登入的裝置。",
+    "2. 打開 https://tcq.tw/#login ，選「有備份檔」，選這個檔案。",
+    "3. 輸入備份時設的密碼。",
     "",
-    "若你並未在 TCQ 執行寄送備份，請直接忽略並刪除此郵件。",
+    "附件是用你的密碼鎖住的，我們打不開。密碼忘了，我們也救不回來。",
+    "附件不含照片和檔案；如果對話太多，只會有你的號碼和好友。",
+    "之後重新備份或加新裝置，這份可能就不能用了，請留最新的那封。",
     "",
-    "— TCQ.tw 端對端加密通訊"
+    "寄出後我們不會留下你的信箱。不是你寄的話，刪掉這封信就好。",
+    "",
+    "TCQ.tw"
   ].join("\n");
 
   // 1. 自訂郵件閘道或本地測試攔截端點 (EMAIL_WEBHOOK_URL)

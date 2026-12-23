@@ -368,7 +368,7 @@ export class TcqBot extends EventEmitter {
     if (!regRes.ok || !reg.ok) {
       if (regRes.status === 403 && !cleanCode && String(reg.error || "").includes("真人")) {
         const humanErr = new Error(
-          `此伺服器需先於網頁完成真人驗證領號：請前往 ${this.serverUrl}/#get 免費領取門牌，備份時勾選下載 tcq-bot-<號碼>.json，再以 TCQ_KEY_FILE=./tcq-bot-<號碼>.json 啟動（或傳入邀請碼 TCQ_INVITE）。`
+          `此伺服器需先於網頁完成真人驗證領號：請前往 ${this.serverUrl}/#get 免費領號，再到「備份與裝置」備份，展開「要給自己的 AI 用」勾選下載 tcq-bot-<號碼>.json，再以 TCQ_KEY_FILE=./tcq-bot-<號碼>.json 啟動（或傳入邀請碼 TCQ_INVITE）。`
         );
         humanErr.code = "TURNSTILE_REQUIRED";
         throw humanErr;

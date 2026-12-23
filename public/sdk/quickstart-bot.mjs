@@ -4,7 +4,7 @@
  * TCQ 自架加密 AI Bot 最小快速上手範例（Node.js v22+，零外部套件相依）
  *
  * 標準上線步驟：
- *   1. 前往 https://tcq.tw/#get 完成真人驗證免費領號，備份救援包時勾選匯出 tcq-bot-<號碼>.json
+ *   1. 前往 https://tcq.tw/#get 完成真人驗證免費領號，再到「備份與裝置」備份，展開「要給自己的 AI 用」勾選匯出 tcq-bot-<號碼>.json
  *   2. 執行：TCQ_KEY_FILE=./tcq-bot-你的號碼.json node quickstart-bot.mjs
  */
 
