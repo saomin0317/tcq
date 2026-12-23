@@ -15,7 +15,9 @@
   ],
   "assets": {
     "directory": "./public",
-    "binding": "ASSETS"
+    "binding": "ASSETS",
+    // 這幾頁先過 worker，www.tcq.tw 才會轉到 tcq.tw
+    "run_worker_first": ["/", "/sdk/"]
   },
   "durable_objects": {
     "bindings": [

@@ -3,11 +3,14 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <title>TCQ.tw — 點開網址就能聊，連我們都看不到內容</title>
+  <title>TCQ — 免註冊、免裝 App 的加密聊天，點開網址就能聊</title>
+  <link rel="canonical" href="https://tcq.tw/">
   <meta name="description" content="TCQ 給你一組三位數號碼與專屬網址。對方點開瀏覽器就能跟你端對端加密對話，不用註冊、不用裝 App、不用交出手機號碼，伺服器不留存聊天紀錄與好友名單。">
   <meta property="og:title" content="TCQ.tw — 點開網址就能聊，連我們都看不到內容">
   <meta property="og:description" content="一組三位數號碼與專屬網址。對方點開就能跟你端對端加密對話，免註冊、免裝 App、沒有已讀回條。">
   <meta property="og:type" content="website">
+  <meta property="og:site_name" content="TCQ">
+  <meta property="og:locale" content="zh_TW">
   <meta property="og:url" content="https://tcq.tw/">
   <meta property="og:image" content="https://tcq.tw/og-cover.png?v=27">
   <meta property="og:image:width" content="1200">
@@ -23,6 +26,7 @@
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=27">
   <link rel="manifest" href="/manifest.webmanifest?v=27">
   <link rel="stylesheet" href="/styles.css?v=27">
+  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://tcq.tw/#website","url":"https://tcq.tw/","name":"TCQ","alternateName":["TCQ.tw","Taiwan CQ"],"inLanguage":"zh-Hant","publisher":{"@id":"https://tcq.tw/#org"}},{"@type":"Organization","@id":"https://tcq.tw/#org","name":"薩摩創意","alternateName":"Satsuma Creative","url":"https://satsumacreative.tw"},{"@type":"WebApplication","name":"TCQ","url":"https://tcq.tw/","applicationCategory":"CommunicationApplication","operatingSystem":"Web","browserRequirements":"需要新版瀏覽器","inLanguage":"zh-Hant","image":"https://tcq.tw/og-cover.png","description":"免註冊、免裝 App 的端對端加密聊天，點開網址就能聊。","featureList":["端對端加密一對一聊天","訪客免註冊","語音訊息","照片與檔案傳送","多裝置同步","自架 AI Bot"],"offers":{"@type":"Offer","price":"0","priceCurrency":"TWD"},"publisher":{"@id":"https://tcq.tw/#org"}}]}</script>
 </head>
 <body>
   <a href="#main-content" class="skip-link">跳至主要內容</a>
@@ -184,6 +188,7 @@
             <tr><th scope="row">你有幾台裝置</th><td class="d-ans d-warn">看得到數量</td><td>每台一組隨機代號，用來同步對話，不含機型。14 天沒上線就刪。</td></tr>
             <tr><th scope="row">背景推播網址（選用）</th><td class="d-ans d-warn">開啟推播時留存</td><td>儲存瀏覽器隨機推播閘道網址以發送零內容喚醒訊號；關閉推播或失效即刪。</td></tr>
             <tr><th scope="row">防灌號與訪客防洗版代碼</th><td class="d-ans d-warn">留 1～24 小時</td><td>不存明文 IP；領號網段打亂代碼留 24 小時、臨時訪客防洗版紀錄留 1 小時，到期排程自動清除。</td></tr>
+            <tr><th scope="row">有多少人來看首頁</th><td class="d-ans d-warn">看得到人次</td><td>首頁、SDK 頁和「領號成功」會各記一次給 Google Analytics，內容是你從哪個網站來、用什麼瀏覽器，不含號碼；Google 會看到你的 IP，用來換算大概地區。聊天畫面和別人的號碼頁都不記。</td></tr>
           </tbody>
         </table>
         <p class="d-after">例外誠實說明：與官方客服 <strong>#100（TCQ 客服）</strong>對話時，因 #100 由我們直接託管於同台雲端伺服器（私鑰存於官方資料庫）並串接 Google Gemini 模型（已關閉對話存檔且不拿來訓練模型；Google 仍會依防濫用政策短期暫存），因此傳給 #100 的提問我們與模型商看得到；若對方是他人自架的 AI Bot，則是架設該 Bot 的主人與其選用的模型公司看得到。</p>

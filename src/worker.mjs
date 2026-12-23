@@ -87,7 +87,7 @@ const SECURITY_HEADERS = {
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "media-src 'self' data: blob:",
-    "connect-src 'self' wss: ws: https://challenges.cloudflare.com https://www.googleapis.com",
+    "connect-src 'self' wss: ws: https://challenges.cloudflare.com https://www.googleapis.com https://www.google-analytics.com",
     "frame-src https://challenges.cloudflare.com",
     "font-src 'self' data:",
     "object-src 'none'",
@@ -109,6 +109,16 @@ function withEmbedHeaders(response, ancestors) {
     SECURITY_HEADERS["Content-Security-Policy"].replace("frame-ancestors 'none'", `frame-ancestors ${ancestors.join(" ")}`)
   );
   return res;
+}
+
+/** 號碼頁是個人的門牌，不存在的路徑只是首頁分身；都不給搜尋引擎收錄 */
+function notIndexed(html) {
+  return withSecurityHeaders(
+    new Response(html.replace(/\s*<link rel="canonical"[^>]*>/, ""), {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8", "x-robots-tag": "noindex" }
+    })
+  );
 }
 
 function withSecurityHeaders(response) {
@@ -1143,7 +1153,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.11.0",
+        version: "0.11.1",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,
@@ -2873,6 +2883,7 @@ export default {
       const page = await env.ASSETS.fetch(new Request(new URL("/index.html", request.url)));
       const html = (await page.text())
         .replace("<body>", '<body class="is-embed">')
+        .replace(/\s*<link rel="canonical"[^>]*>/, "")
         .replace("</head>", `<meta name="robots" content="noindex"><meta name="tcq-embed-hosts" content="${ancestors.join(" ")}"></head>`);
       return withEmbedHeaders(
         new Response(html, { status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" } }),
@@ -2912,18 +2923,13 @@ export default {
         // Fallback
       }
 
-      return withSecurityHeaders(
-        new Response(html, {
-          status: 200,
-          headers: { "content-type": "text/html; charset=utf-8" }
-        })
-      );
+      return notIndexed(html);
     }
 
     const res = await env.ASSETS.fetch(request);
     if (res.status === 404 && request.method === "GET" && !path.includes(".")) {
       const spaRes = await env.ASSETS.fetch(new Request(new URL("/index.html", request.url)));
-      return withSecurityHeaders(spaRes);
+      return notIndexed(await spaRes.text());
     }
     return withSecurityHeaders(res);
   }
