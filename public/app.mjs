@@ -1,0 +1,8301 @@
+/**
+ * TCQ — Hardened End-to-End Encrypted Web/PWA Client (v2)
+ * Strictly adheres to docs/PROTOCOL.md and imports crypto primitives from ./crypto.mjs.
+ */
+
+import {
+  generateIdentityBundle,
+  importNonExtractableIdentity,
+  isCryptoKey,
+  classifyPeerId,
+  deriveGuestIdFromSignPub,
+  verifyRotationChain,
+  pruneRetiredEncKeys,
+  solvePow,
+  signText,
+  sealEnvelope,
+  openEnvelope,
+  encryptRescueVault,
+  decryptRescueVault,
+  toBase64Url,
+  fromBase64Url,
+  randomId
+} from "./crypto.mjs";
+
+import {
+  isMuted,
+  toggleMuted,
+  unlockAudio,
+  playOnlineChime,
+  playKnockChime,
+  playNoteTick
+} from "./audio.mjs";
+
+import {
+  MIN_SYNC_PASSPHRASE_LEN,
+  deriveNonExtractableSyncKey,
+  encryptDriveSyncSnapshot,
+  decryptDriveSyncSnapshotWithKey,
+  unlockDriveSyncSnapshotWithPassphrase,
+  computeDriveDataFileName,
+  computeDriveIdVaultFileName,
+  getCachedDriveAccessToken,
+  clearCachedDriveAccessToken,
+  getStoredCustomClientId,
+  setStoredCustomClientId,
+  authorizeGoogleDrivePopup,
+  findAppDataFileByName,
+  listAppDataIdentityVaultFiles,
+  downloadAppDataJson,
+  upsertAppDataJson,
+  deleteAppDataFile
+} from "./gdrive-sync.mjs";
+
+/* ==========================================================================
+   Constants & Metadata
+   ========================================================================== */
+
+const DB_NAME = "tcq-local-vault";
+const DB_STORE = "kv";
+const DB_KEY_CITIZEN = "citizen_state_v1";
+const DB_KEY_GDRIVE_PREFIX = "gdrive_sync_cfg_v1:";
+const LEGACY_LS_FALLBACK_KEY = "tcq_citizen_state_fallback_v1";
+const SS_GUEST_KEY = "tcq_guest_session_v1";
+const LS_THEME_KEY = "tcq_theme";
+const LS_ACCENT_KEY = "tcq_custom_accent";
+const SYNC_CHANNEL_NAME = "tcq_state_sync_v1";
+const TAB_ID = randomId(8);
+const syncChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel(SYNC_CHANNEL_NAME) : null;
+
+const LEGACY_UIN_MAP = {
+  "80001": "100",
+  "10001": "101",
+  "10002": "102"
+};
+
+const DEFAULT_THEME_ID = "mist";
+const THEME_CATALOG = [
+  { id: "mist", name: "冰川淺藍", sub: "淺色霧藍 · 預設", bg: "#edf2f7", accent: "#2563a8", meta: "#f9fbfd" },
+  { id: "latte", name: "晨霧紙白", sub: "淺色米紙 · 溫潤", bg: "#f4f1ea", accent: "#8f6840", meta: "#fbfaf6" },
+  { id: "neo", name: "曜石琥珀", sub: "深色暖黑 · 沉穩", bg: "#121417", accent: "#c8a856", meta: "#0b0c0e" },
+  { id: "ocean", name: "深海霧藍", sub: "深色岩藍 · 清透", bg: "#111a27", accent: "#6cb6ff", meta: "#0c121b" },
+  { id: "forest", name: "松針夜森", sub: "深色墨綠 · 護眼", bg: "#101c17", accent: "#63c191", meta: "#0b1310" },
+  { id: "plum", name: "夜櫻可可", sub: "深色暖褐 · 柔和", bg: "#1b141a", accent: "#e08e84", meta: "#130e12" },
+  { id: "retro", name: "1999 經典", sub: "千禧斜角立體視窗", bg: "#d4d0c8", accent: "#1b2f5b", meta: "#1b2f5b" }
+];
+
+const ACCENT_PRESETS = [
+  { name: "琥珀金", hex: "#c8a856" },
+  { name: "冰川藍", hex: "#6cb6ff" },
+  { name: "松針綠", hex: "#63c191" },
+  { name: "玫瑰銅", hex: "#e08e84" },
+  { name: "電報青", hex: "#39b8b0" },
+  { name: "暖珊瑚", hex: "#e07a5f" },
+  { name: "海灣藍", hex: "#2563a8" },
+  { name: "古銅棕", hex: "#8f6840" }
+];
+
+const RELAY_FILE_LIMIT = 512 * 1024;      // 512 KB over sealed relay (larger photos auto-compress locally)
+const P2P_FILE_LIMIT = 25 * 1024 * 1024;  // 25 MB over chunked WebRTC DataChannel
+const P2P_CHUNK_CHARS = 48 * 1024;        // 48 KB per SCTP DataChannel frame (safe across Safari/Chrome/Firefox)
+const P2P_MAX_BUFFERED = 512 * 1024;      // 512 KB SCTP backpressure high-water mark
+const CLOUD_SYNC_INLINE_FILE_LIMIT = 3 * 1024 * 1024; // 3 MB max inline file size inside cloud JSON snapshot
+const MAX_OTHER_CITIZEN_CONTACTS = 200;   // Independent cap for unknown Citizens in "other" tier
+const MAX_GUEST_CONTACTS = 60;            // Independent cap for temporary Guests in "other" tier (unread-safe archiving)
+const MAX_ARCHIVED_GUESTS = 100;          // Recoverable archived guests drawer cap
+const MAX_NEW_GUESTS_PER_MINUTE = 15;     // Burst flood guard for brand-new guests per 60s
+const MAX_SEEN_PACKETS = 2000;            // Replay deduplication LRU cap
+const NON_STREAMING_KINDS = new Set([
+  "note",
+  "knock",
+  "invite-gift",
+  "file",
+  "contact-hello",
+  "contact-ack",
+  "key-rotated",
+  "workspace-state",
+  "workspace-msg"
+]);
+
+const TIER_ORDER = ["close", "work", "bot", "other"];
+const TIER_LABELS = {
+  close: "摯友",
+  work: "工作",
+  bot: "AI 夥伴",
+  other: "臨時 / 待確認"
+};
+
+const STATUS_LABELS = {
+  online: "上線",
+  away: "離開",
+  dnd: "忙碌",
+  chat: "想聊天",
+  invisible: "隱身",
+  "vip-online": "只對摯友亮燈",
+  offline: "離線"
+};
+
+const ONLINE_STATUSES = new Set(["online", "away", "dnd", "chat", "vip-online"]);
+
+const STUN_CONFIG = {
+  iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+};
+
+/* ==========================================================================
+   Application State
+   ========================================================================== */
+
+let state = createEmptyState();
+let currentNav = "chat";           // "chat" | "plaza"
+let activePeerUin = null;
+let mobileStageOpen = false;
+
+let ws = null;
+let wsConnected = false;
+let wsAuthed = false;
+let wsReconnectTimer = null;
+let wsReconnectAttempt = 0;
+let wsPingTimer = null;
+let wsIntentionalClose = false;
+let hasReceivedInitialPresence = false;
+
+const presenceMap = new Map();     // uin -> { status, statusText, vipDirect }
+const unreadMap = new Map();       // uin -> number
+const liveTypingEnabled = new Map(); // uin -> boolean
+const peerTypingMap = new Map();   // uin -> { preview, active, timer }
+const p2pPeers = new Map();        // uin -> { pc, dc, state, iceQueue }
+const pendingRelayReqs = new Map(); // reqId -> { peerUin, msgId }
+const pendingContactHellos = new Set(); // uin set waiting for wsAuthed to send contact-hello
+const seenPacketKeys = new Set();  // FIFO LRU of `${from}:${id}` for replay protection
+const composerDrafts = new Map();  // uin -> draft string per conversation
+const removedInThisTab = new Set(); // uin set explicitly removed/blocked/evicted in this tab (prevents multi-tab resurrection)
+const unblockedInThisTab = new Set(); // uin set explicitly unblocked in this tab
+const archivedGuestMutatedUins = new Set(); // uin set explicitly restored/deleted from archivedGuests in this tab
+const recentNewGuestTimestamps = []; // Sliding 60s window for brand-new guest burst flood guard
+const keyRotatedReplyCooldown = new Map(); // peerUin -> lastSentTs (prevents reply storm on burst of old-encPub messages)
+const peerVipPasses = new Map();   // peerUin -> { exp, sig } capability pass granted by invisible Close Friend
+const vipRefreshCooldown = new Map(); // peerUin -> lastSentTs
+const fileBlobUrlCache = new Map(); // msgId -> objectURL (prevents iOS Safari data: URL truncation on large photos/files)
+const pendingWorkspaceOffers = new Map(); // peerUin -> { workspaceName } (untrusted offer waiting explicit user opt-in, never writes history!)
+let lastWsRateLimitMsg = "";
+let shouldBroadcastKeyRotated = false;
+let persistQueue = Promise.resolve();
+let lastGuestEvictToastAt = 0;
+let lastGuestBurstToastAt = 0;
+let lastTypingSentAt = 0;
+let typingStopTimer = null;
+let removeConfirmArmedFor = null;
+let removeConfirmTimer = null;
+let blockConfirmArmedFor = null;
+let blockConfirmTimer = null;
+let ephemeralBackupJwks = null;    // Held in memory ONLY during post-register backup drawer
+let turnstileScriptPromise = null;
+let gdriveCfg = null;
+let gdrivePushDebounceTimer = null;
+let gdriveSyncInFlight = false;
+let gdriveLastVisibilityPullAt = 0;
+let heroUinCheckSeq = 0;
+let regTurnstileWidgetId = null;
+let regTurnstileToken = "";
+let plazaCache = { bots: [], seekers: [] };
+let serverInfo = null;
+
+function createEmptyState() {
+  return {
+    version: 2,
+    identity: null, // Citizen: { id, isGuest: false, signPub, encPub, signPrivKey, encPrivKey, prevEncKeys?, pendingRotation? } | Guest: { id, isGuest: true, targetUin, signPub, encPub, signPrivJwk, encPrivJwk }
+    profile: {
+      nick: "",
+      publicProfile: null,
+      isBot: false
+    },
+    presence: {
+      status: "online",
+      statusText: "",
+      plazaVisible: false,
+      plazaNick: "",
+      plazaTags: []
+    },
+    collapsedTiers: {},
+    blockedUins: {}, // uin -> { uin, nick, blockedAt }
+    contacts: {}, // uin -> { uin, nick, signPub, encPub, isBot, isGuest, tier, publicProfile, addedAt, unread? }
+    archivedGuests: [], // [{ contact, messages, archivedAt }] (max 100, recoverable)
+    invites: [],  // [{ code, used, giftedTo, createdAt }]
+    inviteClaimEligibleAt: null,
+    workspaces: {}, // hubUin -> { workspaceName, role, activeChannel, channels, members }
+    chats: {}     // uin -> Message[]
+  };
+}
+
+/* ==========================================================================
+   DOM References
+   ========================================================================== */
+
+const $ = (id) => document.getElementById(id);
+
+const dom = {
+  html: document.documentElement,
+  topbar: $("topbar"),
+  themeSelect: $("theme-select"),
+  btnThemeCustomizer: $("btn-theme-customizer"),
+  themeCurrentLabel: $("theme-current-label"),
+  btnAudioToggle: $("btn-audio-toggle"),
+  icoAudioOn: $("ico-audio-on"),
+  icoAudioOff: $("ico-audio-off"),
+  audioToggleLabel: $("audio-toggle-label"),
+  brandHomeLink: $("brand-home-link"),
+  gateNav: $("gate-nav"),
+  primaryNav: $("primary-nav"),
+  wsPill: $("ws-pill"),
+  wsLamp: $("ws-lamp"),
+  wsLabel: $("ws-label"),
+  btnInvitesTop: $("btn-invites-top"),
+  topInviteCount: $("top-invite-count"),
+  btnVaultTop: $("btn-vault-top"),
+  guestBanner: $("guest-banner"),
+  guestBannerText: $("guest-banner-text"),
+  btnGuestUpgrade: $("btn-guest-upgrade"),
+  btnGuestExit: $("btn-guest-exit"),
+
+  // Gate / Homepage
+  gateView: $("gate-view"),
+  gateGlobalFeedback: $("gate-global-feedback"),
+  heroUin: $("hero-uin"),
+  heroUinState: $("hero-uin-state"),
+  btnHeroGo: $("btn-hero-go"),
+  btnHeroReroll: $("btn-hero-reroll"),
+  btnHeroChat100: $("btn-hero-chat-100"),
+  claimWinTitle: $("claim-win-title"),
+  btnToggleInviteField: $("btn-toggle-invite-field"),
+  regInviteFold: $("reg-invite-fold"),
+  btnFooterPrivacy: $("btn-footer-privacy"),
+  btnFooterTerms: $("btn-footer-terms"),
+  bootstrapBox: $("bootstrap-box"),
+  btnRunBootstrap: $("btn-run-bootstrap"),
+  genesisList: $("genesis-list"),
+  formRegister: $("form-register"),
+  regUin: $("reg-uin"),
+  btnRandomUin: $("btn-random-uin"),
+  regUinHint: $("reg-uin-hint"),
+  regInviteLabel: $("reg-invite-label"),
+  regInvite: $("reg-invite"),
+  turnstileContainer: $("turnstile-container"),
+  regNick: $("reg-nick"),
+  regFeedback: $("reg-feedback"),
+  btnSubmitRegister: $("btn-submit-register"),
+  formRestore: $("form-restore"),
+  restoreFile: $("restore-file"),
+  restorePassphrase: $("restore-passphrase"),
+  restoreFeedback: $("restore-feedback"),
+  btnSubmitRestore: $("btn-submit-restore"),
+  formGdriveRestore: $("form-gdrive-restore"),
+  gdriveRestorePass: $("gdrive-restore-pass"),
+  gdriveRestoreClientIdWrap: $("gdrive-restore-clientid-wrap"),
+  gdriveRestoreClientId: $("gdrive-restore-clientid"),
+  gdriveRestoreFeedback: $("gdrive-restore-feedback"),
+  btnSubmitGdriveRestore: $("btn-submit-gdrive-restore"),
+
+  // Workspace
+  workspace: $("workspace"),
+  selfUinBadge: $("self-uin-badge"),
+  btnCopyMyLink: $("btn-copy-my-link"),
+  selfNickInput: $("self-nick-input"),
+  btnSaveNick: $("btn-save-nick"),
+  selfStatusRow: $("self-status-row"),
+  selfStatusLamp: $("self-status-lamp"),
+  selfStatusSelect: $("self-status-select"),
+  selfStatusText: $("self-status-text"),
+  vipInvisibleHint: $("vip-invisible-hint"),
+  addContactBar: $("add-contact-bar"),
+  formAddContact: $("form-add-contact"),
+  addUinInput: $("add-uin-input"),
+  addTierSelect: $("add-tier-select"),
+  addContactFeedback: $("add-contact-feedback"),
+  rosterDrawers: $("roster-drawers"),
+  btnRosterVault: $("btn-roster-vault"),
+  btnRosterInvites: $("btn-roster-invites"),
+
+  // Stage
+  emptyStage: $("empty-stage"),
+  btnEmptyOpenPlaza: $("btn-empty-open-plaza"),
+  btnEmptyBackup: $("btn-empty-backup"),
+  chatView: $("chat-view"),
+  chatHeader: $("chat-header"),
+  btnMobileBack: $("btn-mobile-back"),
+  chatPeerLamp: $("chat-peer-lamp"),
+  chatPeerName: $("chat-peer-name"),
+  chatPeerUin: $("chat-peer-uin"),
+  chatTransportBadge: $("chat-transport-badge"),
+  chatPeerStatusText: $("chat-peer-status-text"),
+  btnLiveTypingToggle: $("btn-live-typing-toggle"),
+  chatTierSelect: $("chat-tier-select"),
+  btnGiftInvite: $("btn-gift-invite"),
+  btnBlockContact: $("btn-block-contact"),
+  btnRemoveContact: $("btn-remove-contact"),
+  chatTimeline: $("chat-timeline"),
+  liveTypingBar: $("live-typing-bar"),
+  liveTypingLabel: $("live-typing-label"),
+  liveTypingText: $("live-typing-text"),
+  composerFeedback: $("composer-feedback"),
+  fileAttachInput: $("file-attach-input"),
+  btnAttachFile: $("btn-attach-file"),
+  composerInput: $("composer-input"),
+  btnSendNote: $("btn-send-note"),
+  btnSendKnock: $("btn-send-knock"),
+  composerLimitHint: $("composer-limit-hint"),
+
+  // Plaza
+  plazaView: $("plaza-view"),
+  plazaCitizenControls: $("plaza-citizen-controls"),
+  btnRefreshPlaza: $("btn-refresh-plaza"),
+  btnPlazaAntennaToggle: $("btn-plaza-antenna-toggle"),
+  plazaNickInput: $("plaza-nick-input"),
+  plazaTagsInput: $("plaza-tags-input"),
+  btnSaveAntenna: $("btn-save-antenna"),
+  profileNickInput: $("profile-nick-input"),
+  profileBioInput: $("profile-bio-input"),
+  profileTagsInput: $("profile-tags-input"),
+  profileFeedback: $("profile-feedback"),
+  btnPublishProfile: $("btn-publish-profile"),
+  btnClearProfile: $("btn-clear-profile"),
+  plazaBotsCount: $("plaza-bots-count"),
+  plazaBotsGrid: $("plaza-bots-grid"),
+  plazaSeekersCount: $("plaza-seekers-count"),
+  plazaSeekersGrid: $("plaza-seekers-grid"),
+
+  // Drawer & Toasts
+  drawerBackdrop: $("drawer-backdrop"),
+  drawerPanel: $("drawer-panel"),
+  drawerTitle: $("drawer-title"),
+  drawerBody: $("drawer-body"),
+  btnDrawerClose: $("btn-drawer-close"),
+  toastStack: $("toast-stack")
+};
+
+/* ==========================================================================
+   Local Storage (IndexedDB Only + Multi-Tab BroadcastChannel Sync)
+   ========================================================================== */
+
+function openDb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") {
+      reject(new Error("IndexedDB unavailable"));
+      return;
+    }
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(DB_STORE)) {
+        db.createObjectStore(DB_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function dbGet(key) {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(DB_STORE, "readonly");
+      const req = tx.objectStore(DB_STORE).get(key);
+      req.onsuccess = () => resolve(req.result ?? null);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function dbSet(key, val) {
+  const db = await openDb();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(DB_STORE, "readwrite");
+    tx.objectStore(DB_STORE).put(val, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function dbDelete(key) {
+  try {
+    const db = await openDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(DB_STORE, "readwrite");
+      tx.objectStore(DB_STORE).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore
+  }
+  try {
+    localStorage.removeItem(LEGACY_LS_FALLBACK_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+function getSigningKey(identity) {
+  return identity?.signPrivKey || identity?.signPrivJwk || null;
+}
+
+async function upgradeIdentityToNonExtractable(identity) {
+  if (!identity || identity.isGuest) return false;
+  if (isCryptoKey(identity.signPrivKey) && isCryptoKey(identity.encPrivKey)) {
+    let scrubbed = false;
+    if ("signPrivJwk" in identity) {
+      delete identity.signPrivJwk;
+      scrubbed = true;
+    }
+    if ("encPrivJwk" in identity) {
+      delete identity.encPrivJwk;
+      scrubbed = true;
+    }
+    return scrubbed;
+  }
+  if (identity.signPrivJwk && identity.encPrivJwk) {
+    const { signPrivKey, encPrivKey } = await importNonExtractableIdentity(
+      identity.signPrivJwk,
+      identity.encPrivJwk
+    );
+    identity.signPrivKey = signPrivKey;
+    identity.encPrivKey = encPrivKey;
+    delete identity.signPrivJwk;
+    delete identity.encPrivJwk;
+    return true;
+  }
+  return false;
+}
+
+function runVaultWriteExclusive(fn) {
+  if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
+    return navigator.locks.request("tcq-vault-write", fn);
+  }
+  const next = persistQueue.then(fn, fn);
+  persistQueue = next.catch(() => {});
+  return next;
+}
+
+function mergeDiskIntoCurrentState(disk) {
+  if (!disk || !disk.identity || disk.identity.isGuest) return;
+  if (!state.identity || disk.identity.id !== state.identity.id) return;
+
+  // Merge contacts added by other tabs (skip any removed/blocked in this tab)
+  const diskContacts = disk.contacts || {};
+  for (const [k, c] of Object.entries(diskContacts)) {
+    if (!state.contacts[k] && !removedInThisTab.has(k) && !state.blockedUins?.[k]) {
+      state.contacts[k] = c;
+    }
+  }
+
+  // Merge blockedUins added by other tabs (skip any unblocked in this tab)
+  const diskBlocked = disk.blockedUins || {};
+  if (!state.blockedUins) state.blockedUins = {};
+  for (const [k, v] of Object.entries(diskBlocked)) {
+    if (!state.blockedUins[k] && !unblockedInThisTab.has(k)) {
+      state.blockedUins[k] = v;
+      delete state.contacts[k];
+    }
+  }
+
+  // Merge archivedGuests added by other tabs (skip any restored/deleted in this tab)
+  if (Array.isArray(disk.archivedGuests) && disk.archivedGuests.length > 0) {
+    if (!Array.isArray(state.archivedGuests)) state.archivedGuests = [];
+    const existingArchived = new Set(state.archivedGuests.map((a) => a?.contact?.uin).filter(Boolean));
+    for (const entry of disk.archivedGuests) {
+      const u = entry?.contact?.uin;
+      if (!u || existingArchived.has(u) || archivedGuestMutatedUins.has(u) || state.contacts[u]) continue;
+      state.archivedGuests.push(entry);
+      existingArchived.add(u);
+    }
+    if (state.archivedGuests.length > MAX_ARCHIVED_GUESTS) {
+      state.archivedGuests = state.archivedGuests.slice(0, MAX_ARCHIVED_GUESTS);
+    }
+  }
+
+  // Merge chat messages missing in this tab by msg.id (sorted by ts)
+  const diskChats = disk.chats || {};
+  for (const [peerKey, diskMsgs] of Object.entries(diskChats)) {
+    if (!Array.isArray(diskMsgs) || diskMsgs.length === 0) continue;
+    // If this tab intentionally evicted/wiped a guest conversation, do not resurrect its messages
+    if (removedInThisTab.has(peerKey) && !state.chats[peerKey]) continue;
+
+    const localList = state.chats[peerKey] || [];
+    const seenIds = new Set(localList.map((m) => m.id));
+    let mergedAny = false;
+    for (const dm of diskMsgs) {
+      if (dm && dm.id && !seenIds.has(dm.id)) {
+        localList.push(dm);
+        seenIds.add(dm.id);
+        mergedAny = true;
+      }
+    }
+    if (mergedAny) {
+      localList.sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0));
+      if (localList.length > 300) {
+        localList.splice(0, localList.length - 300);
+      }
+      state.chats[peerKey] = localList;
+    }
+  }
+}
+
+async function persistState({ broadcast = true, mergeDisk = true, skipCloudPush = false } = {}) {
+  if (!state.identity) return false;
+  if (state.identity.isGuest) {
+    try {
+      sessionStorage.setItem(SS_GUEST_KEY, JSON.stringify(state));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // Guarantee plaintext private JWKs are never persisted to IndexedDB once CryptoKeys exist
+  if (isCryptoKey(state.identity.signPrivKey) && isCryptoKey(state.identity.encPrivKey)) {
+    delete state.identity.signPrivJwk;
+    delete state.identity.encPrivJwk;
+  }
+
+  try {
+    await runVaultWriteExclusive(async () => {
+      if (mergeDisk) {
+        const disk = await dbGet(DB_KEY_CITIZEN);
+        mergeDiskIntoCurrentState(disk);
+      }
+      await dbSet(DB_KEY_CITIZEN, state);
+    });
+    if (broadcast && syncChannel) {
+      syncChannel.postMessage({ type: "state-updated", tabId: TAB_ID, ts: Date.now() });
+    }
+    if (!skipCloudPush) {
+      scheduleAutoGoogleDrivePush();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+if (syncChannel) {
+  syncChannel.onmessage = async (event) => {
+    const data = event.data;
+    if (!data || data.tabId === TAB_ID || data.type !== "state-updated") return;
+    if (!state.identity || state.identity.isGuest) return;
+    const saved = await dbGet(DB_KEY_CITIZEN);
+    if (!saved || !saved.identity || saved.identity.isGuest) {
+      disconnectWebSocket();
+      closeAllP2P();
+      state = createEmptyState();
+      showGateView();
+      return;
+    }
+    if (saved.identity.id !== state.identity.id) return;
+    state = normalizeLoadedState(saved);
+    renderSelfCard();
+    renderInviteCount();
+    renderRoster();
+    if (activePeerUin && state.contacts[activePeerUin] && currentNav === "chat") {
+      renderChatHeader();
+      renderChatTimeline();
+    } else if (activePeerUin && !state.contacts[activePeerUin]) {
+      activePeerUin = null;
+      switchNav("chat");
+    }
+  };
+}
+
+/* ==========================================================================
+   Utilities & Helpers
+   ========================================================================== */
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function formatTime(ts) {
+  const d = new Date(ts || Date.now());
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes)) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function sanitizeNick(nick) {
+  return String(nick || "").trim().slice(0, 24);
+}
+
+function recordSeenPacket(key) {
+  if (!key) return;
+  if (seenPacketKeys.has(key)) return;
+  seenPacketKeys.add(key);
+  if (seenPacketKeys.size > MAX_SEEN_PACKETS) {
+    const oldest = seenPacketKeys.values().next().value;
+    if (oldest !== undefined) seenPacketKeys.delete(oldest);
+  }
+}
+
+function countOtherCitizens() {
+  let n = 0;
+  for (const c of Object.values(state.contacts)) {
+    if ((c.tier || "other") === "other" && !c.isGuest) n += 1;
+  }
+  return n;
+}
+
+function getOtherTierGuests() {
+  return Object.values(state.contacts).filter((c) => (c.tier || "other") === "other" && c.isGuest);
+}
+
+function incrementUnread(uin) {
+  const next = (unreadMap.get(uin) || 0) + 1;
+  unreadMap.set(uin, next);
+  if (state.contacts[uin]) {
+    state.contacts[uin].unread = next;
+  }
+  return next;
+}
+
+function clearUnread(uin) {
+  const prev = unreadMap.get(uin) || state.contacts[uin]?.unread || 0;
+  unreadMap.set(uin, 0);
+  if (state.contacts[uin]) {
+    state.contacts[uin].unread = 0;
+  }
+  return prev > 0;
+}
+
+function checkAndRecordNewGuestBurst() {
+  const now = Date.now();
+  while (recentNewGuestTimestamps.length > 0 && now - recentNewGuestTimestamps[0] > 60000) {
+    recentNewGuestTimestamps.shift();
+  }
+  if (recentNewGuestTimestamps.length >= MAX_NEW_GUESTS_PER_MINUTE) {
+    if (now - lastGuestBurstToastAt >= 60000) {
+      lastGuestBurstToastAt = now;
+      showToast("短時間內湧入大量新訪客，已暫停建立新訪客對話");
+    }
+    return false;
+  }
+  recentNewGuestTimestamps.push(now);
+  return true;
+}
+
+function sanitizeArchivedGuestMessages(rawMsgs) {
+  if (!Array.isArray(rawMsgs)) return [];
+  const clean = [];
+  for (const m of rawMsgs) {
+    if (!m || !m.id) continue;
+    if (m.kind === "file") {
+      // Strip large base64 payloads from archived guests to save IndexedDB space
+      clean.push({
+        id: m.id,
+        dir: m.dir || "in",
+        kind: "note",
+        text: `[附件檔案：${String(m.file?.name || "未命名附件").slice(0, 60)}]`,
+        ts: m.ts || Date.now(),
+        via: m.via || "relay",
+        locked: true
+      });
+    } else {
+      clean.push({ ...m });
+    }
+  }
+  return clean.slice(-30);
+}
+
+function buildArchivedGuestEntry(contact, rawMsgs) {
+  return {
+    contact: { ...contact, tier: "other", isGuest: true },
+    messages: sanitizeArchivedGuestMessages(rawMsgs),
+    archivedAt: Date.now()
+  };
+}
+
+function upsertArchivedGuest(entry) {
+  if (!entry?.contact?.uin) return;
+  if (!Array.isArray(state.archivedGuests)) state.archivedGuests = [];
+  const uin = entry.contact.uin;
+  archivedGuestMutatedUins.delete(uin);
+  state.archivedGuests = state.archivedGuests.filter((a) => a?.contact?.uin !== uin);
+  state.archivedGuests.unshift(entry);
+  if (state.archivedGuests.length > MAX_ARCHIVED_GUESTS) {
+    state.archivedGuests = state.archivedGuests.slice(0, MAX_ARCHIVED_GUESTS);
+  }
+}
+
+/**
+ * Unread-safe guest overflow archiving (Medium #6):
+ * 1st priority: oldest READ guest we never replied to.
+ * 2nd priority: oldest READ guest.
+ * 3rd priority (ALL 60 guests on roster are UNREAD): returns `false` so caller archives the 61st
+ * incoming guest directly into `state.archivedGuests` WITHOUT evicting any unread real guest!
+ */
+function archiveOverflowGuestIfFull() {
+  const otherGuests = getOtherTierGuests();
+  if (otherGuests.length < MAX_GUEST_CONTACTS) return true;
+
+  let madeRoom = false;
+  while (otherGuests.length >= MAX_GUEST_CONTACTS) {
+    const readGuests = otherGuests.filter(
+      (g) => !g.unread && (unreadMap.get(g.uin) || 0) === 0 && activePeerUin !== g.uin
+    );
+    if (readGuests.length === 0) {
+      // Protect all 60 unread guests — do NOT evict any of them!
+      return false;
+    }
+    const readUnanswered = readGuests.filter(
+      (g) => !(state.chats[g.uin] || []).some((m) => m.dir === "out")
+    );
+    const pool = readUnanswered.length > 0 ? readUnanswered : readGuests;
+    pool.sort((a, b) => Number(a.addedAt || 0) - Number(b.addedAt || 0));
+    const victim = pool[0];
+    if (!victim) return false;
+
+    upsertArchivedGuest(buildArchivedGuestEntry(victim, state.chats[victim.uin] || []));
+    delete state.contacts[victim.uin];
+    delete state.chats[victim.uin];
+    unreadMap.delete(victim.uin);
+    presenceMap.delete(victim.uin);
+    composerDrafts.delete(victim.uin);
+    clearPeerTyping(victim.uin);
+    removedInThisTab.add(victim.uin);
+
+    const idx = otherGuests.findIndex((g) => g.uin === victim.uin);
+    if (idx >= 0) otherGuests.splice(idx, 1);
+    madeRoom = true;
+  }
+
+  if (madeRoom) {
+    const now = Date.now();
+    if (now - lastGuestEvictToastAt >= 60000) {
+      lastGuestEvictToastAt = now;
+      showToast("臨時訪客名單已滿，已將最舊已讀訪客移至「已收納訪客匣」");
+    }
+  }
+  return true;
+}
+
+function isTrustedForP2P(peerUin) {
+  if (!state.identity || state.identity.isGuest) return false;
+  if (state.presence.status === "invisible") return false;
+  if (state.blockedUins?.[peerUin]) return false;
+  const peer = state.contacts[peerUin];
+  if (!peer || peer.isBot || peer.isGuest || !peer.encPub) return false;
+  return peer.tier === "close" || peer.tier === "work";
+}
+
+function parseTags(str) {
+  return String(str || "")
+    .split(/[,，、]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 8);
+}
+
+function showFeedback(el, text, variant = "") {
+  if (!el) return;
+  if (!text) {
+    el.classList.add("hidden");
+    el.textContent = "";
+    el.className = "inline-feedback hidden";
+    return;
+  }
+  el.textContent = text;
+  el.className = `inline-feedback ${variant}`.trim();
+}
+
+function showToast(message, { variant = "", actionLabel = "", onAction = null, duration = 4200 } = {}) {
+  const el = document.createElement("div");
+  el.className = `toast ${variant}`.trim();
+
+  const textSpan = document.createElement("span");
+  textSpan.textContent = message;
+  el.appendChild(textSpan);
+
+  if (actionLabel && typeof onAction === "function") {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-sm btn-primary";
+    btn.textContent = actionLabel;
+    btn.addEventListener("click", () => {
+      onAction();
+      el.remove();
+    });
+    el.appendChild(btn);
+  }
+
+  if (duration <= 0) {
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn btn-sm btn-ghost";
+    closeBtn.textContent = "關閉";
+    closeBtn.addEventListener("click", () => el.remove());
+    el.appendChild(closeBtn);
+    dom.toastStack.appendChild(el);
+    return;
+  }
+
+  dom.toastStack.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transition = "opacity 200ms ease";
+    setTimeout(() => el.remove(), 220);
+  }, duration);
+}
+
+async function copyToClipboard(text, successMsg = "已複製至剪貼簿") {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(successMsg, { variant: "success" });
+  } catch {
+    showToast("無法自動複製，請手動選取內容", { variant: "error" });
+  }
+}
+
+async function apiFetch(path, options = {}) {
+  const init = {
+    method: options.method || "GET",
+    headers: {
+      ...(options.body !== undefined ? { "Content-Type": "application/json" } : {}),
+      ...(options.headers || {})
+    }
+  };
+  if (options.body !== undefined) {
+    init.body = JSON.stringify(options.body);
+  }
+  let res;
+  try {
+    res = await fetch(path, init);
+  } catch (netErr) {
+    const err = new Error(netErr?.message || "無法連線至伺服器，請檢查網路狀態");
+    err.transient = true;
+    throw err;
+  }
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    // R4 Medium #1: Truncated HTTP 200 JSON or Captive-Portal HTML MUST ALWAYS be treated as ambiguous/transient!
+    const err = new Error(`伺服器回應格式無法解析（HTTP ${res.status}）`);
+    err.status = res.status;
+    err.transient = true;
+    err.ambiguousResponse = true;
+    throw err;
+  }
+  if (!res.ok || !data?.ok) {
+    const err = new Error(data?.error || `請求失敗（HTTP ${res.status}）`);
+    err.status = res.status;
+    err.transient = res.status >= 500 || res.status === 429 || res.status === 408;
+    throw err;
+  }
+  return data;
+}
+
+function getDisplayNick(contact) {
+  if (!contact) return "未知聯絡人";
+  const uinLbl = getUinLabel(contact.uin);
+  const raw = sanitizeNick(contact.nick || contact.publicProfile?.nick || "");
+  if (!raw || raw === uinLbl) {
+    return contact.isGuest ? "臨時訪客" : "TCQ 門牌";
+  }
+  return raw;
+}
+
+function getPeerPresence(uin) {
+  return presenceMap.get(uin) || { status: "offline", statusText: "", vipDirect: false };
+}
+
+function isPeerOnline(uin) {
+  const p = getPeerPresence(uin);
+  return ONLINE_STATUSES.has(p.status);
+}
+
+function getUnusedInvites() {
+  return (state.invites || []).filter((inv) => !inv.used && !inv.giftedTo);
+}
+
+function getUinLabel(id) {
+  if (!id) return "";
+  return String(id).startsWith("G-") ? id : `#${id}`;
+}
+
+/* ==========================================================================
+   Theme & Audio Initialization
+   ========================================================================== */
+
+function hexToRgb(hex) {
+  const clean = String(hex || "").replace(/^#/, "").trim();
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  return {
+    r: parseInt(clean.slice(0, 2), 16),
+    g: parseInt(clean.slice(2, 4), 16),
+    b: parseInt(clean.slice(4, 6), 16)
+  };
+}
+
+function getStoredAccent() {
+  try {
+    const val = localStorage.getItem(LS_ACCENT_KEY) || "";
+    return /^#[0-9a-fA-F]{6}$/.test(val) ? val.toLowerCase() : "";
+  } catch {
+    return "";
+  }
+}
+
+function applyCustomAccentVars(hex, themeId) {
+  const rootStyle = dom.html.style;
+  if (!hex || themeId === "retro") {
+    rootStyle.removeProperty("--accent");
+    rootStyle.removeProperty("--accent-hover");
+    rootStyle.removeProperty("--accent-soft");
+    rootStyle.removeProperty("--accent-border");
+    rootStyle.removeProperty("--accent-ink");
+    return;
+  }
+  const rgb = hexToRgb(hex);
+  if (!rgb) return;
+  const lum = (0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b) / 255;
+  const ink = lum > 0.56 ? "#101010" : "#ffffff";
+  const shift = lum > 0.5 ? -18 : 20;
+  const clamp = (n) => Math.max(0, Math.min(255, n));
+  const hoverHex =
+    "#" +
+    [clamp(rgb.r + shift), clamp(rgb.g + shift), clamp(rgb.b + shift)]
+      .map((v) => v.toString(16).padStart(2, "0"))
+      .join("");
+
+  rootStyle.setProperty("--accent", hex);
+  rootStyle.setProperty("--accent-hover", hoverHex);
+  rootStyle.setProperty("--accent-soft", `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.14)`);
+  rootStyle.setProperty("--accent-border", `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.44)`);
+  rootStyle.setProperty("--accent-ink", ink);
+}
+
+function applyTheme(theme) {
+  const entry = THEME_CATALOG.find((t) => t.id === theme) || THEME_CATALOG[0];
+  const valid = entry.id;
+  dom.html.setAttribute("data-theme", valid);
+  if (dom.themeSelect) dom.themeSelect.value = valid;
+  if (dom.themeCurrentLabel) dom.themeCurrentLabel.textContent = entry.name;
+
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) {
+    metaTheme.setAttribute("content", entry.meta);
+  }
+  try {
+    localStorage.setItem(LS_THEME_KEY, valid);
+  } catch {
+    // Ignore
+  }
+  for (const chip of document.querySelectorAll("[data-footer-theme]")) {
+    chip.classList.toggle("on", chip.dataset.footerTheme === valid);
+  }
+  applyCustomAccentVars(getStoredAccent(), valid);
+}
+
+function setCustomAccent(hexOrEmpty) {
+  const clean = /^#[0-9a-fA-F]{6}$/.test(String(hexOrEmpty || "")) ? String(hexOrEmpty).toLowerCase() : "";
+  try {
+    if (clean) {
+      localStorage.setItem(LS_ACCENT_KEY, clean);
+    } else {
+      localStorage.removeItem(LS_ACCENT_KEY);
+    }
+  } catch {
+    // Ignore
+  }
+  const curTheme = dom.html.getAttribute("data-theme") || DEFAULT_THEME_ID;
+  applyCustomAccentVars(clean, curTheme);
+}
+
+function openThemeCustomizerDrawer() {
+  openDrawer("外觀與色系自訂", (body) => {
+    const curTheme = dom.html.getAttribute("data-theme") || DEFAULT_THEME_ID;
+    const curAccent = getStoredAccent();
+
+    const themeSec = document.createElement("section");
+    themeSec.className = "drawer-section";
+    themeSec.innerHTML = `
+      <h4>主題色系（含 1999 經典）</h4>
+      <p class="field-hint">如同瀏覽器外觀設定，點選任一色票即可切換深色、淺色或 1999 經典立體斜角風格，設定僅保存在此裝置。</p>
+      <div class="theme-swatch-grid"></div>
+    `;
+    const grid = themeSec.querySelector(".theme-swatch-grid");
+    for (const item of THEME_CATALOG) {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = `theme-swatch-card${item.id === curTheme ? " active" : ""}`;
+      card.innerHTML = `
+        <span class="theme-swatch-orb" style="background: linear-gradient(135deg, ${item.bg} 50%, ${item.accent} 50%);"></span>
+        <span class="theme-swatch-meta">
+          <span class="theme-swatch-name">${escapeHtml(item.name)}</span>
+          <span class="theme-swatch-sub">${escapeHtml(item.sub)}</span>
+        </span>
+      `;
+      card.addEventListener("click", () => {
+        applyTheme(item.id);
+        openThemeCustomizerDrawer();
+      });
+      grid.appendChild(card);
+    }
+    body.appendChild(themeSec);
+
+    const accentSec = document.createElement("section");
+    accentSec.className = "drawer-section";
+    const isRetro = curTheme === "retro";
+    accentSec.innerHTML = `
+      <h4>自訂強調色</h4>
+      <p class="field-hint">${
+        isRetro
+          ? "1999 經典模式固定採用傳統海軍藍與斜角灰配色；切換至其他深淺色系即可自由套用強調色。"
+          : "點選下方色點或自選色碼，微調按鈕、選取框與門牌強調色。"
+      }</p>
+      <div class="accent-dots-row"></div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:6px;flex-wrap:wrap;">
+        <label class="color-picker-wrap">
+          <input type="color" class="color-picker-input" value="${escapeHtml(curAccent || (THEME_CATALOG.find((t) => t.id === curTheme)?.accent || "#c8a856"))}" ${isRetro ? "disabled" : ""}>
+          <span class="field-hint">自選任意色碼</span>
+        </label>
+        <button type="button" class="btn btn-sm" data-role="reset-accent" ${!curAccent || isRetro ? "disabled" : ""}>恢復此色系預設色</button>
+      </div>
+    `;
+
+    const dotsRow = accentSec.querySelector(".accent-dots-row");
+    for (const preset of ACCENT_PRESETS) {
+      const dot = document.createElement("button");
+      dot.type = "button";
+      dot.className = `accent-dot${curAccent === preset.hex.toLowerCase() ? " active" : ""}`;
+      dot.style.backgroundColor = preset.hex;
+      dot.title = preset.name;
+      dot.disabled = isRetro;
+      dot.addEventListener("click", () => {
+        setCustomAccent(preset.hex);
+        openThemeCustomizerDrawer();
+      });
+      dotsRow.appendChild(dot);
+    }
+
+    const colorInput = accentSec.querySelector(".color-picker-input");
+    colorInput.addEventListener("input", (e) => {
+      setCustomAccent(e.target.value);
+    });
+    colorInput.addEventListener("change", () => {
+      openThemeCustomizerDrawer();
+    });
+
+    accentSec.querySelector('[data-role="reset-accent"]').addEventListener("click", () => {
+      setCustomAccent("");
+      openThemeCustomizerDrawer();
+    });
+
+    body.appendChild(accentSec);
+  });
+}
+
+function updateAudioButton() {
+  const muted = isMuted();
+  dom.btnAudioToggle.setAttribute("aria-pressed", String(muted));
+  dom.icoAudioOn.classList.toggle("hidden", muted);
+  dom.icoAudioOff.classList.toggle("hidden", !muted);
+  dom.audioToggleLabel.textContent = muted ? "已靜音" : "音效開啟";
+}
+
+/* ==========================================================================
+   Slide-Over Drawer System
+   ========================================================================== */
+
+function openDrawer(title, renderFn, { keepBackupJwks = false } = {}) {
+  if (!keepBackupJwks) {
+    ephemeralBackupJwks = null;
+  }
+  dom.drawerTitle.textContent = title;
+  dom.drawerBody.innerHTML = "";
+  renderFn(dom.drawerBody);
+  dom.drawerBackdrop.classList.add("open");
+  dom.drawerPanel.classList.add("open");
+  dom.drawerPanel.setAttribute("aria-hidden", "false");
+}
+
+function openPrivacyPolicyDrawer() {
+  openDrawer("隱私與可見資料邊界", (body) => {
+    const sec1 = document.createElement("section");
+    sec1.className = "drawer-section";
+    sec1.innerHTML = `
+      <h4>1. 我們看不到、也不預設收集的資料</h4>
+      <p class="field-hint">一般門牌互聊採裝置端端對端加密架構（X25519 金鑰協商 + AES-256-GCM 密封加密 + Ed25519 收件綁定簽章），以下資料不會以明文留存於伺服器：</p>
+      <div class="kv-line"><span class="kv-key">個人對話與附件</span><span class="kv-val">發送前於瀏覽器端加密，一般門牌互聊伺服器無私鑰可解開</span></div>
+      <div class="kv-line"><span class="kv-key">好友名單與分組</span><span class="kv-val">僅儲存於你的本機瀏覽器、.tcqkey 救援包或自選綁定的個人 Google Drive</span></div>
+      <div class="kv-line"><span class="kv-key">手機與電子郵件</span><span class="kv-val">領號與聊天不收（若日後使用選用的信箱寄送加密救援包，信箱僅當下轉交郵件商寄出，資料庫不存不綁定）</span></div>
+    `;
+
+    const sec2 = document.createElement("section");
+    sec2.className = "drawer-section";
+    sec2.innerHTML = `
+      <h4>2. 運作所需的必要技術資料與自動清除時程</h4>
+      <div class="kv-line"><span class="kv-key">門牌號碼與公鑰</span><span class="kv-val">保存於目錄供他人加密投遞與驗證簽章</span></div>
+      <div class="kv-line"><span class="kv-key">即時連線路由</span><span class="kv-val">轉送當下需於記憶體識別收發編號，不留存歷史通聯日誌</span></div>
+      <div class="kv-line"><span class="kv-key">離線密封信箱</span><span class="kv-val">僅限正式號碼互傳，密文最長暫放 24 小時、收訖即刪</span></div>
+      <div class="kv-line"><span class="kv-key">背景推播端點（選用）</span><span class="kv-val">開啟推播時儲存瀏覽器隨機推播網址以發送 0-byte 空訊號；關閉或失效（410）即刪</span></div>
+      <div class="kv-line"><span class="kv-key">防灌號與訪客防洗版</span><span class="kv-val">不存明文 IP；加鹽網段雜湊於領號留 24 小時、訪客連線與寄信計次留 1～24 小時後排程自動清除</span></div>
+    `;
+
+    const sec3 = document.createElement("section");
+    sec3.className = "drawer-section";
+    sec3.innerHTML = `
+      <h4>3. 官方 #100 客服、自架 AI 節點與熟人 P2P 注意事項</h4>
+      <p class="field-hint">• <strong>官方 #100（TCQ 客服）例外揭露</strong>：#100 由官方直接託管於同台 Cloudflare Worker 雲端伺服器（私鑰存於官方資料庫）並串接 Google Gemini 模型（已設定 store:false 關閉對話存檔且付費層不拿來訓練模型；Google 仍會依防濫用政策短期暫存請求），因此傳給 #100 的提問官方客服引擎與模型商可讀取。</p>
+      <p class="field-hint">• <strong>外部自架 AI Bot / 工作區節點</strong>：私鑰僅在架設者自家電腦上，TCQ 官方平台看不到內容，但架設該節點的主人（及其選用的模型服務商）可讀取解封後的訊息。</p>
+      <p class="field-hint">• <strong>熟人 WebRTC P2P 直傳</strong>：僅在雙方互加於熟人分層（摯友或工作）且非隱身時啟動點對點直傳；對陌生人與臨時訪客一律走伺服器加密中繼，保護你的真實公網 IP 不外洩。</p>
+    `;
+
+    body.append(sec1, sec2, sec3);
+  });
+}
+
+function openTermsDisclaimerDrawer() {
+  openDrawer("使用規範與免責聲明", (body) => {
+    const sec1 = document.createElement("section");
+    sec1.className = "drawer-section";
+    sec1.innerHTML = `
+      <h4>1. 私鑰自管與遺失免責</h4>
+      <p class="field-hint">TCQ 不保管使用者私鑰與密碼。換裝置或清除瀏覽器資料後，須憑自行備份之 .tcqkey 救援包與原設定密碼還原；兩者任一遺失時，平台於技術上無法代為重設或救回帳號與對話。</p>
+    `;
+
+    const sec2 = document.createElement("section");
+    sec2.className = "drawer-section";
+    sec2.innerHTML = `
+      <h4>2. 合法使用與防制濫用規範</h4>
+      <p class="field-hint">嚴禁利用本服務從事詐欺、釣魚、假冒他人、散播惡意程式、未經同意之大量垃圾訊息騷擾，或任何違反中華民國法令之行為。若經檢舉查證或觸發自動化防濫用機制，平台得下架公開掛牌或限制連線。</p>
+    `;
+
+    const sec3 = document.createElement("section");
+    sec3.className = "drawer-section";
+    sec3.innerHTML = `
+      <h4>3. 門牌資源回收與服務可用性</h4>
+      <p class="field-hint">• 免費核發之 100–999 號段於全站剩餘空號低於 100 組時，系統得自動釋出連續超過 90 天未連線之閒置門牌；若使用人數持續增加，系統亦將視情況開放 4 位數門牌號段。</p>
+      <p class="field-hint">• 本服務由薩摩創意（Satsuma Creative）依現況提供，不保證網路零中斷，重要聯絡人與紀錄請定期匯出救援包自行備份。</p>
+    `;
+
+    const sec4 = document.createElement("section");
+    sec4.className = "drawer-section";
+    sec4.innerHTML = `
+      <h4>4. 第三方自架節點責任歸屬</h4>
+      <p class="field-hint">使用者或外部開發者自行架設並接入本網路之 AI Bot 節點，其模型選用、回覆內容與第三方 API 費用均由該節點架設者自行負責。</p>
+    `;
+
+    body.append(sec1, sec2, sec3, sec4);
+  });
+}
+
+function closeDrawer() {
+  ephemeralBackupJwks = null;
+  dom.drawerBackdrop.classList.remove("open");
+  dom.drawerPanel.classList.remove("open");
+  dom.drawerPanel.setAttribute("aria-hidden", "true");
+}
+
+/* ==========================================================================
+   Boot & URL Routing (/<uin> Dual-Track Entry)
+   ========================================================================== */
+
+/**
+ * Reconcile an interrupted two-phase key rotation (`state.identity.pendingRotation`) against the server directory:
+ * - Ironclad Rule (R4 Medium #1): NEVER delete `pendingRotation` unless `/api/lookup` returns a valid JSON account
+ *   proving the server STILL holds `state.identity.signPub` (or another device rotated to a third key).
+ *   Truncated HTTP 200 responses, Captive Wi-Fi HTML portals, or offline errors ALWAYS preserve `pendingRotation`!
+ */
+async function reconcilePendingKeyRotation({ allowClearOnConfirmedOld = false } = {}) {
+  const pending = state.identity?.pendingRotation;
+  if (
+    !state.identity ||
+    state.identity.isGuest ||
+    !pending ||
+    !pending.signPub ||
+    !pending.encPub ||
+    !pending.signPrivKey ||
+    !pending.encPrivKey
+  ) {
+    return "none";
+  }
+
+  try {
+    const res = await apiFetch(`/api/lookup/${encodeURIComponent(state.identity.id)}`);
+    const serverUin = String(res.account?.uin || "");
+    const serverSignPub = String(res.account?.signPub || "");
+    if (serverUin !== String(state.identity.id) || !/^[A-Za-z0-9_-]{43}$/.test(serverSignPub)) {
+      // Malformed / captive-portal JSON response — keep pendingRotation intact!
+      return "deferred";
+    }
+
+    const retiredEntry = {
+      encPub: state.identity.encPub,
+      encPrivKey: state.identity.encPrivKey || undefined,
+      encPrivJwk: state.identity.encPrivKey ? undefined : state.identity.encPrivJwk,
+      retiredAt: Date.now()
+    };
+    const nextPrevEncKeys = pruneRetiredEncKeys([...(state.identity.prevEncKeys || []), retiredEntry]);
+
+    if (serverSignPub === pending.signPub) {
+      // Case A: server already committed the rotation before disconnect/truncation!
+      state.identity = {
+        id: state.identity.id,
+        isGuest: false,
+        signPub: pending.signPub,
+        encPub: pending.encPub,
+        signPrivKey: pending.signPrivKey,
+        encPrivKey: pending.encPrivKey,
+        prevEncKeys: nextPrevEncKeys
+      };
+      await persistState({ mergeDisk: false });
+      shouldBroadcastKeyRotated = true;
+      closeAllP2P();
+      showToast("已完成金鑰輪換自動對帳，先前下載的 .tcqkey 救援包已正式啟用", { variant: "success" });
+      return "committed";
+    }
+
+    if (serverSignPub === state.identity.signPub) {
+      if (allowClearOnConfirmedOld) {
+        // Confirmed by /api/lookup that server STILL holds old key after an explicit server 4xx rejection
+        delete state.identity.pendingRotation;
+        await persistState({ mergeDisk: false });
+        return "cleared_confirmed_old";
+      }
+
+      // Case B: request hadn't reached server before disconnect — re-sign with old + new local CryptoKeys and commit now!
+      const nowTs = Date.now();
+      const msgText = `rotate-keys:${state.identity.id}:${pending.signPub}:${pending.encPub}:${nowTs}`;
+      const oldSig = await signText(msgText, getSigningKey(state.identity));
+      const newSig = await signText(msgText, pending.signPrivKey);
+
+      try {
+        await apiFetch("/api/rotate-keys", {
+          method: "POST",
+          body: {
+            uin: state.identity.id,
+            newSignPub: pending.signPub,
+            newEncPub: pending.encPub,
+            ts: nowTs,
+            oldSig,
+            newSig
+          }
+        });
+      } catch (rotErr) {
+        // Re-verify directory before deciding — maybe HTTP 200 truncated AFTER server committed!
+        try {
+          const checkAgain = await apiFetch(`/api/lookup/${encodeURIComponent(state.identity.id)}`);
+          if (checkAgain.account?.signPub === pending.signPub) {
+            state.identity = {
+              id: state.identity.id,
+              isGuest: false,
+              signPub: pending.signPub,
+              encPub: pending.encPub,
+              signPrivKey: pending.signPrivKey,
+              encPrivKey: pending.encPrivKey,
+              prevEncKeys: nextPrevEncKeys
+            };
+            await persistState({ mergeDisk: false });
+            shouldBroadcastKeyRotated = true;
+            closeAllP2P();
+            showToast("已完成金鑰輪換自動對帳，先前下載的 .tcqkey 救援包已正式啟用", { variant: "success" });
+            return "committed";
+          }
+          if (!rotErr?.transient && checkAgain.account?.signPub === state.identity.signPub) {
+            delete state.identity.pendingRotation;
+            await persistState({ mergeDisk: false });
+            return "cleared_confirmed_old";
+          }
+        } catch {
+          // Still offline or ambiguous — preserve pendingRotation!
+        }
+        return "deferred";
+      }
+
+      state.identity = {
+        id: state.identity.id,
+        isGuest: false,
+        signPub: pending.signPub,
+        encPub: pending.encPub,
+        signPrivKey: pending.signPrivKey,
+        encPrivKey: pending.encPrivKey,
+        prevEncKeys: nextPrevEncKeys
+      };
+      await persistState({ mergeDisk: false });
+      shouldBroadcastKeyRotated = true;
+      closeAllP2P();
+      showToast("已自動補送並完成金鑰輪換對帳，先前下載的救援包已正式啟用", { variant: "success" });
+      return "committed";
+    }
+
+    // Valid directory lookup proved another device already rotated to a 3rd key
+    delete state.identity.pendingRotation;
+    await persistState({ mergeDisk: false });
+    return "stale";
+  } catch {
+    // Any lookup error (network down, captive portal HTML, timeout, 5xx) MUST preserve pendingRotation!
+    return "deferred";
+  }
+}
+
+async function boot() {
+  // Restore theme & audio UI (first-time visitors default to "mist" / 冰川淺藍)
+  const storedTheme = (() => {
+    try {
+      return localStorage.getItem(LS_THEME_KEY) || DEFAULT_THEME_ID;
+    } catch {
+      return DEFAULT_THEME_ID;
+    }
+  })();
+  applyTheme(storedTheme);
+  updateAudioButton();
+
+  // Unlock Web Audio on first user interaction
+  const onFirstGesture = () => {
+    unlockAudio();
+    window.removeEventListener("pointerdown", onFirstGesture);
+    window.removeEventListener("keydown", onFirstGesture);
+  };
+  window.addEventListener("pointerdown", onFirstGesture, { passive: true });
+  window.addEventListener("keydown", onFirstGesture, { passive: true });
+
+  // Register Service Worker & handle background wake message
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+    navigator.serviceWorker.addEventListener("message", (ev) => {
+      if (ev.data?.type === "tcq-push-wake" && (!ws || ws.readyState !== WebSocket.OPEN)) {
+        connectWebSocket();
+      }
+    });
+  }
+
+  // Restore clean window title when user returns to foreground (Web & Tauri desktop tray window)
+  const baseDocTitle = document.title;
+  window.addEventListener("focus", () => {
+    if (document.title !== baseDocTitle) document.title = baseDocTitle;
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && document.title !== baseDocTitle) {
+      document.title = baseDocTitle;
+    }
+  });
+
+  bindGlobalEvents();
+
+  const uinMatch = window.location.pathname.match(/^\/(\d{1,9})\/?$/);
+  const rawRouteUin = uinMatch ? uinMatch[1] : null;
+  const routeTargetUin = rawRouteUin ? (LEGACY_UIN_MAP[rawRouteUin] || rawRouteUin) : null;
+
+  // Migrate legacy localStorage fallback into IndexedDB BEFORE removing it (prevents losing old sessions)
+  let savedCitizen = await dbGet(DB_KEY_CITIZEN);
+  if (!savedCitizen) {
+    try {
+      const rawFallback = localStorage.getItem(LEGACY_LS_FALLBACK_KEY);
+      if (rawFallback) {
+        const parsedFallback = JSON.parse(rawFallback);
+        if (parsedFallback?.identity && !parsedFallback.identity.isGuest) {
+          savedCitizen = parsedFallback;
+          await dbSet(DB_KEY_CITIZEN, savedCitizen);
+        }
+      }
+    } catch {
+      // Ignore malformed legacy localStorage fallback
+    }
+  }
+  try {
+    localStorage.removeItem(LEGACY_LS_FALLBACK_KEY);
+  } catch {
+    // Ignore
+  }
+
+  if (savedCitizen && savedCitizen.identity && !savedCitizen.identity.isGuest) {
+    const prevId = savedCitizen.identity.id;
+    state = normalizeLoadedState(savedCitizen);
+
+    const hasLegacyUnlockedJwks = Boolean(
+      state.identity.signPrivJwk &&
+      state.identity.encPrivJwk &&
+      (!isCryptoKey(state.identity.signPrivKey) || !isCryptoKey(state.identity.encPrivKey))
+    );
+
+    if (hasLegacyUnlockedJwks) {
+      // Preserve legacy JWKs so user can back up .tcqkey FIRST before locking into non-extractable CryptoKey!
+      ephemeralBackupJwks = {
+        id: state.identity.id,
+        signPrivJwk: state.identity.signPrivJwk,
+        encPrivJwk: state.identity.encPrivJwk
+      };
+      if (state.identity.id !== prevId || savedCitizen._uinMigrated) {
+        await persistState({ broadcast: false, mergeDisk: false });
+      }
+    } else {
+      const scrubbed = await upgradeIdentityToNonExtractable(state.identity);
+      if (state.identity.id !== prevId || savedCitizen._uinMigrated || scrubbed) {
+        await persistState({ broadcast: false, mergeDisk: false });
+      }
+    }
+
+    // Reconcile any crash-interrupted key rotation BEFORE connecting WebSocket (R3 High #2)
+    await reconcilePendingKeyRotation();
+    await loadGdriveSyncConfigForCurrentUin();
+
+    enterWorkspaceView();
+    if (isLegacyTestHost) {
+      showToast("正式網域 https://tcq.tw 已啟用！可點右上角「救援包」匯出備份檔後至 tcq.tw 還原使用。", {
+        duration: 12000
+      });
+    }
+    connectWebSocket();
+    await refreshAllContactsFromDirectory();
+
+    if (hasLegacyUnlockedJwks) {
+      openLegacyKeyUpgradeDrawer();
+    } else if (routeTargetUin && routeTargetUin !== state.identity.id) {
+      if (state.blockedUins?.[routeTargetUin]) {
+        showToast(`門牌 #${routeTargetUin} 位於你的封鎖名單中，已略過直連。`, { variant: "error" });
+      } else if (state.contacts[routeTargetUin]) {
+        selectPeerChat(routeTargetUin);
+      } else {
+        openDirectRouteConfirmDrawer(routeTargetUin);
+      }
+    }
+    return;
+  }
+
+  if (routeTargetUin) {
+    await enterInstantGuestMode(routeTargetUin);
+    return;
+  }
+
+  showGateView();
+}
+
+async function openDirectRouteConfirmDrawer(targetUin) {
+  let account = null;
+  try {
+    const res = await apiFetch(`/api/lookup/${encodeURIComponent(targetUin)}`);
+    account = res.account;
+  } catch (err) {
+    showToast(`無法讀取門牌 #${targetUin}：${err.message}`, { variant: "error" });
+    return;
+  }
+
+  const nick = sanitizeNick(account.publicProfile?.nick || "") || `門牌 #${account.uin}`;
+  const bio = account.publicProfile?.bio || "對方未設定公開掛牌簡介。";
+  const defaultTier = account.isBot ? "bot" : "other";
+
+  openDrawer(`確認加入門牌 #${account.uin}`, (body) => {
+    const sec = document.createElement("section");
+    sec.className = "drawer-section";
+    sec.innerHTML = `
+      <h4>透過直連網址開啟對話</h4>
+      <p class="field-hint">為保護你的隱私與暱稱，直接開啟門牌連結不會自動送出打招呼封包或加入摯友分層。請確認要加入的分層：</p>
+      <div class="kv-line"><span class="kv-key">門牌號碼</span><span class="kv-val mono">#${escapeHtml(account.uin)}</span></div>
+      <div class="kv-line"><span class="kv-key">公開名稱</span><span class="kv-val">${escapeHtml(nick)}</span></div>
+      <div class="kv-line"><span class="kv-key">簡介</span><span class="kv-val">${escapeHtml(bio)}</span></div>
+      <div class="field" style="margin-top:6px;">
+        <label class="field-label" for="direct-add-tier">加入至聯絡人分層</label>
+        <select id="direct-add-tier" class="select select-sm">
+          <option value="other"${defaultTier === "other" ? " selected" : ""}>臨時 / 待確認（建議）</option>
+          <option value="work">工作</option>
+          <option value="close">摯友</option>
+          <option value="bot"${defaultTier === "bot" ? " selected" : ""}>AI 夥伴</option>
+        </select>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+        <button type="button" class="btn btn-primary btn-sm" data-act="add-silent">僅加入本機名單並開啟對話</button>
+        ${!account.isBot ? `<button type="button" class="btn btn-sm" data-act="add-hello">加入並送出加密名片</button>` : ""}
+        <button type="button" class="btn btn-sm btn-ghost" data-act="cancel">略過</button>
+      </div>
+    `;
+
+    const tierSelect = sec.querySelector("#direct-add-tier");
+    const doAdd = async (sendHello) => {
+      const chosenTier = tierSelect.value || defaultTier;
+      await openOrAddContactByUin(account.uin, chosenTier, sendHello);
+      closeDrawer();
+      if (window.location.pathname !== "/") {
+        window.history.replaceState({}, "", "/");
+      }
+    };
+
+    sec.querySelector('[data-act="add-silent"]').addEventListener("click", () => doAdd(false));
+    const helloBtn = sec.querySelector('[data-act="add-hello"]');
+    if (helloBtn) {
+      helloBtn.addEventListener("click", () => doAdd(true));
+    }
+    sec.querySelector('[data-act="cancel"]').addEventListener("click", () => {
+      closeDrawer();
+      if (window.location.pathname !== "/") {
+        window.history.replaceState({}, "", "/");
+      }
+    });
+
+    body.appendChild(sec);
+  });
+}
+
+function normalizeLoadedState(raw) {
+  const base = createEmptyState();
+  const next = {
+    ...base,
+    ...raw,
+    version: 2,
+    profile: { ...base.profile, ...(raw.profile || {}) },
+    presence: { ...base.presence, ...(raw.presence || {}) },
+    collapsedTiers: { ...(raw.collapsedTiers || {}) },
+    blockedUins: { ...(raw.blockedUins || {}) },
+    contacts: {},
+    archivedGuests: Array.isArray(raw.archivedGuests) ? raw.archivedGuests.slice(0, MAX_ARCHIVED_GUESTS) : [],
+    invites: Array.isArray(raw.invites) ? raw.invites : [],
+    inviteClaimEligibleAt: raw.inviteClaimEligibleAt || null,
+    workspaces: {},
+    chats: {}
+  };
+
+  // Fix Audit #9: 自動清理先前被瀏覽器密碼管理員誤填進狀態短語的 Google OAuth Client ID
+  if (String(next.presence?.statusText || "").includes(".apps.googleusercontent.com")) {
+    next.presence.statusText = "";
+    raw._uinMigrated = true;
+  }
+
+  // Prune expired retired X25519 decryption keys (>30 days)
+  if (next.identity?.prevEncKeys) {
+    next.identity = {
+      ...next.identity,
+      prevEncKeys: pruneRetiredEncKeys(next.identity.prevEncKeys)
+    };
+  }
+
+  // Seamless UIN migration: 80001 -> 100, 10001 -> 101, 10002 -> 102
+  if (next.identity?.id && LEGACY_UIN_MAP[next.identity.id]) {
+    const oldId = next.identity.id;
+    const newId = LEGACY_UIN_MAP[oldId];
+    next.identity = { ...next.identity, id: newId };
+    if (next.profile.nick === `公民 ${oldId}` || next.profile.nick === `#${oldId}`) {
+      next.profile.nick = `公民 ${newId}`;
+    }
+    if (next.presence.plazaNick === `公民 ${oldId}`) {
+      next.presence.plazaNick = `公民 ${newId}`;
+    }
+    raw._uinMigrated = true;
+  }
+  if (next.identity?.targetUin && LEGACY_UIN_MAP[next.identity.targetUin]) {
+    next.identity = { ...next.identity, targetUin: LEGACY_UIN_MAP[next.identity.targetUin] };
+    raw._uinMigrated = true;
+  }
+
+  for (const [k, c] of Object.entries(raw.contacts || {})) {
+    const mapped = LEGACY_UIN_MAP[k] || k;
+    if (mapped !== k) raw._uinMigrated = true;
+    let updatedNick =
+      c?.nick === `#${k}` ? `#${mapped}` : c?.nick === `公民 ${k}` ? `公民 ${mapped}` : c?.nick;
+    if (mapped === "100" && (updatedNick === "薩摩敲敲 AI 店長" || updatedNick === "薩摩 AI 店長")) {
+      updatedNick = "TCQ 客服";
+      raw._uinMigrated = true;
+    }
+    const unreadCount = Math.max(0, Number(c?.unread || 0));
+    const trustedWs = Boolean(c?.trustedWorkspace);
+    next.contacts[mapped] = {
+      ...c,
+      uin: mapped,
+      nick: sanitizeNick(updatedNick),
+      unread: unreadCount,
+      trustedWorkspace: trustedWs
+    };
+    if (trustedWs && raw.workspaces?.[k]) {
+      next.workspaces[mapped] = raw.workspaces[k];
+    }
+    if (unreadCount > 0) {
+      unreadMap.set(mapped, unreadCount);
+    }
+  }
+
+  for (const [k, msgs] of Object.entries(raw.chats || {})) {
+    const mapped = LEGACY_UIN_MAP[k] || k;
+    if (mapped !== k) raw._uinMigrated = true;
+    const combined = [...(next.chats[mapped] || []), ...(Array.isArray(msgs) ? msgs : [])];
+    const seenIds = new Set();
+    const deduped = [];
+    for (const item of combined) {
+      if (!item || typeof item !== "object") continue;
+      const normId =
+        typeof item.id === "string" && item.id.startsWith("wsmsg:")
+          ? `ws:${item.id.slice("wsmsg:".length)}`
+          : item.id;
+      if (normId && seenIds.has(normId)) continue;
+      if (normId) seenIds.add(normId);
+      deduped.push(normId !== item.id ? { ...item, id: normId } : item);
+    }
+    next.chats[mapped] = deduped;
+  }
+
+  return next;
+}
+
+/* ==========================================================================
+   Gate / Onboarding View
+   ========================================================================== */
+
+function showGateView(initialError = "") {
+  disconnectWebSocket();
+  closeAllP2P();
+  activePeerUin = null;
+
+  dom.gateView.classList.remove("hidden");
+  dom.workspace.classList.add("hidden");
+  if (dom.topbar) dom.topbar.classList.add("hidden");
+  dom.primaryNav.classList.add("hidden");
+  dom.wsPill.classList.add("hidden");
+  dom.btnInvitesTop.classList.add("hidden");
+  dom.btnVaultTop.classList.add("hidden");
+  dom.guestBanner.classList.add("hidden");
+
+  showFeedback(dom.gateGlobalFeedback, initialError, initialError ? "error" : "");
+  loadGateInfoAndPlaza();
+}
+
+function ensureTurnstileLoaded() {
+  if (window.turnstile && typeof window.turnstile.render === "function") {
+    return Promise.resolve(window.turnstile);
+  }
+  if (turnstileScriptPromise) return turnstileScriptPromise;
+  turnstileScriptPromise = new Promise((resolve, reject) => {
+    const existing = document.querySelector('script[data-tcq-turnstile="1"]');
+    if (existing) {
+      existing.addEventListener("load", () => resolve(window.turnstile));
+      existing.addEventListener("error", () => reject(new Error("Turnstile 載入失敗")));
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    script.async = true;
+    script.defer = true;
+    script.dataset.tcqTurnstile = "1";
+    script.onload = () => resolve(window.turnstile);
+    script.onerror = () => {
+      turnstileScriptPromise = null;
+      reject(new Error("Turnstile 載入失敗"));
+    };
+    document.head.appendChild(script);
+  });
+  return turnstileScriptPromise;
+}
+
+async function mountTurnstileWidget(containerEl, siteKey, onToken) {
+  if (!containerEl || !siteKey) return null;
+  try {
+    const ts = await ensureTurnstileLoaded();
+    if (!ts || typeof ts.render !== "function") return null;
+    containerEl.innerHTML = "";
+    containerEl.classList.remove("hidden");
+    const theme = ["latte", "mist", "retro"].includes(dom.html.getAttribute("data-theme") || "")
+      ? "light"
+      : "dark";
+    return ts.render(containerEl, {
+      sitekey: siteKey,
+      theme,
+      callback: (token) => onToken(String(token || "")),
+      "expired-callback": () => onToken(""),
+      "error-callback": () => onToken("")
+    });
+  } catch {
+    return null;
+  }
+}
+
+function syncClaimDoorplatePreview(rawVal) {
+  const clean = String(rawVal || "").replace(/\D/g, "").slice(0, 3);
+  if (dom.heroUin && dom.heroUin.value !== clean) {
+    dom.heroUin.value = clean;
+  }
+  if (dom.regUin && dom.regUin.value !== clean) {
+    dom.regUin.value = clean;
+  }
+  if (dom.btnSubmitRegister && !dom.btnSubmitRegister.disabled) {
+    dom.btnSubmitRegister.textContent = clean.length === 3 ? `領 #${clean}` : "領號碼";
+  }
+}
+
+async function checkHeroAndFormUin(rawVal) {
+  const v = String(rawVal || "").replace(/\D/g, "").slice(0, 3);
+  syncClaimDoorplatePreview(v);
+
+  if (dom.heroUinState) dom.heroUinState.className = "d-state";
+  if (dom.btnHeroGo) {
+    dom.btnHeroGo.textContent = "領這個號碼";
+    dom.btnHeroGo.setAttribute("href", "#get");
+    delete dom.btnHeroGo.dataset.takenUin;
+  }
+
+  if (v.length < 3) {
+    heroUinCheckSeq++;
+    if (dom.heroUinState) dom.heroUinState.textContent = "改成你想要的三個數字";
+    return;
+  }
+  if (Number(v) < 100) {
+    heroUinCheckSeq++;
+    if (dom.heroUinState) dom.heroUinState.textContent = "0 開頭的號碼保留中，從 100 開始挑";
+    return;
+  }
+
+  const seq = ++heroUinCheckSeq;
+  try {
+    const res = await apiFetch(`/api/check-uin/${encodeURIComponent(v)}`);
+    if (seq !== heroUinCheckSeq) return;
+    if (res.available) {
+      if (dom.heroUinState) {
+        dom.heroUinState.textContent = `#${v} 還沒有人領`;
+        dom.heroUinState.classList.add("free");
+      }
+      if (dom.regUinHint) {
+        dom.regUinHint.textContent = `#${v} 還沒有人領`;
+        dom.regUinHint.classList.add("hidden");
+      }
+    } else {
+      if (dom.heroUinState) {
+        dom.heroUinState.textContent = `#${v} 已經有人了`;
+        dom.heroUinState.classList.add("taken");
+      }
+      if (dom.btnHeroGo) {
+        dom.btnHeroGo.textContent = `跟 #${v} 聊`;
+        dom.btnHeroGo.setAttribute("href", `/${v}`);
+        dom.btnHeroGo.dataset.takenUin = v;
+      }
+      if (dom.regUinHint) {
+        dom.regUinHint.textContent = `#${v} 已經有人了，請換一個號碼`;
+        dom.regUinHint.style.color = "var(--d-amber, #a86400)";
+        dom.regUinHint.classList.remove("hidden");
+      }
+    }
+  } catch {
+    if (seq === heroUinCheckSeq && dom.heroUinState) {
+      dom.heroUinState.textContent = "現在查不到，等一下再試";
+    }
+  }
+}
+
+function syncInviteRequirementCopy(requireInvite) {
+  if (!dom.regInviteLabel || !dom.regInvite) return;
+  if (requireInvite) {
+    dom.regInviteLabel.textContent = "邀請碼（必填，目前採邀請制入籍）";
+    dom.regInvite.placeholder = "請輸入有效邀請碼（例如 TCQ-XXXX-YYYY）";
+    if (dom.regInviteFold) dom.regInviteFold.classList.remove("hidden");
+    if (dom.btnToggleInviteField) dom.btnToggleInviteField.setAttribute("aria-expanded", "true");
+  } else {
+    dom.regInviteLabel.textContent = "邀請碼（選填，目前開放自由加入）";
+    dom.regInvite.placeholder = "例如 TCQ-XXXX-YYYY";
+  }
+}
+
+function drawLocalRandomThreeDigitUin() {
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  // Pick uniformly from 103..999 so known early system UINs (100, 101, 102) are skipped locally
+  return String(103 + (arr[0] % 897));
+}
+
+async function loadGateInfoAndPlaza() {
+  // Always draw a fresh random 3-digit UIN on entry; verify availability and re-draw from server if taken
+  (async () => {
+    const candidate = drawLocalRandomThreeDigitUin();
+    syncClaimDoorplatePreview(candidate);
+    try {
+      const checkRes = await apiFetch(`/api/check-uin/${encodeURIComponent(candidate)}`);
+      if (checkRes.available) {
+        await checkHeroAndFormUin(candidate);
+        return;
+      }
+    } catch {
+      // Fall through to server suggestion
+    }
+    await suggestRandomUinToField(dom.regUin, dom.regUinHint);
+  })();
+
+  try {
+    const info = await apiFetch("/api/info");
+    serverInfo = info;
+    if (dom.gdriveRestoreClientIdWrap) {
+      const hasCid = Boolean(resolveGoogleClientId());
+      dom.gdriveRestoreClientIdWrap.classList.toggle("hidden", hasCid);
+      if (dom.gdriveRestoreClientId && !dom.gdriveRestoreClientId.value) {
+        dom.gdriveRestoreClientId.value = getStoredCustomClientId();
+      }
+    }
+    dom.bootstrapBox.classList.toggle("hidden", !info.bootstrapAvailable);
+    syncInviteRequirementCopy(Boolean(info.requireInvite));
+
+    if (info.turnstileSiteKey && dom.turnstileContainer) {
+      if (regTurnstileWidgetId === null) {
+        regTurnstileToken = "";
+        regTurnstileWidgetId = await mountTurnstileWidget(
+          dom.turnstileContainer,
+          info.turnstileSiteKey,
+          (t) => {
+            regTurnstileToken = t;
+          }
+        );
+      }
+    } else if (dom.turnstileContainer) {
+      dom.turnstileContainer.classList.add("hidden");
+    }
+  } catch {
+    // Ignore transient /api/info network failures
+  }
+}
+
+async function suggestRandomUinToField(inputEl, hintEl = null) {
+  if (!inputEl) return null;
+  try {
+    const res = await apiFetch("/api/suggest-uin");
+    if (res.uin) {
+      inputEl.value = String(res.uin);
+      if (inputEl === dom.regUin) {
+        syncClaimDoorplatePreview(res.uin);
+        checkHeroAndFormUin(res.uin);
+      } else if (hintEl) {
+        hintEl.textContent = `已挑出空號 #${res.uin}（100–999 剩餘 ${res.availableCount} 組可選）`;
+        hintEl.style.color = "var(--success)";
+      }
+      return String(res.uin);
+    }
+  } catch (err) {
+    if (hintEl) {
+      hintEl.textContent = err.message || "無法取得隨機門牌，請手動輸入 100–999";
+      hintEl.style.color = "var(--danger)";
+      hintEl.classList.remove("hidden");
+    }
+  }
+  return null;
+}
+
+async function checkCandidateUinInline(rawVal, hintEl) {
+  if (!hintEl) return;
+  const val = String(rawVal || "").replace(/^#/, "").trim();
+  if (!val) {
+    hintEl.textContent = "請輸入 100 至 999 之間的 3 位數號碼，或點選隨機換號。";
+    hintEl.style.color = "var(--text-muted)";
+    return;
+  }
+  if (!/^\d{1,3}$/.test(val)) {
+    hintEl.textContent = "自由選號限定在 100 至 999 之間（0–99 為保留號段）。";
+    hintEl.style.color = "var(--danger)";
+    return;
+  }
+  try {
+    const res = await apiFetch(`/api/check-uin/${encodeURIComponent(val)}`);
+    hintEl.textContent = res.reason || (res.available ? `門牌 #${val} 可使用` : `門牌 #${val} 已被領取`);
+    hintEl.style.color = res.available ? "var(--success)" : "var(--danger)";
+  } catch {
+    // Ignore transient network check failure
+  }
+}
+
+async function handleBootstrap() {
+  dom.btnRunBootstrap.disabled = true;
+  dom.btnRunBootstrap.textContent = "初始化中...";
+  try {
+    const res = await apiFetch("/api/bootstrap", { method: "POST", body: {} });
+    const list = res.genesisInvites || [];
+    dom.genesisList.innerHTML = "";
+    dom.genesisList.classList.remove("hidden");
+
+    if (list.length > 0) {
+      dom.regInvite.value = list[0].code;
+    }
+
+    for (const item of list) {
+      const row = document.createElement("div");
+      row.className = "genesis-item";
+      const label = item.reservedUin ? `保留門牌 #${item.reservedUin}` : "一般公民號";
+      row.innerHTML = `
+        <div>
+          <span class="mono" style="font-weight:600;">${escapeHtml(item.code)}</span>
+          <span class="field-hint" style="margin-left:8px;">${escapeHtml(label)}</span>
+        </div>
+        <button type="button" class="btn btn-sm">填入</button>
+      `;
+      row.querySelector("button").addEventListener("click", () => {
+        dom.regInvite.value = item.code;
+        dom.regInvite.focus();
+      });
+      dom.genesisList.appendChild(row);
+    }
+
+    showToast("創世邀請碼已建立並自動填入第一組", { variant: "success" });
+    dom.btnRunBootstrap.textContent = "已初始化";
+  } catch (err) {
+    dom.btnRunBootstrap.disabled = false;
+    dom.btnRunBootstrap.textContent = "初始化創世邀請碼";
+    showFeedback(dom.regFeedback, err.message, "error");
+  }
+}
+
+async function handleRegisterSubmit(e) {
+  e.preventDefault();
+  const desiredUin = (dom.regUin?.value || "").replace(/^#/, "").trim();
+  const inviteCode = (dom.regInvite?.value || "").trim().toUpperCase();
+  const nick = sanitizeNick(dom.regNick.value);
+
+  if (!/^[1-9]\d{2}$/.test(desiredUin) && !inviteCode) {
+    showFeedback(
+      dom.regFeedback,
+      /^(0|[1-9]\d?)$/.test(desiredUin)
+        ? "門牌 0–99 為保留號段，自由加入請選擇 100 至 999（或於下方填入專屬保留邀請碼）。"
+        : "請輸入 100 至 999 之間的 3 位數門牌號碼，或點選隨機換號。",
+      "error"
+    );
+    return;
+  }
+
+  dom.btnSubmitRegister.disabled = true;
+  dom.btnSubmitRegister.textContent = "正在取得安全挑戰...";
+  showFeedback(dom.regFeedback, "");
+
+  try {
+    const chUrl = inviteCode ? "/api/reg-challenge?invite=1" : "/api/reg-challenge";
+    const ch = await apiFetch(chUrl);
+    syncInviteRequirementCopy(Boolean(ch.requireInvite));
+
+    if (ch.requireInvite && !inviteCode) {
+      showFeedback(dom.regFeedback, "目前採邀請制入籍，請輸入有效的邀請碼。", "error");
+      return;
+    }
+
+    if (ch.turnstileSiteKey && !inviteCode && !regTurnstileToken) {
+      if (regTurnstileWidgetId === null && dom.turnstileContainer) {
+        regTurnstileWidgetId = await mountTurnstileWidget(
+          dom.turnstileContainer,
+          ch.turnstileSiteKey,
+          (t) => {
+            regTurnstileToken = t;
+          }
+        );
+      }
+      showFeedback(dom.regFeedback, "請先完成下方真人安全驗證再送出。", "error");
+      return;
+    }
+
+    dom.btnSubmitRegister.textContent = "正在計算安全工作量證明...";
+    await new Promise((r) => setTimeout(r, 20));
+    const powNonce = await solvePow(ch.challenge, Number(ch.difficulty) || 16);
+
+    dom.btnSubmitRegister.textContent = "正在產生金鑰與領取門牌...";
+    const bundle = await generateIdentityBundle();
+    const proofText = `register:${desiredUin}:${inviteCode}:${ch.challenge}:${bundle.signPub}:${bundle.encPub}`;
+    const proofSig = await signText(proofText, bundle.signPrivJwk);
+
+    const res = await apiFetch("/api/register", {
+      method: "POST",
+      body: {
+        desiredUin,
+        inviteCode,
+        powChallenge: ch.challenge,
+        powNonce,
+        turnstileToken: regTurnstileToken,
+        signPub: bundle.signPub,
+        encPub: bundle.encPub,
+        proofSig,
+        isBot: false,
+        publicProfile: null
+      }
+    });
+
+    const { signPrivKey, encPrivKey } = await importNonExtractableIdentity(
+      bundle.signPrivJwk,
+      bundle.encPrivJwk
+    );
+
+    const assignedUin = String(res.uin);
+    state = createEmptyState();
+    state.identity = {
+      id: assignedUin,
+      isGuest: false,
+      signPub: bundle.signPub,
+      encPub: bundle.encPub,
+      signPrivKey,
+      encPrivKey
+    };
+    state.profile.nick = nick || `公民 ${assignedUin}`;
+    state.presence.plazaNick = state.profile.nick;
+    state.invites = (res.newInvites || []).map((code) => ({
+      code,
+      used: false,
+      giftedTo: null,
+      createdAt: Date.now()
+    }));
+    state.inviteClaimEligibleAt = res.inviteClaimEligibleAt || null;
+
+    ephemeralBackupJwks = {
+      id: assignedUin,
+      signPrivJwk: bundle.signPrivJwk,
+      encPrivJwk: bundle.encPrivJwk
+    };
+
+    await persistState({ mergeDisk: false });
+    if (window.location.pathname !== "/") {
+      window.history.replaceState({}, "", "/");
+    }
+
+    enterWorkspaceView();
+    connectWebSocket();
+    openPostRegisterDrawer(assignedUin, res.newInvites || [], ephemeralBackupJwks);
+  } catch (err) {
+    showFeedback(dom.regFeedback, err.message, "error");
+    if (dom.regUinHint && String(err.message || "").includes("已被領取")) {
+      dom.regUinHint.textContent = err.message;
+      dom.regUinHint.style.color = "var(--danger)";
+    }
+  } finally {
+    if (regTurnstileWidgetId !== null && window.turnstile?.reset) {
+      try {
+        window.turnstile.reset(regTurnstileWidgetId);
+      } catch {
+        // Ignore
+      }
+      regTurnstileToken = "";
+    }
+    dom.btnSubmitRegister.disabled = false;
+    syncClaimDoorplatePreview(dom.regUin?.value || "");
+  }
+}
+
+async function verifyAndCommitRestoredVault(decrypted, { requireConfirmIfExisting = true, onNeedConfirm = null } = {}) {
+  if (!decrypted?.identity?.id || !decrypted?.identity?.signPrivJwk || !decrypted?.identity?.encPrivJwk) {
+    throw new Error("救援包內容缺少完整身分金鑰。");
+  }
+
+  const normalized = normalizeLoadedState(decrypted);
+  const targetId = String(normalized.identity.id);
+  const restoredSignPub = normalized.identity.signPub || normalized.identity.signPrivJwk.x;
+
+  // Verify restored public key matches server account directory BEFORE overwriting local state (Fix #15)
+  const lookup = await apiFetch(`/api/lookup/${encodeURIComponent(targetId)}`);
+  if (!lookup.account || lookup.account.signPub !== restoredSignPub) {
+    throw new Error(`此救援包中的金鑰與伺服器門牌 #${targetId} 的公鑰紀錄不符，已拒絕還原。`);
+  }
+
+  const existingSaved = await dbGet(DB_KEY_CITIZEN);
+  const hasExistingCitizen = Boolean(
+    (state.identity && !state.identity.isGuest) ||
+    (existingSaved?.identity && !existingSaved.identity.isGuest)
+  );
+  if (requireConfirmIfExisting && hasExistingCitizen && typeof onNeedConfirm === "function") {
+    const existingId = state.identity?.id || existingSaved?.identity?.id || "";
+    onNeedConfirm(existingId, targetId, normalized);
+    return false;
+  }
+
+  const { signPrivKey, encPrivKey } = await importNonExtractableIdentity(
+    normalized.identity.signPrivJwk,
+    normalized.identity.encPrivJwk
+  );
+
+  normalized.identity = {
+    id: targetId,
+    isGuest: false,
+    signPub: restoredSignPub,
+    encPub: normalized.identity.encPub || normalized.identity.encPrivJwk.x,
+    signPrivKey,
+    encPrivKey
+  };
+
+  disconnectWebSocket();
+  closeAllP2P();
+  removedInThisTab.clear();
+  unblockedInThisTab.clear();
+  composerDrafts.clear();
+  state = normalized;
+  await persistState({ mergeDisk: false, skipCloudPush: true });
+  await loadGdriveSyncConfigForCurrentUin();
+
+  if (window.location.pathname !== "/") {
+    window.history.replaceState({}, "", "/");
+  }
+
+  closeDrawer();
+  enterWorkspaceView();
+  connectWebSocket();
+  await refreshAllContactsFromDirectory();
+  showToast(`已驗證並還原門牌 #${state.identity.id} 與本機通訊資料`, { variant: "success" });
+  return true;
+}
+
+async function handleRestoreSubmit(e) {
+  e.preventDefault();
+  const file = dom.restoreFile.files?.[0];
+  const passphrase = dom.restorePassphrase.value;
+  if (!file) {
+    showFeedback(dom.restoreFeedback, "請先選擇 .tcqkey 救援包檔案。", "error");
+    return;
+  }
+  if (!passphrase) {
+    showFeedback(dom.restoreFeedback, "請輸入救援包密碼。", "error");
+    return;
+  }
+
+  dom.btnSubmitRestore.disabled = true;
+  dom.btnSubmitRestore.textContent = "正在解密並驗證救援包...";
+  showFeedback(dom.restoreFeedback, "");
+
+  try {
+    const rawText = await file.text();
+    const parsed = JSON.parse(rawText);
+    const decrypted = await decryptRescueVault(parsed, passphrase);
+
+    await verifyAndCommitRestoredVault(decrypted, {
+      requireConfirmIfExisting: true,
+      onNeedConfirm: (existingId, targetId) => {
+        dom.restoreFeedback.className = "inline-feedback error";
+        dom.restoreFeedback.innerHTML = "";
+        const msgDiv = document.createElement("div");
+        msgDiv.style.marginBottom = "8px";
+        msgDiv.textContent = `偵測到本機已有門牌 #${existingId}，確定覆寫並還原為門牌 #${targetId}？`;
+        const btnRow = document.createElement("div");
+        btnRow.style.display = "flex";
+        btnRow.style.gap = "8px";
+        const confirmBtn = document.createElement("button");
+        confirmBtn.type = "button";
+        confirmBtn.className = "btn btn-danger btn-sm";
+        confirmBtn.textContent = "確認覆寫還原";
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn btn-sm";
+        cancelBtn.textContent = "取消";
+        confirmBtn.addEventListener("click", async () => {
+          confirmBtn.disabled = true;
+          try {
+            await verifyAndCommitRestoredVault(decrypted, { requireConfirmIfExisting: false });
+          } catch (err2) {
+            showFeedback(dom.restoreFeedback, err2.message || "救援包還原失敗。", "error");
+          }
+        });
+        cancelBtn.addEventListener("click", () => showFeedback(dom.restoreFeedback, ""));
+        btnRow.appendChild(confirmBtn);
+        btnRow.appendChild(cancelBtn);
+        dom.restoreFeedback.appendChild(msgDiv);
+        dom.restoreFeedback.appendChild(btnRow);
+      }
+    });
+  } catch (err) {
+    showFeedback(dom.restoreFeedback, err.message || "救援包解密失敗。", "error");
+  } finally {
+    dom.btnSubmitRestore.disabled = false;
+    dom.btnSubmitRestore.textContent = "解密並還原門牌與對話";
+  }
+}
+
+/* ==========================================================================
+   Instant Guest Mode (/<uin>)
+   ========================================================================== */
+
+async function enterInstantGuestMode(targetUin) {
+  const rawUin = String(targetUin || "").trim();
+  const cleanUin = LEGACY_UIN_MAP[rawUin] || rawUin;
+  if (!/^\d{1,9}$/.test(cleanUin)) {
+    showGateView("門牌號碼格式不正確，請輸入有效的數字門牌（如 100–999）。");
+    return;
+  }
+
+  let targetAccount = null;
+  try {
+    const res = await apiFetch(`/api/lookup/${encodeURIComponent(cleanUin)}`);
+    targetAccount = res.account;
+  } catch (err) {
+    showGateView(`無法連線至門牌 #${cleanUin}：${err.message}`);
+    return;
+  }
+
+  // Reuse active guest session for this targetUin ONLY if guest ID matches deterministic hash (Fix #7)
+  let restoredGuest = null;
+  try {
+    const raw = sessionStorage.getItem(SS_GUEST_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.identity?.isGuest && parsed.identity.targetUin === cleanUin && parsed.identity.signPub) {
+        const expectedGuestId = await deriveGuestIdFromSignPub(parsed.identity.signPub);
+        if (parsed.identity.id === expectedGuestId) {
+          restoredGuest = normalizeLoadedState(parsed);
+        }
+      }
+    }
+  } catch {
+    restoredGuest = null;
+  }
+
+  if (restoredGuest) {
+    state = restoredGuest;
+  } else {
+    const bundle = await generateIdentityBundle();
+    const guestId = await deriveGuestIdFromSignPub(bundle.signPub);
+    state = createEmptyState();
+    state.identity = {
+      id: guestId,
+      isGuest: true,
+      targetUin: cleanUin,
+      signPub: bundle.signPub,
+      encPub: bundle.encPub,
+      signPrivJwk: bundle.signPrivJwk,
+      encPrivJwk: bundle.encPrivJwk
+    };
+    state.profile.nick = `訪客 ${guestId.slice(2, 6)}`;
+  }
+
+  await upsertContactFromAccount(targetAccount, targetAccount.isBot ? "bot" : "other");
+  presenceMap.set(cleanUin, {
+    status: targetAccount.status || "offline",
+    statusText: targetAccount.statusText || "",
+    vipDirect: false
+  });
+
+  await persistState();
+  enterWorkspaceView();
+  selectPeerChat(cleanUin);
+  connectWebSocket();
+}
+
+async function upgradeGuestWithInvite(
+  inviteCode = "",
+  feedbackEl = null,
+  desiredUin = "",
+  turnstileToken = "",
+  statusBtn = null
+) {
+  const code = String(inviteCode || "").trim().toUpperCase();
+  const cleanDesired = String(desiredUin || "").replace(/^#/, "").trim();
+  if (cleanDesired && !/^[1-9]\d{2}$/.test(cleanDesired) && !code) {
+    showFeedback(feedbackEl, "自由選號請輸入 100 至 999 之間的門牌號碼（0–99 為保留號段）。", "error");
+    return false;
+  }
+  if (!state.identity?.isGuest) {
+    return false;
+  }
+
+  try {
+    const { signPub, encPub, signPrivJwk, encPrivJwk } = state.identity;
+    const expectedGuestId = await deriveGuestIdFromSignPub(signPub);
+    if (state.identity.id !== expectedGuestId) {
+      throw new Error("訪客身分雜湊驗證異常，請重新整理頁面後再試。");
+    }
+
+    const chUrl = code ? "/api/reg-challenge?invite=1" : "/api/reg-challenge";
+    const ch = await apiFetch(chUrl);
+    if (ch.requireInvite && !code) {
+      showFeedback(feedbackEl, "目前採邀請制入籍，請輸入有效的邀請碼。", "error");
+      return false;
+    }
+    if (ch.turnstileSiteKey && !code && !turnstileToken) {
+      showFeedback(feedbackEl, "請先完成下方真人安全驗證再送出。", "error");
+      return false;
+    }
+
+    if (statusBtn) statusBtn.textContent = "正在計算安全工作量證明...";
+    await new Promise((r) => setTimeout(r, 20));
+    const powNonce = await solvePow(ch.challenge, Number(ch.difficulty) || 16);
+
+    if (statusBtn) statusBtn.textContent = "正在簽章並升級正式門牌...";
+    const proofText = `register:${cleanDesired}:${code}:${ch.challenge}:${signPub}:${encPub}`;
+    const proofSig = await signText(proofText, signPrivJwk);
+
+    const res = await apiFetch("/api/register", {
+      method: "POST",
+      body: {
+        desiredUin: cleanDesired,
+        inviteCode: code,
+        powChallenge: ch.challenge,
+        powNonce,
+        turnstileToken,
+        signPub,
+        encPub,
+        proofSig,
+        isBot: false,
+        publicProfile: null
+      }
+    });
+
+    const { signPrivKey, encPrivKey } = await importNonExtractableIdentity(signPrivJwk, encPrivJwk);
+
+    // Upgrade identity in-place while preserving ALL contacts & chats, and lock private keys as non-extractable!
+    const newUin = String(res.uin);
+    state.identity = {
+      id: newUin,
+      isGuest: false,
+      signPub,
+      encPub,
+      signPrivKey,
+      encPrivKey
+    };
+
+    if (!state.profile.nick || state.profile.nick.startsWith("訪客 ")) {
+      state.profile.nick = `公民 ${newUin}`;
+    }
+    state.presence.plazaNick = state.profile.nick;
+
+    const minted = (res.newInvites || []).map((c) => ({
+      code: c,
+      used: false,
+      giftedTo: null,
+      createdAt: Date.now()
+    }));
+    state.invites = [...minted, ...(state.invites || [])];
+    if (res.inviteClaimEligibleAt) {
+      state.inviteClaimEligibleAt = res.inviteClaimEligibleAt;
+    }
+
+    ephemeralBackupJwks = {
+      id: newUin,
+      signPrivJwk,
+      encPrivJwk
+    };
+
+    try {
+      sessionStorage.removeItem(SS_GUEST_KEY);
+    } catch {
+      // Ignore
+    }
+    await persistState();
+
+    if (window.location.pathname !== "/") {
+      window.history.replaceState({}, "", "/");
+    }
+
+    // Reconnect WS as permanent Citizen
+    disconnectWebSocket();
+    enterWorkspaceView();
+    if (activePeerUin) {
+      selectPeerChat(activePeerUin);
+    }
+    connectWebSocket();
+
+    showToast(`已升級為正式公民門牌 #${newUin}，原本的對話紀錄已完整保留`, { variant: "success" });
+    openPostRegisterDrawer(newUin, res.newInvites || [], ephemeralBackupJwks);
+    return true;
+  } catch (err) {
+    showFeedback(feedbackEl, err.message || "升級失敗，請檢查邀請碼。", "error");
+    showToast(err.message || "升級失敗", { variant: "error" });
+    return false;
+  }
+}
+
+/* ==========================================================================
+   Workspace Rendering & Navigation
+   ========================================================================== */
+
+function enterWorkspaceView() {
+  const isGuest = Boolean(state.identity?.isGuest);
+
+  dom.gateView.classList.add("hidden");
+  if (dom.topbar) dom.topbar.classList.remove("hidden");
+  dom.workspace.classList.remove("hidden");
+  dom.wsPill.classList.remove("hidden");
+
+  dom.primaryNav.classList.toggle("hidden", isGuest);
+  dom.btnInvitesTop.classList.toggle("hidden", isGuest);
+  dom.btnVaultTop.classList.toggle("hidden", isGuest);
+  dom.guestBanner.classList.toggle("hidden", !isGuest);
+  dom.workspace.classList.toggle("has-guest-banner", isGuest);
+
+  if (isGuest) {
+    dom.guestBannerText.textContent = `臨時訪客模式（${state.identity.id}）· 臨時訪客訊息僅於對方在線時即時轉發，不在線時不會保留；若需離線信箱留言，請點選右側按鈕免費領取正式門牌。`;
+    dom.selfStatusRow.classList.add("hidden");
+    dom.addContactBar.classList.add("hidden");
+    dom.btnCopyMyLink.classList.add("hidden");
+    dom.btnRosterVault.classList.add("hidden");
+    dom.btnRosterInvites.classList.add("hidden");
+    dom.btnGiftInvite.classList.add("hidden");
+  } else {
+    dom.selfStatusRow.classList.remove("hidden");
+    dom.addContactBar.classList.remove("hidden");
+    dom.btnCopyMyLink.classList.remove("hidden");
+    dom.btnRosterVault.classList.remove("hidden");
+    dom.btnRosterInvites.classList.remove("hidden");
+    dom.btnGiftInvite.classList.remove("hidden");
+  }
+
+  renderSelfCard();
+  renderInviteCount();
+  renderRoster();
+  switchNav(currentNav === "plaza" && !isGuest ? "plaza" : "chat");
+}
+
+function renderSelfCard() {
+  if (!state.identity) return;
+  dom.selfUinBadge.textContent = getUinLabel(state.identity.id);
+  dom.selfNickInput.value = state.profile.nick || "";
+  dom.selfStatusSelect.value = state.presence.status || "online";
+  dom.selfStatusLamp.setAttribute("data-status", state.presence.status || "online");
+  dom.selfStatusText.value = state.presence.statusText || "";
+  dom.vipInvisibleHint.classList.toggle("hidden", state.presence.status !== "invisible" || state.identity.isGuest);
+
+  // Sync Plaza controls
+  dom.plazaNickInput.value = state.presence.plazaNick || state.profile.nick || "";
+  dom.plazaTagsInput.value = (state.presence.plazaTags || []).join(", ");
+  const antennaOn = Boolean(state.presence.plazaVisible && state.presence.status === "chat");
+  dom.btnPlazaAntennaToggle.classList.toggle("on", antennaOn);
+  dom.btnPlazaAntennaToggle.setAttribute("aria-pressed", String(antennaOn));
+  dom.btnPlazaAntennaToggle.textContent = antennaOn ? "天線開啟（想聊天）" : "天線關閉";
+
+  const pp = state.profile.publicProfile;
+  if (pp) {
+    dom.profileNickInput.value = pp.nick || "";
+    dom.profileBioInput.value = pp.bio || "";
+    dom.profileTagsInput.value = (pp.tags || []).join(", ");
+  }
+}
+
+function renderInviteCount() {
+  const unused = getUnusedInvites().length;
+  dom.topInviteCount.textContent = String(unused);
+}
+
+function switchNav(nav) {
+  currentNav = nav;
+  for (const btn of dom.primaryNav.querySelectorAll(".nav-tab")) {
+    btn.classList.toggle("on", btn.dataset.nav === nav);
+  }
+
+  if (nav === "plaza") {
+    mobileStageOpen = true;
+    dom.workspace.classList.add("mobile-stage-open");
+    dom.emptyStage.classList.add("hidden");
+    dom.chatView.classList.add("hidden");
+    dom.plazaView.classList.remove("hidden");
+    refreshPlazaView();
+  } else {
+    dom.plazaView.classList.add("hidden");
+    if (activePeerUin && state.contacts[activePeerUin]) {
+      dom.emptyStage.classList.add("hidden");
+      dom.chatView.classList.remove("hidden");
+    } else {
+      dom.chatView.classList.add("hidden");
+      dom.emptyStage.classList.remove("hidden");
+    }
+    dom.workspace.classList.toggle("mobile-stage-open", mobileStageOpen && Boolean(activePeerUin));
+  }
+}
+
+function updateWsIndicator(connected, authed) {
+  wsConnected = connected;
+  wsAuthed = authed;
+  if (authed) {
+    dom.wsLamp.setAttribute("data-status", state.presence.status === "invisible" ? "invisible" : "online");
+    dom.wsLabel.textContent = "已連線";
+  } else if (connected) {
+    dom.wsLamp.setAttribute("data-status", "away");
+    dom.wsLabel.textContent = "驗證中";
+  } else {
+    dom.wsLamp.setAttribute("data-status", "offline");
+    dom.wsLabel.textContent = "重連中";
+  }
+}
+
+/* ==========================================================================
+   Roster & 4 Collapsible Tier Drawers
+   ========================================================================== */
+
+async function upsertContactFromAccount(account, preferredTier = null) {
+  const uin = String(account.uin);
+  const existing = state.contacts[uin];
+  const tier = existing?.tier || preferredTier || (account.isBot ? "bot" : "other");
+
+  let finalSignPub = account.signPub;
+  let finalEncPub = account.encPub;
+
+  if (existing && !existing.isGuest && existing.signPub && existing.encPub) {
+    if (account.signPub !== existing.signPub || account.encPub !== existing.encPub) {
+      const chainValid = await verifyRotationChain(
+        uin,
+        existing.signPub,
+        existing.encPub,
+        account.signPub,
+        account.encPub,
+        account.rotationChain
+      );
+      if (chainValid) {
+        finalSignPub = account.signPub;
+        finalEncPub = account.encPub;
+        closePeerP2P(uin);
+      } else {
+        // Unverified key swap rejected — keep locally pinned keys
+        finalSignPub = existing.signPub;
+        finalEncPub = existing.encPub;
+      }
+    } else {
+      finalSignPub = existing.signPub;
+      finalEncPub = existing.encPub;
+    }
+  }
+
+  removedInThisTab.delete(uin);
+  state.contacts[uin] = {
+    uin,
+    nick: sanitizeNick(existing?.nick || account.publicProfile?.nick || ""),
+    signPub: finalSignPub,
+    encPub: finalEncPub,
+    isBot: Boolean(account.isBot),
+    isGuest: false,
+    tier,
+    publicProfile: account.publicProfile || existing?.publicProfile || null,
+    addedAt: existing?.addedAt || Date.now()
+  };
+
+  if (account.status) {
+    const prev = presenceMap.get(uin);
+    if (!prev?.vipDirect) {
+      presenceMap.set(uin, {
+        status: account.status,
+        statusText: account.statusText || "",
+        vipDirect: false
+      });
+    }
+  }
+}
+
+async function refreshAllContactsFromDirectory() {
+  const permanentUins = Object.values(state.contacts)
+    .filter((c) => !c.isGuest && /^\d{1,9}$/.test(c.uin))
+    .map((c) => c.uin);
+
+  if (permanentUins.length === 0) return;
+
+  try {
+    const res = await apiFetch("/api/lookup-batch", {
+      method: "POST",
+      body: { uins: permanentUins }
+    });
+    const accounts = res.accounts || {};
+    for (const [, acc] of Object.entries(accounts)) {
+      if (acc) {
+        await upsertContactFromAccount(acc);
+      }
+    }
+    await persistState();
+    renderRoster();
+    if (activePeerUin) renderChatHeader();
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function openOrAddContactByUin(rawUin, tier = null, sendHello = true) {
+  const stripped = String(rawUin || "").replace(/^#/, "").trim();
+  const uin = LEGACY_UIN_MAP[stripped] || stripped;
+  if (!/^\d{1,9}$/.test(uin)) {
+    showFeedback(dom.addContactFeedback, "請輸入有效的數字門牌號碼（如 100–999）。", "error");
+    return false;
+  }
+  if (state.identity && uin === state.identity.id) {
+    showFeedback(dom.addContactFeedback, "無法將自己的門牌加入聯絡人。", "error");
+    return false;
+  }
+  if (state.blockedUins?.[uin]) {
+    showFeedback(dom.addContactFeedback, `門牌 #${uin} 已在封鎖名單中，請先於「救援包」面板解除封鎖。`, "error");
+    return false;
+  }
+
+  try {
+    const res = await apiFetch(`/api/lookup/${encodeURIComponent(uin)}`);
+    const account = res.account;
+    await upsertContactFromAccount(account, tier || (account.isBot ? "bot" : "other"));
+    await persistState();
+    sendWatchList();
+    renderRoster();
+    selectPeerChat(uin);
+    showFeedback(dom.addContactFeedback, "");
+
+    if (sendHello && !state.identity?.isGuest && !account.isBot) {
+      queueOrSendContactHello(uin);
+      showToast(`已加入 #${uin} 並送出加密聯絡人名片`, { variant: "success" });
+    }
+    return true;
+  } catch (err) {
+    showFeedback(dom.addContactFeedback, err.message || "查無此門牌號碼。", "error");
+    return false;
+  }
+}
+
+async function queueOrSendContactHello(peerUin) {
+  if (!peerUin || !state.identity || state.identity.isGuest) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN || !wsAuthed) {
+    pendingContactHellos.add(peerUin);
+    connectWebSocket();
+    return;
+  }
+  pendingContactHellos.delete(peerUin);
+  try {
+    await sendSealedPacket(peerUin, {
+      kind: "contact-hello",
+      body: {
+        nick: state.profile.nick || `公民 ${state.identity.id}`,
+        statusText: state.presence.statusText || ""
+      },
+      ephemeral: false
+    });
+  } catch {
+    pendingContactHellos.add(peerUin);
+  }
+}
+
+function flushPendingContactHellos() {
+  if (!wsAuthed || pendingContactHellos.size === 0) return;
+  for (const uin of Array.from(pendingContactHellos)) {
+    queueOrSendContactHello(uin);
+  }
+}
+
+function renderRoster() {
+  const container = dom.rosterDrawers;
+  container.innerHTML = "";
+
+  const grouped = { close: [], work: [], bot: [], other: [] };
+  for (const contact of Object.values(state.contacts)) {
+    const t = TIER_ORDER.includes(contact.tier) ? contact.tier : "other";
+    grouped[t].push(contact);
+  }
+
+  for (const tier of TIER_ORDER) {
+    const list = grouped[tier];
+    // Sort online contacts strictly above offline darkened contacts, then by unread / UIN
+    list.sort((a, b) => {
+      const aOn = isPeerOnline(a.uin) ? 1 : 0;
+      const bOn = isPeerOnline(b.uin) ? 1 : 0;
+      if (aOn !== bOn) return bOn - aOn;
+      const aUnread = unreadMap.get(a.uin) || 0;
+      const bUnread = unreadMap.get(b.uin) || 0;
+      if (aUnread !== bUnread) return bUnread - aUnread;
+      return a.uin.localeCompare(b.uin);
+    });
+
+    const onlineCount = list.filter((c) => isPeerOnline(c.uin)).length;
+    const isCollapsed = Boolean(state.collapsedTiers[tier]);
+
+    const drawer = document.createElement("section");
+    drawer.className = `tier-drawer${isCollapsed ? " collapsed" : ""}`;
+    drawer.setAttribute("role", "listitem");
+
+    const header = document.createElement("button");
+    header.type = "button";
+    header.className = "tier-header";
+    header.setAttribute("aria-expanded", String(!isCollapsed));
+    header.innerHTML = `
+      <span class="tier-header-left">
+        <svg class="ico ico-sm tier-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+        <span>${escapeHtml(TIER_LABELS[tier])}</span>
+      </span>
+      <span class="count-pill">${onlineCount}/${list.length}</span>
+    `;
+    header.addEventListener("click", () => {
+      state.collapsedTiers[tier] = !state.collapsedTiers[tier];
+      persistState();
+      renderRoster();
+    });
+
+    const listEl = document.createElement("div");
+    listEl.className = "tier-list";
+
+    if (list.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "tier-empty";
+      empty.textContent = "尚無聯絡人";
+      listEl.appendChild(empty);
+    } else {
+      for (const c of list) {
+        const p = getPeerPresence(c.uin);
+        const online = isPeerOnline(c.uin);
+        const unread = unreadMap.get(c.uin) || 0;
+        const p2pOpen = p2pPeers.get(c.uin)?.dc?.readyState === "open";
+
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = `contact-row${activePeerUin === c.uin ? " active" : ""}${online ? "" : " is-offline"}`;
+
+        const statusSub = p.vipDirect
+          ? p.statusText || "只對摯友亮燈"
+          : online
+            ? p.statusText || STATUS_LABELS[p.status] || "上線"
+            : "離線";
+
+        const dispNick = getDisplayNick(c);
+        const uinLbl = getUinLabel(c.uin);
+
+        row.innerHTML = `
+          <span class="lamp" data-status="${escapeHtml(p.status)}"></span>
+          <span class="contact-info">
+            <span class="contact-name-line">
+              <span class="contact-nick">${escapeHtml(dispNick)}</span>
+              <span class="contact-uin">${escapeHtml(uinLbl)}</span>
+            </span>
+            <span class="contact-sub">${escapeHtml(statusSub)}</span>
+          </span>
+          <span class="contact-right">
+            ${p2pOpen ? `<span class="tag-chip accent">P2P</span>` : ""}
+            ${c.isBot ? `<span class="tag-chip">AI</span>` : ""}
+            ${unread > 0 ? `<span class="unread-pill">${unread}</span>` : ""}
+          </span>
+        `;
+        row.addEventListener("click", () => {
+          selectPeerChat(c.uin);
+        });
+        listEl.appendChild(row);
+      }
+    }
+
+    if (tier === "other" && !state.identity?.isGuest && (state.archivedGuests || []).length > 0) {
+      const archBtn = document.createElement("button");
+      archBtn.type = "button";
+      archBtn.className = "btn btn-sm btn-ghost";
+      archBtn.style.width = "100%";
+      archBtn.style.marginTop = "4px";
+      archBtn.textContent = `已收納訪客匣（${state.archivedGuests.length}）`;
+      archBtn.addEventListener("click", openArchivedGuestsDrawer);
+      listEl.appendChild(archBtn);
+    }
+
+    drawer.appendChild(header);
+    drawer.appendChild(listEl);
+    container.appendChild(drawer);
+  }
+}
+
+/* ==========================================================================
+   Chat Window & Timeline
+   ========================================================================== */
+
+function selectPeerChat(uin) {
+  if (!state.contacts[uin]) return;
+  const prevPeer = activePeerUin;
+  if (prevPeer && prevPeer !== uin) {
+    composerDrafts.set(prevPeer, dom.composerInput.value);
+    clearTimeout(typingStopTimer);
+    typingStopTimer = null;
+    lastTypingSentAt = 0;
+    if (liveTypingEnabled.get(prevPeer)) {
+      sendLiveTypingSignal(prevPeer, "", false);
+    }
+  }
+
+  activePeerUin = uin;
+  const hadUnread = clearUnread(uin);
+  if (hadUnread) {
+    persistState();
+  }
+  mobileStageOpen = true;
+  resetRemoveConfirm();
+  resetBlockConfirm();
+
+  switchNav("chat");
+  renderRoster();
+  renderChatHeader();
+  renderWorkspaceChannelBar();
+  renderChatTimeline();
+  renderPeerLiveTyping();
+  dom.composerInput.value = composerDrafts.get(uin) || "";
+  autoResizeTextarea();
+  dom.composerInput.focus();
+
+  // Attempt WebRTC P2P automatically ONLY for trusted online peers (close/work, non-invisible, non-guest)
+  if (isTrustedForP2P(uin) && isPeerOnline(uin) && wsAuthed) {
+    if (state.identity.id < uin) {
+      maybeInitiateP2P(uin);
+    }
+  }
+}
+
+function renderChatHeader() {
+  if (!activePeerUin || !state.contacts[activePeerUin]) return;
+  const peer = state.contacts[activePeerUin];
+  const p = getPeerPresence(activePeerUin);
+  const p2pOpen = p2pPeers.get(activePeerUin)?.dc?.readyState === "open";
+
+  const dispNick = getDisplayNick(peer);
+  const uinLbl = getUinLabel(peer.uin);
+  dom.chatPeerLamp.setAttribute("data-status", p.status);
+  dom.chatPeerName.textContent = dispNick;
+  dom.chatPeerUin.textContent = uinLbl;
+
+  const label = STATUS_LABELS[p.status] || "離線";
+  dom.chatPeerStatusText.textContent = p.statusText ? `${label} · ${p.statusText}` : label;
+
+  dom.chatTransportBadge.textContent = p2pOpen ? "P2P 直連" : "密封加密";
+  dom.chatTransportBadge.classList.toggle("p2p", p2pOpen);
+  dom.composerLimitHint.textContent = p2pOpen
+    ? "P2P 直連中 · 單檔上限 25 MB"
+    : "密封中繼 · 單檔 512 KB（大照片自動壓縮）";
+
+  const liveOn = Boolean(liveTypingEnabled.get(activePeerUin));
+  dom.btnLiveTypingToggle.classList.toggle("on", liveOn);
+  dom.btnLiveTypingToggle.setAttribute("aria-pressed", String(liveOn));
+
+  const isGuest = Boolean(state.identity?.isGuest);
+  dom.chatTierSelect.value = peer.tier || "other";
+  dom.chatTierSelect.classList.toggle("hidden", isGuest);
+  if (dom.btnBlockContact) dom.btnBlockContact.classList.toggle("hidden", isGuest);
+  dom.btnRemoveContact.classList.toggle("hidden", isGuest);
+}
+
+function triggerKnockHeaderPulse() {
+  dom.chatHeader.classList.remove("knock-pulse");
+  // Force reflow to restart animation cleanly
+  void dom.chatHeader.offsetWidth;
+  dom.chatHeader.classList.add("knock-pulse");
+}
+
+function notifyBackgroundSignal(title, bodyText, peerUin = null) {
+  const isBg = document.hidden || !document.hasFocus();
+  if (!isBg) return;
+
+  if (!document.title.startsWith("● ")) {
+    document.title = `● ${document.title}`;
+  }
+
+  // Tauri Desktop Companion Window or Authorized Desktop Notification
+  const isTauri = Boolean(window.__TAURI_INTERNALS__);
+  if (typeof Notification === "function" && Notification.permission === "granted") {
+    try {
+      const n = new Notification(title, {
+        body: bodyText,
+        icon: "/icon-192.png",
+        tag: peerUin ? `tcq-msg-${peerUin}` : "tcq-desktop-wake"
+      });
+      n.onclick = () => {
+        window.focus();
+        if (peerUin && state.contacts[peerUin]) {
+          selectPeerChat(peerUin);
+        }
+        n.close();
+      };
+      return;
+    } catch {
+      // Fallback for WebView environments where new Notification() requires SW or Tauri IPC
+    }
+  }
+  if (isTauri && typeof window.__TAURI_INTERNALS__?.invoke === "function") {
+    window.__TAURI_INTERNALS__
+      .invoke("plugin:notification|notify", { options: { title, body: bodyText } })
+      .catch(() => {});
+  }
+}
+
+function renderWorkspaceChannelBar() {
+  const bar = document.getElementById("chat-workspace-bar");
+  if (!bar) return;
+  const peer = activePeerUin ? state.contacts?.[activePeerUin] : null;
+  const isTrustedWs = Boolean(peer?.trustedWorkspace);
+  const wsMeta = isTrustedWs && activePeerUin ? state.workspaces?.[activePeerUin] : null;
+
+  // Fix Audit #2: 若聯絡人屬於工作／AI 分層且宣告為工作區，但使用者本人尚未按「信任啟用」，僅顯示確認提示列，絕不載入任何未授權歷史！
+  const pendingOffer =
+    !isTrustedWs &&
+    activePeerUin &&
+    (peer?.tier === "work" || peer?.tier === "bot")
+      ? pendingWorkspaceOffers.get(activePeerUin)
+      : null;
+
+  if (pendingOffer) {
+    bar.classList.remove("hidden");
+    bar.innerHTML = "";
+    const msgSpan = document.createElement("span");
+    msgSpan.className = "field-hint";
+    msgSpan.textContent = `🏢 此節點宣告為多頻道工作區「${pendingOffer.workspaceName}」。僅在確認為你信任的自架工作區時才啟用：`;
+    const trustBtn = document.createElement("button");
+    trustBtn.type = "button";
+    trustBtn.className = "btn btn-sm btn-primary";
+    trustBtn.textContent = "信任並啟用多頻道模式";
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.className = "btn btn-sm btn-ghost";
+    dismissBtn.textContent = "忽略";
+
+    trustBtn.addEventListener("click", async () => {
+      if (!activePeerUin || !state.contacts[activePeerUin]) return;
+      state.contacts[activePeerUin].trustedWorkspace = true;
+      pendingWorkspaceOffers.delete(activePeerUin);
+      await persistState();
+      renderWorkspaceChannelBar();
+      sendSealedPacket(activePeerUin, {
+        kind: "workspace-cmd",
+        body: { action: "sync", channel: "general" },
+        ephemeral: false
+      }).catch(() => {});
+    });
+    dismissBtn.addEventListener("click", () => {
+      if (activePeerUin) pendingWorkspaceOffers.delete(activePeerUin);
+      renderWorkspaceChannelBar();
+    });
+
+    bar.append(msgSpan, trustBtn, dismissBtn);
+    return;
+  }
+
+  if (!wsMeta || !Array.isArray(wsMeta.channels) || wsMeta.channels.length === 0) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+
+  bar.classList.remove("hidden");
+  bar.innerHTML = "";
+
+  const badge = document.createElement("span");
+  badge.className = "ws-hub-badge";
+  badge.textContent = `🏢 ${wsMeta.workspaceName || "工作區"}`;
+  bar.appendChild(badge);
+
+  const tabs = document.createElement("div");
+  tabs.className = "ws-ch-tabs";
+  const currentCh = wsMeta.activeChannel || "general";
+
+  for (const ch of wsMeta.channels) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `ws-ch-tab${ch.name === currentCh ? " on" : ""}`;
+    btn.textContent = `#${ch.name}`;
+    if (ch.topic) btn.title = ch.topic;
+    btn.addEventListener("click", async () => {
+      if (!activePeerUin || !state.workspaces?.[activePeerUin]) return;
+      state.workspaces[activePeerUin].activeChannel = ch.name;
+      renderWorkspaceChannelBar();
+      renderChatTimeline();
+      persistState();
+      sendSealedPacket(activePeerUin, {
+        kind: "workspace-cmd",
+        body: { action: "switch-channel", channel: ch.name },
+        ephemeral: false
+      }).catch(() => {});
+    });
+    tabs.appendChild(btn);
+  }
+  bar.appendChild(tabs);
+
+  // Non-blocking inline "+ 新頻道" creator + disable workspace button
+  const addBox = document.createElement("div");
+  addBox.className = "ws-ch-add-inline";
+  const openAddBtn = document.createElement("button");
+  openAddBtn.type = "button";
+  openAddBtn.className = "btn btn-sm btn-ghost";
+  openAddBtn.textContent = "+ 新頻道";
+
+  const addInput = document.createElement("input");
+  addInput.type = "text";
+  addInput.className = "input input-sm hidden";
+  addInput.placeholder = "頻道名 (如 qa)";
+  addInput.maxLength = 24;
+  addInput.autocomplete = "off";
+
+  const confirmAddBtn = document.createElement("button");
+  confirmAddBtn.type = "button";
+  confirmAddBtn.className = "btn btn-sm btn-primary hidden";
+  confirmAddBtn.textContent = "建立";
+
+  const exitWsBtn = document.createElement("button");
+  exitWsBtn.type = "button";
+  exitWsBtn.className = "btn btn-sm btn-ghost";
+  exitWsBtn.title = "關閉此聯絡人的多頻道工作區模式";
+  exitWsBtn.textContent = "退出頻道檢視";
+  exitWsBtn.addEventListener("click", async () => {
+    if (!activePeerUin || !state.contacts[activePeerUin]) return;
+    state.contacts[activePeerUin].trustedWorkspace = false;
+    delete state.workspaces[activePeerUin];
+    state.chats[activePeerUin] = (state.chats[activePeerUin] || []).filter((m) => !m.wsChannel);
+    await persistState();
+    renderWorkspaceChannelBar();
+    renderChatTimeline();
+  });
+
+  openAddBtn.addEventListener("click", () => {
+    openAddBtn.classList.add("hidden");
+    addInput.classList.remove("hidden");
+    confirmAddBtn.classList.remove("hidden");
+    addInput.focus();
+  });
+
+  const submitNewChannel = async () => {
+    const raw = addInput.value.trim().replace(/^#+/, "");
+    if (!raw || !activePeerUin) {
+      addInput.classList.add("hidden");
+      confirmAddBtn.classList.add("hidden");
+      openAddBtn.classList.remove("hidden");
+      return;
+    }
+    confirmAddBtn.disabled = true;
+    try {
+      await sendSealedPacket(activePeerUin, {
+        kind: "workspace-cmd",
+        body: { action: "create-channel", channel: raw },
+        ephemeral: false
+      });
+      addInput.value = "";
+    } catch (err) {
+      showToast(err.message || "建立頻道失敗", { variant: "error" });
+    } finally {
+      confirmAddBtn.disabled = false;
+      addInput.classList.add("hidden");
+      confirmAddBtn.classList.add("hidden");
+      openAddBtn.classList.remove("hidden");
+    }
+  };
+
+  confirmAddBtn.addEventListener("click", submitNewChannel);
+  addInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      submitNewChannel();
+    } else if (ev.key === "Escape") {
+      addInput.classList.add("hidden");
+      confirmAddBtn.classList.add("hidden");
+      openAddBtn.classList.remove("hidden");
+    }
+  });
+
+  addBox.appendChild(openAddBtn);
+  addBox.appendChild(addInput);
+  addBox.appendChild(confirmAddBtn);
+  addBox.appendChild(exitWsBtn);
+  bar.appendChild(addBox);
+}
+
+function renderChatTimeline() {
+  if (!activePeerUin) return;
+  const peer = state.contacts[activePeerUin];
+  const allMessages = state.chats[activePeerUin] || [];
+  const isTrustedWs = Boolean(peer?.trustedWorkspace);
+  const wsMeta = isTrustedWs ? state.workspaces?.[activePeerUin] || null : null;
+  const activeWsChannel = wsMeta?.activeChannel || "general";
+  const messages = wsMeta
+    ? allMessages.filter((m) => !m.wsChannel || m.wsChannel === activeWsChannel)
+    : allMessages.filter((m) => !m.wsChannel);
+  const timeline = dom.chatTimeline;
+  timeline.innerHTML = "";
+
+  const secNote = document.createElement("div");
+  secNote.className = "chat-security-note";
+  if (wsMeta) {
+    const chInfo = (wsMeta.channels || []).find((c) => c.name === activeWsChannel);
+    secNote.textContent = `🏢 ${wsMeta.workspaceName} · #${activeWsChannel}${chInfo?.topic ? `（${chInfo.topic}）` : ""} — 頻道訊息由工作區節點 #${peer.uin} 保存於其主機並加密轉發（注意：轉發訊息由該工作區節點簽章，非各成員直接點對點簽章）。`;
+  } else if (String(peer.uin) === "100") {
+    // Fix Audit #1 & Re-audit #3: 對官方 #100 客服誠實揭露同機託管與 Gemini 模型防濫用短期暫存政策
+    secNote.textContent = `與 ${getDisplayNick(peer)}（#100）的連線於瀏覽器端加密傳送；誠實隱私提示：#100 為官方直接託管於同台雲端伺服器的官方客服節點（私鑰存於官方資料庫）並串接 Google Gemini 模型（已設定 store:false 關閉對話存檔且不拿來訓練模型；Google 仍會依防濫用政策短期暫存請求），因此傳給 #100 的提問官方客服引擎與模型商可讀取。`;
+  } else {
+    secNote.textContent = state.identity?.isGuest
+      ? `與 ${getDisplayNick(peer)}（${getUinLabel(peer.uin)}）的對話內容經 X25519 + AES-256-GCM 端對端加密與 Ed25519 收件綁定驗章。臨時訪客訊息僅於對方在線時即時轉發，不在線時不會保留；若需離線信箱留言，請點選上方按鈕免費領取正式門牌。`
+      : `與 ${getDisplayNick(peer)}（${getUinLabel(peer.uin)}）的對話內容經 X25519 + AES-256-GCM 端對端加密與 Ed25519 收件綁定驗章；私鑰僅存雙方裝置，伺服器無法解密內容，亦不儲存對話紀錄與聯絡人清單。`;
+  }
+  timeline.appendChild(secNote);
+
+  for (const msg of messages) {
+    timeline.appendChild(buildMessageElement(msg, activePeerUin));
+  }
+
+  timeline.scrollTop = timeline.scrollHeight;
+}
+
+function buildMessageElement(msg, peerUin = activePeerUin) {
+  const row = document.createElement("article");
+  row.className = `msg-row ${msg.dir === "out" ? "out" : "in"}`;
+  row.dataset.msgId = msg.id;
+
+  const bubble = document.createElement("div");
+  bubble.className = "msg-bubble";
+
+  if (msg.wsSenderNick || msg.wsChannel) {
+    const senderHead = document.createElement("div");
+    senderHead.className = "msg-ws-sender";
+    const relayedPrefix = msg.dir === "in" && peerUin ? `[工作區 #${peerUin} 轉發] ` : "";
+    const who = msg.wsSenderUin && msg.wsSenderUin !== "system"
+      ? `${msg.wsSenderNick || "成員"} (#${msg.wsSenderUin})`
+      : (msg.wsSenderNick || "系統公告");
+    const spanWho = document.createElement("span");
+    spanWho.textContent = msg.wsChannel ? `${relayedPrefix}${who} · #${msg.wsChannel}` : `${relayedPrefix}${who}`;
+    senderHead.appendChild(spanWho);
+    if (msg.pinned) {
+      const pinBadge = document.createElement("span");
+      pinBadge.className = "msg-ws-pin-tag";
+      pinBadge.textContent = "置頂";
+      senderHead.appendChild(pinBadge);
+    }
+    bubble.appendChild(senderHead);
+  }
+
+  if (msg.kind === "knock") {
+    bubble.classList.add("kind-knock");
+    const label = document.createElement("div");
+    label.className = "knock-label";
+    label.innerHTML = `
+      <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+      <span>有聲敲門</span>
+    `;
+    bubble.appendChild(label);
+    const body = document.createElement("div");
+    body.textContent = msg.text || "敲了敲門";
+    bubble.appendChild(body);
+  } else if (msg.kind === "invite-gift") {
+    bubble.classList.add("kind-invite");
+    const head = document.createElement("div");
+    head.className = "invite-card-head";
+    head.innerHTML = `
+      <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M16 12h.01"/><path d="M3 10h18"/></svg>
+      <span>正式公民門牌邀請碼</span>
+    `;
+    bubble.appendChild(head);
+
+    const note = document.createElement("div");
+    note.textContent = msg.note || "送你一張正式公民門牌邀請碼。";
+    bubble.appendChild(note);
+
+    const codeBox = document.createElement("div");
+    codeBox.className = "invite-code-box";
+    codeBox.textContent = msg.inviteCode || "";
+    bubble.appendChild(codeBox);
+
+    const actions = document.createElement("div");
+    actions.className = "invite-card-actions";
+
+    if (state.identity?.isGuest && msg.dir === "in" && msg.inviteCode) {
+      const upgradeBtn = document.createElement("button");
+      upgradeBtn.type = "button";
+      upgradeBtn.className = "btn btn-sm btn-primary";
+      upgradeBtn.textContent = "自選或隨機領號升級";
+      upgradeBtn.addEventListener("click", () => {
+        openGuestUpgradeDrawer(msg.inviteCode);
+      });
+      actions.appendChild(upgradeBtn);
+    }
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "btn btn-sm";
+    copyBtn.textContent = "複製邀請碼";
+    copyBtn.addEventListener("click", () => copyToClipboard(msg.inviteCode || "", "邀請碼已複製"));
+    actions.appendChild(copyBtn);
+
+    if (!state.identity?.isGuest && msg.dir === "in" && msg.inviteCode) {
+      const alreadySaved = (state.invites || []).some((i) => i.code === msg.inviteCode);
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "btn btn-sm";
+      saveBtn.textContent = alreadySaved ? "已收入錢包" : "收入邀請碼錢包";
+      saveBtn.disabled = alreadySaved;
+      saveBtn.addEventListener("click", async () => {
+        if (!(state.invites || []).some((i) => i.code === msg.inviteCode)) {
+          state.invites.unshift({ code: msg.inviteCode, used: false, giftedTo: null, createdAt: Date.now() });
+          await persistState();
+          renderInviteCount();
+        }
+        saveBtn.textContent = "已收入錢包";
+        saveBtn.disabled = true;
+        showToast("邀請碼已收入本機錢包", { variant: "success" });
+      });
+      actions.appendChild(saveBtn);
+    }
+
+    bubble.appendChild(actions);
+  } else if (msg.kind === "file" && msg.file) {
+    const { name, mime, size, dataB64, dataOmittedFromCloud } = msg.file;
+    const blobUrl = dataB64 ? getOrCreateFileObjectUrl(msg.id, mime, dataB64) : "";
+
+    if (blobUrl && String(mime || "").startsWith("image/")) {
+      const img = document.createElement("img");
+      img.className = "msg-file-img";
+      img.src = blobUrl;
+      img.alt = name || "傳送的圖片";
+      bubble.appendChild(img);
+    }
+
+    const fileCard = document.createElement("div");
+    fileCard.className = "msg-file-card";
+    fileCard.innerHTML = `
+      <div class="msg-file-meta">
+        <span class="msg-file-name">${escapeHtml(name || "附件檔案")}</span>
+        <span class="msg-file-size">${escapeHtml(formatBytes(size || 0))}${dataOmittedFromCloud && !blobUrl ? " · 大型直傳檔僅留存原裝置" : ""}</span>
+      </div>
+    `;
+    if (blobUrl) {
+      const dlLink = document.createElement("a");
+      dlLink.href = blobUrl;
+      dlLink.download = name || "tcq-attachment";
+      dlLink.className = "btn btn-sm";
+      dlLink.textContent = "下載";
+      fileCard.appendChild(dlLink);
+    }
+    bubble.appendChild(fileCard);
+  } else {
+    // Standard "note" or AI streaming message
+    const textSpan = document.createElement("span");
+    textSpan.textContent = msg.text || "";
+    bubble.appendChild(textSpan);
+
+    if (msg.streaming) {
+      const cursor = document.createElement("span");
+      cursor.className = "stream-cursor";
+      cursor.setAttribute("aria-hidden", "true");
+      bubble.appendChild(cursor);
+    }
+  }
+
+  row.appendChild(bubble);
+
+  // Quick action chips — strictly ONLY for verified AI Bot incoming replies (Fix #18)
+  const isVerifiedBot = Boolean(peerUin && state.contacts[peerUin]?.isBot === true);
+  if (isVerifiedBot && msg.dir === "in" && Array.isArray(msg.actions) && msg.actions.length > 0 && !msg.streaming) {
+    const chipsWrap = document.createElement("div");
+    chipsWrap.className = "action-chips";
+    for (const act of msg.actions) {
+      if (!act?.label || !act?.prompt) continue;
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "action-chip";
+      chip.textContent = act.label;
+      chip.addEventListener("click", () => {
+        sendChatMessage(act.prompt, "note");
+      });
+      chipsWrap.appendChild(chip);
+    }
+    row.appendChild(chipsWrap);
+  }
+
+  // Footer meta: timestamp + local delivery status ONLY (NO read receipts!)
+  const meta = document.createElement("div");
+  meta.className = "msg-meta";
+  const timeEl = document.createElement("span");
+  timeEl.className = "msg-time";
+  timeEl.textContent = formatTime(msg.ts);
+  meta.appendChild(timeEl);
+
+  if (msg.via === "p2p") {
+    const p2pTag = document.createElement("span");
+    p2pTag.textContent = "P2P";
+    meta.appendChild(p2pTag);
+  }
+
+  if (msg.dir === "out") {
+    const statusEl = document.createElement("span");
+    statusEl.textContent = deliveryLabel(msg.delivery);
+    if (isDeliveryWarning(msg.delivery)) {
+      statusEl.className = "delivery-warn";
+    }
+    meta.appendChild(statusEl);
+  }
+
+  row.appendChild(meta);
+  return row;
+}
+
+function isDeliveryWarning(delivery) {
+  return (
+    delivery === "dropped" ||
+    delivery === "mailbox_full" ||
+    delivery === "quota_exceeded" ||
+    delivery === "too_large" ||
+    delivery === "rate_limited"
+  );
+}
+
+function deliveryLabel(delivery) {
+  switch (delivery) {
+    case "p2p":
+      return "P2P 直連已送出";
+    case "sending":
+      return "加密傳送中";
+    case "live":
+      return "已加密送出";
+    case "accepted":
+      return "已交給中繼站（訪客訊息於對方不在線時不會保留）";
+    case "queued":
+      return "離線密封暫存";
+    case "mailbox_full":
+      return "對方離線信箱已滿，未送達";
+    case "quota_exceeded":
+      return "已達離線暫存配額上限，未送達";
+    case "too_large":
+      return "封包超過中繼大小上限，未送達";
+    case "rate_limited":
+      return "傳送頻率過高，未送達";
+    case "dropped":
+      return "對方離線未送達";
+    default:
+      return "已加密送出";
+  }
+}
+
+function appendOrUpdateMessage(peerUin, msg) {
+  if (!state.chats[peerUin]) {
+    state.chats[peerUin] = [];
+  }
+  const list = state.chats[peerUin];
+  const idx = list.findIndex((m) => m.id === msg.id);
+  if (idx >= 0) {
+    const existing = list[idx];
+    if (msg._allowLocalAckUpdate) {
+      if (existing.dir !== "out") return false;
+      list[idx] = { ...existing, delivery: msg.delivery };
+    } else if (existing.dir === "in" && existing.streaming === true && !existing.locked && msg.dir === "in") {
+      // Allow streaming updates ONLY until stream-done locks the message (Fix #14)
+      const nextEntry = { ...existing, ...msg };
+      delete nextEntry._allowLocalAckUpdate;
+      if (nextEntry.streaming === false) {
+        nextEntry.locked = true;
+      }
+      list[idx] = nextEntry;
+    } else {
+      // Strictly reject peer attempts to overwrite local outgoing or finalized messages
+      return false;
+    }
+  } else {
+    const nextEntry = { ...msg };
+    delete nextEntry._allowLocalAckUpdate;
+    if (nextEntry.dir === "in" && nextEntry.streaming !== true) {
+      nextEntry.locked = true;
+    }
+    list.push(nextEntry);
+    // Keep local history reasonable per peer
+    if (list.length > 300) {
+      list.splice(0, list.length - 300);
+    }
+  }
+
+  if (activePeerUin === peerUin && currentNav === "chat") {
+    const existingEl = dom.chatTimeline.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
+    const nextEl = buildMessageElement(idx >= 0 ? list[idx] : list[list.length - 1], peerUin);
+    if (existingEl) {
+      existingEl.replaceWith(nextEl);
+    } else {
+      dom.chatTimeline.appendChild(nextEl);
+    }
+    dom.chatTimeline.scrollTop = dom.chatTimeline.scrollHeight;
+  }
+  return true;
+}
+
+function renderPeerLiveTyping() {
+  if (!activePeerUin) {
+    dom.liveTypingBar.classList.add("hidden");
+    return;
+  }
+  const entry = peerTypingMap.get(activePeerUin);
+  if (!entry || !entry.active || !entry.preview) {
+    dom.liveTypingBar.classList.add("hidden");
+    return;
+  }
+  const peer = state.contacts[activePeerUin];
+  dom.liveTypingLabel.textContent = `${getDisplayNick(peer)} 正在即時輸入`;
+  dom.liveTypingText.textContent = entry.preview;
+  dom.liveTypingBar.classList.remove("hidden");
+}
+
+/* ==========================================================================
+   Sending Sealed Packets (WebRTC P2P First, Sealed WebSocket Fallback)
+   ========================================================================== */
+
+async function sendSealedPacket(peerUin, { kind, body, id = null, ephemeral = false, forceRelay = false }) {
+  const peer = state.contacts[peerUin];
+  if (!peer?.encPub) {
+    throw new Error("缺少對方加密公鑰，無法建立密封封包。");
+  }
+
+  const packetId = id || randomId(10);
+  const ts = Date.now();
+  const seal = await sealEnvelope({
+    senderIdentity: {
+      id: state.identity.id,
+      signPub: state.identity.signPub,
+      encPub: state.identity.encPub,
+      signPrivKey: state.identity.signPrivKey,
+      signPrivJwk: state.identity.signPrivJwk,
+      nick: sanitizeNick(state.profile.nick) || getUinLabel(state.identity.id)
+    },
+    recipientId: peerUin,
+    recipientEncPubX: peer.encPub,
+    packet: { id: packetId, ts, kind, body }
+  });
+
+  // Prefer WebRTC P2P DataChannel ONLY for trusted peers when open and not signaling itself
+  const p2p = p2pPeers.get(peerUin);
+  if (!forceRelay && isTrustedForP2P(peerUin) && p2p?.dc?.readyState === "open") {
+    try {
+      await sendP2PSealedOverDataChannel(p2p.dc, seal);
+      return { id: packetId, ts, via: "p2p" };
+    } catch {
+      // Fallback transparently to sealed relay if payload still fits relay ceiling
+    }
+  }
+
+  if (!ws || ws.readyState !== WebSocket.OPEN || !wsAuthed) {
+    throw new Error("尚未連線至中繼伺服器，請稍候再試。");
+  }
+
+  const relayFrame = {
+    type: "relay",
+    reqId: packetId,
+    to: peerUin,
+    ephemeral: Boolean(ephemeral),
+    seal
+  };
+  const vp = peerVipPasses.get(peerUin);
+  if (vp && Number(vp.exp) > Date.now() && typeof vp.sig === "string") {
+    relayFrame.vipPass = vp;
+  }
+  ws.send(JSON.stringify(relayFrame));
+
+  return { id: packetId, ts, via: "relay" };
+}
+
+async function sendChatMessage(rawText, kind = "note") {
+  if (!activePeerUin) return false;
+  const targetPeer = activePeerUin;
+  const text = String(rawText ?? "").trim();
+  if (!text && kind === "note") return false;
+
+  const finalText = text || "敲了敲門，在嗎？";
+  // Fix Audit #2: 當使用者本人主動向該節點送出 /join-workspace 通行碼時，才將該聯絡人標記為使用者認可的工作區節點
+  if (
+    state.contacts[targetPeer] &&
+    (/^\/(?:join-workspace|auth|redeem)\s+[A-Z0-9-]{8,24}$/i.test(finalText) ||
+      /^(?:OWNER|JOIN)-[A-Z0-9]{4}-[A-Z0-9]{4}$/i.test(finalText))
+  ) {
+    state.contacts[targetPeer].trustedWorkspace = true;
+    pendingWorkspaceOffers.delete(targetPeer);
+  }
+  const isTrustedWs = Boolean(state.contacts[targetPeer]?.trustedWorkspace);
+  const wsMeta = isTrustedWs ? state.workspaces?.[targetPeer] || null : null;
+  const isSlashCmd = finalText.startsWith("/");
+  const wsChannel = wsMeta && !isSlashCmd ? (wsMeta.activeChannel || "general") : null;
+  const wireText = wsChannel && !/^\[#[^\]]+\]/.test(finalText)
+    ? `[#${wsChannel}] ${finalText}`
+    : finalText;
+  showFeedback(dom.composerFeedback, "");
+
+  try {
+    const packetId = randomId(10);
+    const body = kind === "knock"
+      ? { text: wireText }
+      : { text: wireText, replyTo: null, actions: [] };
+
+    const { ts, via } = await sendSealedPacket(targetPeer, {
+      kind,
+      body,
+      id: packetId,
+      ephemeral: false
+    });
+
+    if (via === "relay") {
+      pendingRelayReqs.set(packetId, { peerUin: targetPeer, msgId: packetId });
+    }
+
+    appendOrUpdateMessage(targetPeer, {
+      id: packetId,
+      dir: "out",
+      kind,
+      text: finalText,
+      ...(wsChannel
+        ? {
+            wsChannel,
+            wsSenderUin: state.identity.id,
+            wsSenderNick: sanitizeNick(state.profile.nick) || `#${state.identity.id}`
+          }
+        : {}),
+      ts,
+      via,
+      delivery: via === "p2p" ? "p2p" : "sending"
+    });
+    await persistState();
+    composerDrafts.delete(targetPeer);
+
+    // Clear live typing preview on send
+    if (liveTypingEnabled.get(targetPeer)) {
+      sendLiveTypingSignal(targetPeer, "", false);
+    }
+
+    if (kind === "knock") {
+      playKnockChime();
+      triggerKnockHeaderPulse();
+    } else {
+      playNoteTick();
+    }
+    return true;
+  } catch (err) {
+    showFeedback(dom.composerFeedback, err.message || "訊息送出失敗。", "error");
+    return false;
+  }
+}
+
+function getOrCreateFileObjectUrl(msgId, mime, dataB64) {
+  if (!dataB64) return "";
+  if (msgId && fileBlobUrlCache.has(msgId)) {
+    return fileBlobUrlCache.get(msgId);
+  }
+  try {
+    const binStr = atob(dataB64);
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i++) {
+      bytes[i] = binStr.charCodeAt(i);
+    }
+    const blob = new Blob([bytes], { type: mime || "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    if (msgId) {
+      if (fileBlobUrlCache.size >= 160) {
+        const oldestKey = fileBlobUrlCache.keys().next().value;
+        const oldestUrl = fileBlobUrlCache.get(oldestKey);
+        fileBlobUrlCache.delete(oldestKey);
+        if (oldestUrl) URL.revokeObjectURL(oldestUrl);
+      }
+      fileBlobUrlCache.set(msgId, url);
+    }
+    return url;
+  } catch {
+    return `data:${mime || "application/octet-stream"};base64,${dataB64}`;
+  }
+}
+
+function isCompressiblePhotoFile(file) {
+  if (!file) return false;
+  const mime = String(file.type || "").toLowerCase();
+  if (mime === "image/gif" || mime === "image/svg+xml") return false;
+  if (mime.startsWith("image/")) return true;
+  return /\.(jpe?g|png|webp|heic|heif)$/i.test(String(file.name || ""));
+}
+
+async function compressPhotoForMaxBytes(file, maxBytes) {
+  const objUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("瀏覽器無法解碼此圖片格式"));
+      el.src = objUrl;
+    });
+
+    const origW = img.naturalWidth || img.width;
+    const origH = img.naturalHeight || img.height;
+    if (!origW || !origH) throw new Error("無法讀取圖片尺寸");
+
+    const steps = maxBytes > 2 * 1024 * 1024
+      ? [[2560, 0.86], [2048, 0.8], [1600, 0.75]]
+      : [[1680, 0.82], [1440, 0.72], [1280, 0.62], [1024, 0.52], [860, 0.45]];
+
+    const targetCeiling = Math.floor(maxBytes * 0.96);
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("無法初始化本機縮圖畫布");
+
+    let bestBlob = null;
+    for (const [maxEdge, quality] of steps) {
+      const scale = Math.min(1, maxEdge / Math.max(origW, origH));
+      const w = Math.max(1, Math.round(origW * scale));
+      const h = Math.max(1, Math.round(origH * scale));
+      canvas.width = w;
+      canvas.height = h;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+      if (!blob) continue;
+      bestBlob = blob;
+      if (blob.size <= targetCeiling) {
+        break;
+      }
+    }
+
+    if (!bestBlob || bestBlob.size > maxBytes) {
+      throw new Error("照片壓縮後仍超過目前通道上限");
+    }
+
+    const baseName = String(file.name || "photo").replace(/\.[^.]+$/, "") || "photo";
+    return {
+      blob: bestBlob,
+      name: `${baseName}.jpg`,
+      mime: "image/jpeg",
+      size: bestBlob.size,
+      wasCompressed: true
+    };
+  } finally {
+    URL.revokeObjectURL(objUrl);
+  }
+}
+
+async function sendFileMessage(file) {
+  if (!activePeerUin || !file) return;
+  const targetPeer = activePeerUin;
+  showFeedback(dom.composerFeedback, "");
+
+  const p2pOpen = isTrustedForP2P(targetPeer) && p2pPeers.get(targetPeer)?.dc?.readyState === "open";
+  const maxBytes = p2pOpen ? P2P_FILE_LIMIT : RELAY_FILE_LIMIT;
+
+  let sendBlob = file;
+  let sendName = file.name || "attachment";
+  let sendMime = file.type || "application/octet-stream";
+  let sendSize = file.size;
+  let wasAutoCompressed = false;
+
+  if (file.size > maxBytes) {
+    if (isCompressiblePhotoFile(file) && file.size <= 45 * 1024 * 1024) {
+      try {
+        showFeedback(dom.composerFeedback, "正在本機將大張照片壓縮為清晰畫質並加密傳送...");
+        const compressed = await compressPhotoForMaxBytes(file, maxBytes);
+        sendBlob = compressed.blob;
+        sendName = compressed.name;
+        sendMime = compressed.mime;
+        sendSize = compressed.size;
+        wasAutoCompressed = true;
+      } catch {
+        showFeedback(
+          dom.composerFeedback,
+          `照片大小為 ${formatBytes(file.size)}，無法自動壓至目前${p2pOpen ? "P2P 直連" : "密封中繼"}上限（${formatBytes(maxBytes)}）以內。${p2pOpen ? "" : "互加熟人建立 P2P 直連後可傳送 25 MB 原圖與大檔。"}`,
+          "error"
+        );
+        return;
+      }
+    } else {
+      showFeedback(
+        dom.composerFeedback,
+        `檔案大小為 ${formatBytes(file.size)}，目前${p2pOpen ? "P2P 直連" : "密封中繼"}單檔上限為 ${formatBytes(maxBytes)}。${p2pOpen ? "" : "雙方互列熟人且同時在線建立 P2P 直連後，單檔上限可達 25 MB。"}`,
+        "error"
+      );
+      return;
+    }
+  }
+
+  try {
+    const dataB64 = await readFileAsBase64(sendBlob);
+    const packetId = randomId(10);
+    const filePayload = {
+      name: sendName,
+      mime: sendMime,
+      size: sendSize,
+      dataB64
+    };
+
+    const { ts, via } = await sendSealedPacket(targetPeer, {
+      kind: "file",
+      body: filePayload,
+      id: packetId,
+      ephemeral: false
+    });
+
+    if (via === "relay") {
+      pendingRelayReqs.set(packetId, { peerUin: targetPeer, msgId: packetId });
+    }
+
+    appendOrUpdateMessage(targetPeer, {
+      id: packetId,
+      dir: "out",
+      kind: "file",
+      file: filePayload,
+      ts,
+      via,
+      delivery: via === "p2p" ? "p2p" : "sending"
+    });
+    await persistState();
+    showFeedback(dom.composerFeedback, "");
+    if (wasAutoCompressed) {
+      showToast(`已於本機自動壓縮照片（${formatBytes(file.size)} → ${formatBytes(sendSize)}）並加密送出`, {
+        variant: "success"
+      });
+    }
+    playNoteTick();
+  } catch (err) {
+    showFeedback(dom.composerFeedback, err.message || "附件傳送失敗。", "error");
+  }
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const comma = result.indexOf(",");
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error("讀取本機檔案失敗。"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function sendLiveTypingSignal(peerUin, preview, active) {
+  if (!peerUin || !state.contacts[peerUin]) return;
+  if (!isPeerOnline(peerUin) && p2pPeers.get(peerUin)?.dc?.readyState !== "open") return;
+  sendSealedPacket(peerUin, {
+    kind: "typing",
+    body: { preview: preview.slice(0, 240), active: Boolean(active) },
+    ephemeral: true
+  }).catch(() => {});
+}
+
+/* ==========================================================================
+   Close Friends VIP Direct Presence (Invisible Mode)
+   ========================================================================== */
+
+async function broadcastVipPresenceToCloseFriends(specificUin = null) {
+  if (!state.identity || state.identity.isGuest) return;
+  if (state.presence.status !== "invisible") return;
+  if (!wsAuthed) return;
+
+  const targets = specificUin
+    ? [state.contacts[specificUin]].filter(Boolean)
+    : Object.values(state.contacts).filter((c) => c.tier === "close" && !c.isBot);
+
+  for (const friend of targets) {
+    if (!friend || friend.tier !== "close" || friend.isGuest) continue;
+    try {
+      const exp = Date.now() + 6 * 60 * 60 * 1000;
+      const sig = await signText(
+        `vip-relay:${state.identity.id}:${friend.uin}:${exp}`,
+        getSigningKey(state.identity)
+      );
+      await sendSealedPacket(friend.uin, {
+        kind: "presence-direct",
+        body: {
+          status: "vip-online",
+          statusText: state.presence.statusText || "只對摯友亮燈",
+          vipPass: { exp, sig }
+        },
+        ephemeral: true,
+        forceRelay: true
+      });
+    } catch {
+      // Ignore individual peer delivery failure
+    }
+  }
+}
+
+async function broadcastKeyRotatedToContacts() {
+  if (!state.identity || state.identity.isGuest || !wsAuthed) return;
+  const isInvisible = state.presence.status === "invisible";
+  const targets = Object.values(state.contacts).filter((c) => {
+    if (!c || c.isGuest || !c.encPub || state.blockedUins?.[c.uin]) return false;
+    // Protect invisible privacy: when invisible, ONLY notify Close Friends ("close")
+    if (isInvisible && c.tier !== "close") return false;
+    return true;
+  });
+
+  for (const peer of targets) {
+    try {
+      await sendSealedPacket(peer.uin, {
+        kind: "key-rotated",
+        body: { ts: Date.now() },
+        ephemeral: false,
+        forceRelay: true
+      });
+    } catch {
+      // Non-fatal per contact
+    }
+  }
+}
+
+/* ==========================================================================
+   Incoming Sealed Envelope Handling (v2 Hardened)
+   ========================================================================== */
+
+async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null, queuedAt = null) {
+  if (!state.identity || !seal?.eph || !seal?.iv || !seal?.ct) return "permanent_reject";
+
+  let fetchedCitizenAccount = null;
+  let rotatedCitizenAccount = null;
+  let shouldRegisterGuest = false;
+  let keyMismatchUin = null;
+
+  let inner;
+  try {
+    inner = await openEnvelope({
+      seal,
+      recipientIdentity: state.identity,
+      referenceNow: queuedAt || Date.now(),
+      resolveExpectedSignPub: async (candidate, senderType) => {
+        const senderId = String(candidate.from || "");
+        if (!senderId) throw new Error("empty_sender");
+
+        // Drop immediately if blocked (Fix #3 & #17)
+        if (state.blockedUins?.[senderId]) {
+          throw new Error("blocked_sender");
+        }
+
+        // Strict P2P channel binding (Fix #2)
+        if (via === "p2p" && expectedP2pPeerUin && senderId !== expectedP2pPeerUin) {
+          throw new Error("p2p_peer_mismatch");
+        }
+
+        // Never trust candidate.isGuest — strictly use senderType from classifyPeerId(candidate.from)
+        if (senderType === "citizen") {
+          const existing = state.contacts[senderId];
+          if (existing && !existing.isGuest && existing.signPub) {
+            if (existing.signPub !== candidate.fromSignPub) {
+              // Verify cryptographically signed key rotation chain (6-arg binding BOTH signPub and encPub)
+              const res = await apiFetch(`/api/lookup/${encodeURIComponent(senderId)}`);
+              if (
+                res.account?.signPub === candidate.fromSignPub &&
+                res.account?.encPub === candidate.fromEncPub &&
+                (await verifyRotationChain(
+                  senderId,
+                  existing.signPub,
+                  existing.encPub,
+                  res.account.signPub,
+                  res.account.encPub,
+                  res.account.rotationChain
+                ))
+              ) {
+                rotatedCitizenAccount = res.account;
+                return res.account.signPub;
+              }
+              keyMismatchUin = senderId;
+              return existing.signPub;
+            }
+            // Even when signPub matches, strictly reject any unauthorized encPub swap (R3 High #1)
+            if (existing.encPub && candidate.fromEncPub !== existing.encPub) {
+              keyMismatchUin = senderId;
+              throw new Error("enc_pub_mismatch");
+            }
+            return existing.signPub;
+          }
+
+          // Unknown citizen: independent cap from guests — NEVER blocked by guest floods (Medium #5)
+          const res = await apiFetch(`/api/lookup/${encodeURIComponent(senderId)}`);
+          if (!res.account?.signPub) {
+            throw new Error("unknown_citizen");
+          }
+          if (!res.account.isBot && countOtherCitizens() >= MAX_OTHER_CITIZEN_CONTACTS) {
+            throw new Error("other_citizen_cap_exceeded");
+          }
+          fetchedCitizenAccount = res.account;
+          return res.account.signPub;
+        }
+
+        if (senderType === "guest") {
+          // openEnvelope already verified senderId === deriveGuestIdFromSignPub(candidate.fromSignPub)
+          const existing = state.contacts[senderId];
+          if (existing && existing.signPub) {
+            if (existing.signPub !== candidate.fromSignPub || (existing.encPub && existing.encPub !== candidate.fromEncPub)) {
+              keyMismatchUin = senderId;
+              throw new Error("guest_key_mismatch");
+            }
+            return existing.signPub; // TOFU — never overwrite!
+          }
+          const archivedExisting = (state.archivedGuests || []).find((a) => a?.contact?.uin === senderId);
+          if (archivedExisting?.contact?.signPub) {
+            if (archivedExisting.contact.signPub !== candidate.fromSignPub) {
+              keyMismatchUin = senderId;
+              throw new Error("guest_key_mismatch");
+            }
+            return archivedExisting.contact.signPub;
+          }
+          // Verify guest signature first; burst guard & unread-safe archiving run after verification
+          shouldRegisterGuest = true;
+          return candidate.fromSignPub;
+        }
+
+        throw new Error("unsupported_sender_type");
+      }
+    });
+  } catch (err) {
+    if (err?.transient) {
+      return "transient_error";
+    }
+    if (keyMismatchUin) {
+      showToast(`偵測到來自 ${getUinLabel(keyMismatchUin)} 的金鑰不符，已拒收封包`, { variant: "error" });
+    }
+    return "permanent_reject";
+  }
+
+  const from = String(inner.from || "");
+  if (!from) return "permanent_reject";
+  if (state.blockedUins?.[from]) return "permanent_reject";
+  if (via === "p2p" && expectedP2pPeerUin && from !== expectedP2pPeerUin) return "permanent_reject";
+
+  // Replay deduplication LRU for non-streaming packets (Fix #2)
+  const packetKey = `${from}:${inner.id}`;
+  if (NON_STREAMING_KINDS.has(inner.kind)) {
+    if (seenPacketKeys.has(packetKey) || (state.chats[from] || []).some((m) => m.id === inner.id)) {
+      return "duplicate";
+    }
+    recordSeenPacket(packetKey);
+  }
+
+  const body = inner.body || {};
+
+  // Commit newly verified contact or verified key rotation ONLY AFTER full Ed25519 + recipient binding + timestamp checks passed
+  let wasNewlyAddedContact = false;
+  let contactMutated = false;
+  if (inner.senderType === "citizen") {
+    if (rotatedCitizenAccount && state.contacts[from]) {
+      state.contacts[from].signPub = rotatedCitizenAccount.signPub;
+      state.contacts[from].encPub = rotatedCitizenAccount.encPub;
+      closePeerP2P(from);
+      contactMutated = true;
+    }
+    if (fetchedCitizenAccount && !state.contacts[from]) {
+      // Strangers NEVER auto-enter Close Friends ("close") — always "bot" (if bot) or "other" (Fix #3)
+      const defaultTier = fetchedCitizenAccount.isBot ? "bot" : "other";
+      await upsertContactFromAccount(fetchedCitizenAccount, defaultTier);
+      wasNewlyAddedContact = true;
+      contactMutated = true;
+      const cleanNick = sanitizeNick(inner.fromNick);
+      if (cleanNick && cleanNick !== `#${from}`) {
+        state.contacts[from].nick = cleanNick;
+      }
+      sendWatchList();
+    } else if (state.contacts[from]) {
+      const cleanNick = sanitizeNick(inner.fromNick);
+      if (cleanNick && cleanNick !== `#${from}`) {
+        state.contacts[from].nick = cleanNick;
+      }
+    }
+
+    // If peer encrypted using one of our retired X25519 keys, silently notify them so they refresh our new key! (R3 Medium #4)
+    if (
+      inner.usedRetiredEncPub &&
+      !state.identity?.isGuest &&
+      (state.presence.status !== "invisible" || state.contacts[from]?.tier === "close")
+    ) {
+      const lastSent = keyRotatedReplyCooldown.get(from) || 0;
+      if (Date.now() - lastSent > 60000) {
+        keyRotatedReplyCooldown.set(from, Date.now());
+        sendSealedPacket(from, {
+          kind: "key-rotated",
+          body: { ts: Date.now() },
+          ephemeral: false,
+          forceRelay: true
+        }).catch(() => {});
+      }
+    }
+  } else if (inner.senderType === "guest") {
+    // Check if this guest already lives in the recoverable archivedGuests drawer
+    const existingArchived = !state.contacts[from]
+      ? (state.archivedGuests || []).find((a) => a?.contact?.uin === from)
+      : null;
+
+    if (existingArchived) {
+      const incomingMsg =
+        inner.kind === "note" || inner.kind === "knock"
+          ? { id: inner.id, dir: "in", kind: inner.kind, text: String(body.text || ""), ts: inner.ts, via, locked: true }
+          : inner.kind === "file"
+            ? { id: inner.id, dir: "in", kind: "note", text: `[附件檔案：${String(body.name || "檔案").slice(0, 60)}]`, ts: inner.ts, via, locked: true }
+            : null;
+      if (incomingMsg) {
+        existingArchived.messages = sanitizeArchivedGuestMessages([...(existingArchived.messages || []), incomingMsg]);
+        existingArchived.archivedAt = Date.now();
+        const cleanNick = sanitizeNick(inner.fromNick);
+        if (cleanNick && cleanNick !== from) existingArchived.contact.nick = cleanNick;
+        upsertArchivedGuest(existingArchived);
+        const saved = await persistState();
+        renderRoster();
+        return saved ? "ok" : "transient_error";
+      }
+      return "ok";
+    }
+
+    if (shouldRegisterGuest && !state.contacts[from]) {
+      // Client-side burst flood protection: max 15 brand-new guests per 60s (R3 Medium #6)
+      if (!checkAndRecordNewGuestBurst()) {
+        return "permanent_reject";
+      }
+
+      const newGuestContact = {
+        uin: from,
+        nick: sanitizeNick(inner.fromNick) || from,
+        signPub: inner.fromSignPub,
+        encPub: inner.fromEncPub,
+        isBot: false,
+        isGuest: true,
+        tier: "other",
+        publicProfile: null,
+        addedAt: Date.now(),
+        unread: 0
+      };
+
+      const hasRosterSlot = archiveOverflowGuestIfFull();
+      if (!hasRosterSlot) {
+        // ALL 60 guests on roster are UNREAD — route 61st guest directly into recoverable archivedGuests drawer!
+        const firstMsg =
+          inner.kind === "note" || inner.kind === "knock"
+            ? [{ id: inner.id, dir: "in", kind: inner.kind, text: String(body.text || ""), ts: inner.ts, via, locked: true }]
+            : inner.kind === "file"
+              ? [{ id: inner.id, dir: "in", kind: "note", text: `[附件檔案：${String(body.name || "檔案").slice(0, 60)}]`, ts: inner.ts, via, locked: true }]
+              : [];
+        upsertArchivedGuest(buildArchivedGuestEntry(newGuestContact, firstMsg));
+        const now = Date.now();
+        if (now - lastGuestEvictToastAt >= 60000) {
+          lastGuestEvictToastAt = now;
+          showToast("60 位臨時訪客皆尚未閱讀，新訪客留言已安全存入「已收納訪客匣」");
+        }
+        const saved = await persistState();
+        renderRoster();
+        return saved ? "ok" : "transient_error";
+      }
+
+      removedInThisTab.delete(from);
+      state.contacts[from] = newGuestContact;
+      wasNewlyAddedContact = true;
+      contactMutated = true;
+    } else if (state.contacts[from]) {
+      const cleanNick = sanitizeNick(inner.fromNick);
+      if (cleanNick && cleanNick !== from) {
+        state.contacts[from].nick = cleanNick;
+      }
+    }
+    presenceMap.set(from, { status: "online", statusText: "臨時訪客在線", vipDirect: false });
+  }
+
+  const isViewingPeer = activePeerUin === from && currentNav === "chat";
+  let needsPersist = contactMutated;
+
+  switch (inner.kind) {
+    case "key-rotated": {
+      // Silent cryptographic key refresh packet — no chat bubble, no sound, persist updated contact pubkeys
+      renderRoster();
+      if (activePeerUin === from) renderChatHeader();
+      break;
+    }
+
+    case "note": {
+      const accepted = appendOrUpdateMessage(from, {
+        id: inner.id,
+        dir: "in",
+        kind: "note",
+        text: String(body.text || ""),
+        actions: state.contacts[from]?.isBot && Array.isArray(body.actions) ? body.actions : [],
+        ts: inner.ts,
+        via
+      });
+      if (!accepted) break;
+      if (!isViewingPeer) {
+        incrementUnread(from);
+      }
+      notifyBackgroundSignal(
+        `TCQ 加密紙條 · ${getDisplayNick(state.contacts[from])}`,
+        "收到一則新的端對端加密紙條，點開即可檢視。",
+        from
+      );
+      clearPeerTyping(from);
+      needsPersist = true;
+      renderRoster();
+      break;
+    }
+
+    case "knock": {
+      const accepted = appendOrUpdateMessage(from, {
+        id: inner.id,
+        dir: "in",
+        kind: "knock",
+        text: String(body.text || "敲了敲門"),
+        ts: inner.ts,
+        via
+      });
+      if (!accepted) break;
+      playKnockChime();
+      clearPeerTyping(from);
+      notifyBackgroundSignal(
+        `🔔 ${getDisplayNick(state.contacts[from])} 敲了你的門`,
+        "收到有聲敲門訊號，點此開啟對話視窗。",
+        from
+      );
+
+      if (isViewingPeer) {
+        triggerKnockHeaderPulse();
+      } else {
+        incrementUnread(from);
+        const peerName = getDisplayNick(state.contacts[from]);
+        showToast(`${peerName}（${getUinLabel(from)}）敲了你的門：${String(body.text || "").slice(0, 36)}`, {
+          variant: "accent",
+          actionLabel: "開啟對話",
+          onAction: () => selectPeerChat(from)
+        });
+      }
+      needsPersist = true;
+      renderRoster();
+      break;
+    }
+
+    case "typing": {
+      const active = Boolean(body.active && body.preview);
+      const existing = peerTypingMap.get(from);
+      if (existing?.timer) clearTimeout(existing.timer);
+      if (!active) {
+        peerTypingMap.delete(from);
+      } else {
+        const timer = setTimeout(() => {
+          peerTypingMap.delete(from);
+          if (activePeerUin === from) renderPeerLiveTyping();
+        }, 8000);
+        peerTypingMap.set(from, { preview: String(body.preview).slice(0, 240), active: true, timer });
+      }
+      if (activePeerUin === from) {
+        renderPeerLiveTyping();
+      }
+      break;
+    }
+
+    case "stream-chunk": {
+      const msgId = String(body.msgId || inner.id);
+      const list = state.chats[from] || [];
+      const prev = list.find((m) => m.id === msgId);
+      if (prev && (prev.dir !== "in" || prev.locked || prev.streaming !== true)) {
+        break;
+      }
+      const nextText = typeof body.fullText === "string"
+        ? body.fullText
+        : `${prev?.text || ""}${body.delta || ""}`;
+
+      appendOrUpdateMessage(from, {
+        id: msgId,
+        dir: "in",
+        kind: "note",
+        text: nextText,
+        streaming: true,
+        ts: prev?.ts || inner.ts,
+        via
+      });
+      break;
+    }
+
+    case "stream-done": {
+      const msgId = String(body.msgId || inner.id);
+      const accepted = appendOrUpdateMessage(from, {
+        id: msgId,
+        dir: "in",
+        kind: "note",
+        text: String(body.text || ""),
+        actions: state.contacts[from]?.isBot && Array.isArray(body.actions) ? body.actions : [],
+        streaming: false,
+        ts: inner.ts,
+        via
+      });
+      if (!accepted) break;
+      if (!isViewingPeer) {
+        incrementUnread(from);
+      }
+      needsPersist = true;
+      renderRoster();
+      break;
+    }
+
+    case "invite-gift": {
+      const accepted = appendOrUpdateMessage(from, {
+        id: inner.id,
+        dir: "in",
+        kind: "invite-gift",
+        inviteCode: String(body.inviteCode || ""),
+        note: String(body.note || "送你一張正式公民門牌邀請碼。"),
+        ts: inner.ts,
+        via
+      });
+      if (!accepted) break;
+      playOnlineChime();
+      if (!isViewingPeer) {
+        incrementUnread(from);
+        showToast(`收到來自 ${getDisplayNick(state.contacts[from])}（${getUinLabel(from)}）的正式公民邀請碼`, {
+          variant: "accent",
+          actionLabel: "查看",
+          onAction: () => selectPeerChat(from)
+        });
+      }
+      needsPersist = true;
+      renderRoster();
+      break;
+    }
+
+    case "presence-direct": {
+      if (
+        body.vipPass &&
+        typeof body.vipPass.sig === "string" &&
+        Number(body.vipPass.exp) > Date.now()
+      ) {
+        peerVipPasses.set(from, {
+          exp: Number(body.vipPass.exp),
+          sig: body.vipPass.sig
+        });
+      }
+      const prevOnline = isPeerOnline(from);
+      presenceMap.set(from, {
+        status: "vip-online",
+        statusText: String(body.statusText || "只對摯友亮燈"),
+        vipDirect: true
+      });
+      if (!prevOnline) {
+        playOnlineChime();
+      }
+      renderRoster();
+      if (activePeerUin === from) renderChatHeader();
+      break;
+    }
+
+    case "contact-hello": {
+      const senderNick = sanitizeNick(body.nick || inner.fromNick || "");
+      if (senderNick && senderNick !== `#${from}` && state.contacts[from]) {
+        state.contacts[from].nick = senderNick;
+      }
+      const peerLabel = getDisplayNick(state.contacts[from]);
+
+      if (wasNewlyAddedContact || !(state.chats[from] || []).some((m) => m.id === inner.id)) {
+        appendOrUpdateMessage(from, {
+          id: inner.id,
+          dir: "in",
+          kind: "note",
+          text: `${peerLabel}（${getUinLabel(from)}）已傳送聯絡人名片（已先置於「臨時 / 待確認」分層）。`,
+          ts: inner.ts,
+          via
+        });
+        if (!isViewingPeer) {
+          incrementUnread(from);
+          playOnlineChime();
+          showToast(`${peerLabel}（${getUinLabel(from)}）已將你加入聯絡人`, {
+            variant: "accent",
+            actionLabel: "開啟對話",
+            onAction: () => selectPeerChat(from)
+          });
+        }
+      }
+
+      needsPersist = true;
+      renderRoster();
+      if (activePeerUin === from) renderChatHeader();
+
+      // ONLY auto-reply contact-ack to already trusted close/work contacts when NOT invisible (Fix #3)
+      const peerTier = state.contacts[from]?.tier || "other";
+      if (
+        !state.identity?.isGuest &&
+        state.presence.status !== "invisible" &&
+        (peerTier === "close" || peerTier === "work")
+      ) {
+        sendSealedPacket(from, {
+          kind: "contact-ack",
+          body: {
+            nick: sanitizeNick(state.profile.nick) || `公民 ${state.identity.id}`,
+            statusText: state.presence.statusText || ""
+          },
+          ephemeral: false
+        }).catch(() => {});
+      }
+      break;
+    }
+
+    case "workspace-state": {
+      // Fix Audit #2: 嚴格信任閘門——未經使用者主動加入或點選信任前，一律拒收任何聯絡人送來的 workspace-state，防止路人偽造對話紀錄或擠掉真訊息！
+      const peerContact = state.contacts[from];
+      if (!peerContact || peerContact.isGuest) break;
+      if (!peerContact.trustedWorkspace) {
+        if (peerContact.tier === "work" || peerContact.tier === "bot") {
+          pendingWorkspaceOffers.set(from, {
+            workspaceName: String(body.workspaceName || getDisplayNick(peerContact)).slice(0, 32)
+          });
+          if (activePeerUin === from && currentNav === "chat") {
+            renderWorkspaceChannelBar();
+          }
+        }
+        break;
+      }
+
+      if (!state.workspaces) state.workspaces = {};
+      const prevCh = state.workspaces[from]?.activeChannel;
+      const activeChannel = String(body.activeChannel || prevCh || "general");
+      state.workspaces[from] = {
+        workspaceName: String(body.workspaceName || getDisplayNick(peerContact)).slice(0, 32),
+        role: String(body.role || "member"),
+        activeChannel,
+        channels: Array.isArray(body.channels) ? body.channels.slice(0, 40) : [],
+        members: Array.isArray(body.members) ? body.members.slice(0, 200) : []
+      };
+
+      if (Array.isArray(body.history)) {
+        if (!state.chats[from]) state.chats[from] = [];
+        const existingIds = new Set(state.chats[from].map((m) => m.id));
+        let addedAny = false;
+        for (const h of body.history.slice(-80)) {
+          const histId = `ws:${from}:${String(h?.id || "")}`;
+          if (!h?.id || existingIds.has(histId)) continue;
+          const isSelf = String(h.senderUin) === String(state.identity?.id);
+          // Skip duplicating self messages already present locally
+          if (
+            isSelf &&
+            state.chats[from].some(
+              (m) =>
+                m.dir === "out" &&
+                m.wsChannel === h.channel &&
+                m.text === h.text
+            )
+          ) {
+            continue;
+          }
+          // Fix Audit #2: 工作區回補之歷史由工作區節點簽章，絕不可設為 dir:"out" 偽裝成本人送出氣泡！
+          state.chats[from].push({
+            id: histId,
+            dir: "in",
+            kind: h.kind === "knock" ? "knock" : "note",
+            text: String(h.text || ""),
+            wsChannel: String(h.channel || activeChannel),
+            wsSenderUin: String(h.senderUin || ""),
+            wsSenderNick: isSelf ? `${h.senderNick || "本人"} [歷史同步]` : String(h.senderNick || ""),
+            pinned: Boolean(h.pinned),
+            ts: Number(h.ts || inner.ts),
+            via,
+            locked: true
+          });
+          existingIds.add(histId);
+          addedAny = true;
+        }
+        if (addedAny) {
+          // 僅針對工作區頻道訊息獨立控制容量上限（240 則），絕不擠掉使用者與該門牌原本的一對一直接私訊！
+          const directMsgs = state.chats[from].filter((m) => !m.wsChannel);
+          const wsMsgs = state.chats[from]
+            .filter((m) => Boolean(m.wsChannel))
+            .sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0))
+            .slice(-240);
+          state.chats[from] = [...directMsgs, ...wsMsgs].sort(
+            (a, b) => Number(a.ts || 0) - Number(b.ts || 0)
+          );
+        }
+      }
+
+      if (activePeerUin === from && currentNav === "chat") {
+        renderWorkspaceChannelBar();
+        renderChatTimeline();
+      }
+      needsPersist = true;
+      break;
+    }
+
+    case "workspace-msg": {
+      // Fix Audit #2 + Re-audit #1 & #2:
+      // 1. 未經使用者主動啟用信任之聯絡人，一律丟棄 workspace-msg；
+      // 2. 與 workspace-state 統一使用 `ws:${from}:${msgId}` 編號，徹底消除切換頻道回補歷史時的訊息重複；
+      // 3. 本人發言若本機已有相同 dir:"out" 紀錄則略過，但若為 `/pin` 置頂公告或同門牌第二台裝置同步，則以左側 `dir:"in"` 工作區轉發格式呈現（絕不偽造右側本人泡泡，同時讓自己置頂的公告立即顯示）。
+      const peerContact = state.contacts[from];
+      if (!peerContact || peerContact.isGuest || !peerContact.trustedWorkspace) {
+        break;
+      }
+      const ch = String(body.channel || "general");
+      const senderUin = String(body.senderUin || "");
+      const msgText = String(body.text || "");
+      const msgTs = Number(body.ts || inner.ts);
+      const isSelf = senderUin === String(state.identity?.id);
+      if (isSelf) {
+        const hasLocalOutCopy = (state.chats[from] || []).some(
+          (m) =>
+            m.dir === "out" &&
+            m.wsChannel === ch &&
+            m.text === msgText &&
+            Math.abs(Number(m.ts || 0) - msgTs) < 120000
+        );
+        if (hasLocalOutCopy) {
+          break;
+        }
+      }
+
+      const canonicalWsId = `ws:${from}:${String(body.id || inner.id)}`;
+      const accepted = appendOrUpdateMessage(from, {
+        id: canonicalWsId,
+        dir: "in",
+        kind: body.kind === "knock" ? "knock" : "note",
+        text: msgText,
+        wsChannel: ch,
+        wsSenderUin: senderUin,
+        wsSenderNick: isSelf
+          ? `${body.senderNick || "本人"} [工作區同步]`
+          : String(body.senderNick || ""),
+        pinned: Boolean(body.pinned),
+        ts: msgTs,
+        via
+      });
+      if (!accepted) break;
+
+      if (!isSelf) {
+        if (body.kind === "knock") {
+          playKnockChime();
+        }
+        if (!isViewingPeer) {
+          incrementUnread(from);
+        }
+        notifyBackgroundSignal(
+          `${state.workspaces?.[from]?.workspaceName || getDisplayNick(peerContact)} · #${ch}`,
+          `${body.senderNick || "成員"} 發佈了新訊息`,
+          from
+        );
+      }
+      if (activePeerUin === from && currentNav === "chat") {
+        renderChatTimeline();
+      }
+      needsPersist = true;
+      renderRoster();
+      break;
+    }
+
+    case "contact-ack": {
+      const senderNick = sanitizeNick(body.nick || inner.fromNick || "");
+      if (senderNick && senderNick !== `#${from}` && state.contacts[from]) {
+        state.contacts[from].nick = senderNick;
+        needsPersist = true;
+        renderRoster();
+        if (activePeerUin === from) {
+          renderChatHeader();
+          renderChatTimeline();
+        }
+      }
+      break;
+    }
+
+    case "file": {
+      // Enforce strict incoming file size cap to prevent IndexedDB bloat DoS (Fix #17)
+      const maxB64Len = Math.ceil(P2P_FILE_LIMIT * 1.4);
+      if (!body.dataB64 || typeof body.dataB64 !== "string" || body.dataB64.length > maxB64Len) {
+        return "permanent_reject";
+      }
+      const accepted = appendOrUpdateMessage(from, {
+        id: inner.id,
+        dir: "in",
+        kind: "file",
+        file: {
+          name: String(body.name || "attachment").slice(0, 120),
+          mime: String(body.mime || "application/octet-stream").slice(0, 80),
+          size: Number(body.size || 0),
+          dataB64: body.dataB64
+        },
+        ts: inner.ts,
+        via
+      });
+      if (!accepted) break;
+      if (!isViewingPeer) {
+        incrementUnread(from);
+      }
+      needsPersist = true;
+      renderRoster();
+      break;
+    }
+
+    case "webrtc-offer": {
+      await handleWebRtcOffer(from, body.sdp);
+      break;
+    }
+
+    case "webrtc-answer": {
+      await handleWebRtcAnswer(from, body.sdp);
+      break;
+    }
+
+    case "webrtc-ice": {
+      await handleWebRtcIce(from, body.candidate);
+      break;
+    }
+
+    default:
+      break;
+  }
+
+  if (
+    !state.identity?.isGuest &&
+    state.presence.status === "invisible" &&
+    state.contacts[from]?.tier === "close" &&
+    (inner.kind === "note" || inner.kind === "knock")
+  ) {
+    const lastSent = vipRefreshCooldown.get(from) || 0;
+    if (Date.now() - lastSent > 60 * 1000) {
+      vipRefreshCooldown.set(from, Date.now());
+      broadcastVipPresenceToCloseFriends(from);
+    }
+  }
+
+  if (needsPersist) {
+    const saved = await persistState();
+    if (!saved) return "transient_error";
+  }
+  return "ok";
+}
+
+function clearPeerTyping(peerUin) {
+  const entry = peerTypingMap.get(peerUin);
+  if (entry?.timer) clearTimeout(entry.timer);
+  peerTypingMap.delete(peerUin);
+  if (activePeerUin === peerUin) {
+    renderPeerLiveTyping();
+  }
+}
+
+/* ==========================================================================
+   WebRTC P2P DataChannel ("tcq-p2p") Manager
+   ========================================================================== */
+
+function ensurePeerConnection(peerUin) {
+  let entry = p2pPeers.get(peerUin);
+  if (entry?.pc && entry.pc.connectionState !== "failed" && entry.pc.connectionState !== "closed") {
+    return entry;
+  }
+
+  if (entry?.pc) {
+    try {
+      entry.pc.close();
+    } catch {
+      // Ignore
+    }
+  }
+
+  const pc = new RTCPeerConnection(STUN_CONFIG);
+  entry = { pc, dc: null, iceQueue: [] };
+  p2pPeers.set(peerUin, entry);
+
+  pc.onicecandidate = (ev) => {
+    if (ev.candidate && isTrustedForP2P(peerUin)) {
+      sendSealedPacket(peerUin, {
+        kind: "webrtc-ice",
+        body: { candidate: ev.candidate.toJSON() },
+        ephemeral: true,
+        forceRelay: true
+      }).catch(() => {});
+    }
+  };
+
+  pc.ondatachannel = (ev) => {
+    if (ev.channel.label === "tcq-p2p") {
+      attachDataChannel(peerUin, entry, ev.channel);
+    }
+  };
+
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === "failed" || pc.connectionState === "disconnected" || pc.connectionState === "closed") {
+      if (entry.dc?.readyState !== "open") {
+        renderRoster();
+        if (activePeerUin === peerUin) renderChatHeader();
+      }
+    }
+  };
+
+  return entry;
+}
+
+async function waitForDataChannelDrain(dc) {
+  if (dc.bufferedAmount <= P2P_MAX_BUFFERED) return;
+  await new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      dc.removeEventListener("bufferedamountlow", onLow);
+      clearTimeout(timer);
+      resolve();
+    };
+    const onLow = () => done();
+    dc.addEventListener("bufferedamountlow", onLow);
+    const timer = setTimeout(done, 45);
+  });
+}
+
+async function sendP2PSealedOverDataChannel(dc, seal) {
+  if (!dc || dc.readyState !== "open") {
+    throw new Error("P2P DataChannel 未開啟");
+  }
+  const singleFrame = JSON.stringify({ type: "p2p-sealed", seal });
+  if (singleFrame.length <= P2P_CHUNK_CHARS) {
+    dc.send(singleFrame);
+    return;
+  }
+
+  const sealJson = JSON.stringify(seal);
+  const total = Math.ceil(sealJson.length / P2P_CHUNK_CHARS);
+  const xferId = randomId(8);
+  for (let idx = 0; idx < total; idx++) {
+    if (dc.readyState !== "open") {
+      throw new Error("P2P 直連於傳檔途中中斷");
+    }
+    while (dc.bufferedAmount > P2P_MAX_BUFFERED && dc.readyState === "open") {
+      await waitForDataChannelDrain(dc);
+    }
+    const chunk = sealJson.slice(idx * P2P_CHUNK_CHARS, (idx + 1) * P2P_CHUNK_CHARS);
+    dc.send(JSON.stringify({ type: "p2p-chunk", xferId, idx, total, chunk }));
+  }
+}
+
+function attachDataChannel(peerUin, entry, dc) {
+  entry.dc = dc;
+  entry.rxTransfers = new Map();
+  try {
+    dc.bufferedAmountLowThreshold = 128 * 1024;
+  } catch {
+    // Ignore on browsers that do not support bufferedAmountLowThreshold
+  }
+  dc.onopen = () => {
+    renderRoster();
+    if (activePeerUin === peerUin) renderChatHeader();
+  };
+  dc.onclose = () => {
+    entry.rxTransfers?.clear();
+    renderRoster();
+    if (activePeerUin === peerUin) renderChatHeader();
+  };
+  dc.onerror = () => {
+    renderRoster();
+    if (activePeerUin === peerUin) renderChatHeader();
+  };
+  dc.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg?.type === "p2p-sealed" && msg.seal) {
+        handleIncomingSeal(msg.seal, "p2p", peerUin);
+        return;
+      }
+      if (msg?.type === "p2p-chunk") {
+        const xferId = String(msg.xferId || "");
+        const total = Number(msg.total || 0);
+        const idx = Number(msg.idx ?? -1);
+        const chunk = msg.chunk;
+        const maxChunks = Math.ceil((P2P_FILE_LIMIT * 2) / P2P_CHUNK_CHARS) + 12;
+        if (
+          !xferId ||
+          !Number.isInteger(total) ||
+          total < 1 ||
+          total > maxChunks ||
+          !Number.isInteger(idx) ||
+          idx < 0 ||
+          idx >= total ||
+          typeof chunk !== "string" ||
+          chunk.length > P2P_CHUNK_CHARS + 1024
+        ) {
+          return;
+        }
+
+        const now = Date.now();
+        for (const [k, v] of entry.rxTransfers.entries()) {
+          if (now - v.startedAt > 90000) entry.rxTransfers.delete(k);
+        }
+
+        let xfer = entry.rxTransfers.get(xferId);
+        if (!xfer) {
+          if (entry.rxTransfers.size >= 3) {
+            const oldestKey = entry.rxTransfers.keys().next().value;
+            entry.rxTransfers.delete(oldestKey);
+          }
+          xfer = {
+            total,
+            received: 0,
+            charCount: 0,
+            parts: new Array(total),
+            startedAt: now
+          };
+          entry.rxTransfers.set(xferId, xfer);
+        }
+
+        if (xfer.total !== total) {
+          entry.rxTransfers.delete(xferId);
+          return;
+        }
+
+        if (xfer.parts[idx] === undefined) {
+          xfer.parts[idx] = chunk;
+          xfer.received += 1;
+          xfer.charCount += chunk.length;
+        }
+
+        if (xfer.charCount > Math.ceil(P2P_FILE_LIMIT * 2)) {
+          entry.rxTransfers.delete(xferId);
+          return;
+        }
+
+        if (xfer.received === xfer.total) {
+          entry.rxTransfers.delete(xferId);
+          const fullSeal = JSON.parse(xfer.parts.join(""));
+          if (fullSeal && typeof fullSeal === "object") {
+            handleIncomingSeal(fullSeal, "p2p", peerUin);
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed frames
+    }
+  };
+}
+
+async function maybeInitiateP2P(peerUin) {
+  if (typeof RTCPeerConnection === "undefined") return;
+  if (!isTrustedForP2P(peerUin)) return;
+
+  const existing = p2pPeers.get(peerUin);
+  if (existing?.dc?.readyState === "open" || existing?.pc?.signalingState === "have-local-offer") {
+    return;
+  }
+
+  try {
+    const entry = ensurePeerConnection(peerUin);
+    const dc = entry.pc.createDataChannel("tcq-p2p", { ordered: true });
+    attachDataChannel(peerUin, entry, dc);
+
+    const offer = await entry.pc.createOffer();
+    await entry.pc.setLocalDescription(offer);
+
+    await sendSealedPacket(peerUin, {
+      kind: "webrtc-offer",
+      body: { sdp: entry.pc.localDescription.toJSON() },
+      ephemeral: true,
+      forceRelay: true
+    });
+  } catch {
+    // Seamless fallback to sealed relay
+  }
+}
+
+async function handleWebRtcOffer(peerUin, sdp) {
+  if (typeof RTCPeerConnection === "undefined" || !sdp) return;
+  if (!isTrustedForP2P(peerUin)) return;
+  try {
+    const entry = ensurePeerConnection(peerUin);
+    await entry.pc.setRemoteDescription(new RTCSessionDescription(sdp));
+
+    for (const cand of entry.iceQueue) {
+      await entry.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+    }
+    entry.iceQueue = [];
+
+    const answer = await entry.pc.createAnswer();
+    await entry.pc.setLocalDescription(answer);
+
+    await sendSealedPacket(peerUin, {
+      kind: "webrtc-answer",
+      body: { sdp: entry.pc.localDescription.toJSON() },
+      ephemeral: true,
+      forceRelay: true
+    });
+  } catch {
+    // Fallback to sealed relay
+  }
+}
+
+async function handleWebRtcAnswer(peerUin, sdp) {
+  if (!isTrustedForP2P(peerUin)) return;
+  const entry = p2pPeers.get(peerUin);
+  if (!entry?.pc || !sdp) return;
+  try {
+    await entry.pc.setRemoteDescription(new RTCSessionDescription(sdp));
+    for (const cand of entry.iceQueue) {
+      await entry.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+    }
+    entry.iceQueue = [];
+  } catch {
+    // Ignore
+  }
+}
+
+async function handleWebRtcIce(peerUin, candidate) {
+  if (!candidate || !isTrustedForP2P(peerUin)) return;
+  const entry = p2pPeers.get(peerUin);
+  if (!entry?.pc) return;
+  if (!entry.pc.remoteDescription) {
+    entry.iceQueue.push(candidate);
+    return;
+  }
+  await entry.pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+}
+
+function closePeerP2P(peerUin) {
+  const entry = p2pPeers.get(peerUin);
+  if (!entry) return;
+  try {
+    entry.dc?.close();
+    entry.pc?.close();
+  } catch {
+    // Ignore
+  }
+  p2pPeers.delete(peerUin);
+}
+
+function closeAllP2P() {
+  for (const entry of p2pPeers.values()) {
+    try {
+      entry.dc?.close();
+      entry.pc?.close();
+    } catch {
+      // Ignore
+    }
+  }
+  p2pPeers.clear();
+}
+
+/* ==========================================================================
+   WebSocket Protocol (/ws)
+   ========================================================================== */
+
+function connectWebSocket() {
+  if (!state.identity) return;
+  clearTimeout(wsReconnectTimer);
+  wsIntentionalClose = false;
+
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const url = `${proto}//${window.location.host}/ws`;
+
+  updateWsIndicator(false, false);
+  const sock = new WebSocket(url);
+  ws = sock;
+
+  sock.onopen = () => {
+    if (ws !== sock) return;
+    wsReconnectAttempt = 0;
+    updateWsIndicator(true, false);
+  };
+
+  sock.onmessage = async (event) => {
+    if (ws !== sock) return;
+    let msg;
+    try {
+      msg = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+
+    switch (msg.type) {
+      case "challenge": {
+        try {
+          await handleWsChallenge(msg.nonce, sock);
+        } catch (err) {
+          showToast(`連線簽章失敗：${err?.message || "金鑰異常"}`, { variant: "error" });
+        }
+        break;
+      }
+
+      case "auth-ok":
+      case "watch-sync": {
+        if (msg.type === "auth-ok") {
+          updateWsIndicator(true, true);
+          startWsKeepalive();
+        }
+
+        const watched = msg.watchedPresence || {};
+        for (const [uin, info] of Object.entries(watched)) {
+          const prev = presenceMap.get(uin);
+          if (!prev?.vipDirect) {
+            presenceMap.set(uin, {
+              status: info.status || "offline",
+              statusText: info.statusText || "",
+              vipDirect: false
+            });
+          }
+        }
+        hasReceivedInitialPresence = true;
+        renderRoster();
+        if (activePeerUin) renderChatHeader();
+
+        if (msg.type === "auth-ok") {
+          flushPendingContactHellos();
+          if (shouldBroadcastKeyRotated) {
+            shouldBroadcastKeyRotated = false;
+            broadcastKeyRotatedToContacts();
+          }
+          // If citizen is invisible, privately light up for online Close Friends
+          if (!state.identity.isGuest && state.presence.status === "invisible") {
+            broadcastVipPresenceToCloseFriends();
+          }
+        }
+        break;
+      }
+
+      case "sealed": {
+        let outcome = "ok";
+        if (msg.seal) {
+          outcome = await handleIncomingSeal(msg.seal, "relay", null, msg.queuedAt || null);
+        }
+        const mboxId = Number(msg.mailboxId);
+        // Only send mailbox-ack when NOT a transient network/storage error (Medium #6)
+        if (
+          outcome !== "transient_error" &&
+          Number.isInteger(mboxId) &&
+          mboxId > 0 &&
+          ws === sock &&
+          sock.readyState === WebSocket.OPEN
+        ) {
+          sock.send(JSON.stringify({ type: "mailbox-ack", ids: [mboxId] }));
+        }
+        break;
+      }
+
+      case "presence-update": {
+        const uin = String(msg.uin || "");
+        if (!uin) break;
+        const wasOnline = isPeerOnline(uin);
+        const nextStatus = msg.status || "offline";
+        const nextOnline = ONLINE_STATUSES.has(nextStatus);
+
+        presenceMap.set(uin, {
+          status: nextStatus,
+          statusText: msg.statusText || "",
+          vipDirect: false
+        });
+
+        if (hasReceivedInitialPresence && !wasOnline && nextOnline && state.contacts[uin]) {
+          playOnlineChime();
+          // If we are invisible and this Close Friend just came online, send VIP direct lamp
+          if (!state.identity.isGuest && state.presence.status === "invisible" && state.contacts[uin].tier === "close") {
+            broadcastVipPresenceToCloseFriends(uin);
+          }
+        }
+
+        renderRoster();
+        if (activePeerUin === uin) {
+          renderChatHeader();
+          if (nextOnline && isTrustedForP2P(uin) && state.identity.id < uin) {
+            maybeInitiateP2P(uin);
+          }
+        }
+        break;
+      }
+
+      case "relay-ack": {
+        const reqId = String(msg.reqId || "");
+        const pending = pendingRelayReqs.get(reqId);
+        if (pending) {
+          pendingRelayReqs.delete(reqId);
+          appendOrUpdateMessage(pending.peerUin, {
+            id: pending.msgId,
+            delivery: msg.delivered || "live",
+            _allowLocalAckUpdate: true
+          });
+          persistState();
+        }
+        break;
+      }
+
+      case "pong":
+        break;
+
+      case "error": {
+        if (msg.error) {
+          if (msg.error.includes("臨時訪客") && (msg.error.includes("上限") || msg.error.includes("湧入"))) {
+            // Defer to single actionable 4029 close toast so we don't pop duplicate red toasts
+            lastWsRateLimitMsg = msg.error;
+          } else {
+            showToast(msg.error, { variant: "error" });
+          }
+        }
+        break;
+      }
+
+      default:
+        break;
+    }
+  };
+
+  sock.onclose = (event) => {
+    if (ws !== sock) return;
+    ws = null;
+    stopWsKeepalive();
+    updateWsIndicator(false, false);
+
+    // Stop infinite reconnect loop on permanent auth rejection OR 4029 guest rate-limit codes (Fix #18 & R4 Medium #3)
+    const code = Number(event?.code || 0);
+    if (code === 4029) {
+      dom.wsLamp.setAttribute("data-status", "away");
+      dom.wsLabel.textContent = "點此重試";
+      if (dom.wsPill) dom.wsPill.style.cursor = "pointer";
+      const rateMsg =
+        lastWsRateLimitMsg || "目前連線人數較多觸發頻率保護，已暫停自動重連。";
+      lastWsRateLimitMsg = "";
+      showToast(rateMsg, {
+        variant: "error",
+        actionLabel: "手動重試",
+        onAction: () => {
+          wsReconnectAttempt = 0;
+          connectWebSocket();
+        },
+        duration: 0
+      });
+      return;
+    }
+
+    if (code === 4001 || code === 4002 || code === 4004) {
+      dom.wsLamp.setAttribute("data-status", "dnd");
+      dom.wsLabel.textContent = "驗證失敗";
+      const reasonMsg =
+        code === 4004
+          ? "伺服器查無此門牌號碼，已停止自動重連。請重新入籍或匯入正確的救援包。"
+          : code === 4001
+            ? "連線金鑰簽章驗證失敗，已停止自動重連。"
+            : "門牌身分參數無效，已停止自動重連。";
+      showToast(reasonMsg, { variant: "error", duration: 7000 });
+      return;
+    }
+
+    if (!wsIntentionalClose && state.identity) {
+      const delay = Math.min(10000, 1200 * Math.pow(1.5, wsReconnectAttempt));
+      wsReconnectAttempt += 1;
+      wsReconnectTimer = setTimeout(connectWebSocket, delay);
+    }
+  };
+
+  sock.onerror = () => {
+    if (ws !== sock) return;
+    // onclose will trigger reconnect
+  };
+}
+
+async function handleWsChallenge(nonce, targetSock = ws) {
+  if (!targetSock || targetSock !== ws || targetSock.readyState !== WebSocket.OPEN || !state.identity) return;
+
+  const signingKey = getSigningKey(state.identity);
+  if (state.identity.isGuest) {
+    const sig = await signText(
+      `ws-auth:guest:${state.identity.id}:${nonce}`,
+      signingKey
+    );
+    ws.send(
+      JSON.stringify({
+        type: "auth",
+        mode: "guest",
+        id: state.identity.id,
+        signPub: state.identity.signPub,
+        encPub: state.identity.encPub,
+        targetUin: state.identity.targetUin,
+        sig
+      })
+    );
+  } else {
+    const sig = await signText(
+      `ws-auth:citizen:${state.identity.id}:${nonce}`,
+      signingKey
+    );
+    const watch = Object.values(state.contacts)
+      .filter((c) => !c.isGuest)
+      .map((c) => c.uin);
+
+    ws.send(
+      JSON.stringify({
+        type: "auth",
+        mode: "citizen",
+        id: state.identity.id,
+        sig,
+        status: state.presence.status || "online",
+        statusText: state.presence.statusText || "",
+        plazaVisible: Boolean(state.presence.plazaVisible && state.presence.status === "chat"),
+        plazaNick: state.presence.plazaNick || state.profile.nick || "",
+        plazaTags: state.presence.plazaTags || [],
+        watch
+      })
+    );
+  }
+}
+
+function sendPresenceUpdate() {
+  if (!ws || ws.readyState !== WebSocket.OPEN || !wsAuthed || state.identity?.isGuest) return;
+  ws.send(
+    JSON.stringify({
+      type: "presence",
+      status: state.presence.status || "online",
+      statusText: state.presence.statusText || "",
+      plazaVisible: Boolean(state.presence.plazaVisible && state.presence.status === "chat"),
+      plazaNick: state.presence.plazaNick || state.profile.nick || "",
+      plazaTags: state.presence.plazaTags || []
+    })
+  );
+  updateWsIndicator(true, true);
+  if (state.presence.status === "invisible") {
+    closeAllP2P();
+    broadcastVipPresenceToCloseFriends();
+  }
+}
+
+function sendWatchList() {
+  if (!ws || ws.readyState !== WebSocket.OPEN || !wsAuthed || state.identity?.isGuest) return;
+  const uins = Object.values(state.contacts)
+    .filter((c) => !c.isGuest)
+    .map((c) => c.uin);
+  ws.send(JSON.stringify({ type: "watch", uins }));
+}
+
+function startWsKeepalive() {
+  stopWsKeepalive();
+  wsPingTimer = setInterval(() => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      // Exact literal string so Durable Object setWebSocketAutoResponse replies without waking from hibernation
+      ws.send('{"type":"ping"}');
+    }
+  }, 25000);
+}
+
+function stopWsKeepalive() {
+  if (wsPingTimer) {
+    clearInterval(wsPingTimer);
+    wsPingTimer = null;
+  }
+}
+
+function disconnectWebSocket() {
+  wsIntentionalClose = true;
+  clearTimeout(wsReconnectTimer);
+  stopWsKeepalive();
+  if (ws) {
+    const old = ws;
+    ws = null;
+    old.onopen = null;
+    old.onmessage = null;
+    old.onclose = null;
+    old.onerror = null;
+    try {
+      old.close();
+    } catch {
+      // Ignore
+    }
+  }
+  wsConnected = false;
+  wsAuthed = false;
+  hasReceivedInitialPresence = false;
+}
+
+/* ==========================================================================
+   Discovery Plaza Tab (Isolated from Private Roster)
+   ========================================================================== */
+
+async function refreshPlazaView() {
+  dom.plazaCitizenControls.classList.toggle("hidden", Boolean(state.identity?.isGuest));
+
+  try {
+    const res = await apiFetch("/api/plaza");
+    plazaCache = { bots: res.bots || [], seekers: res.seekers || [] };
+    renderPlazaDirectory();
+  } catch (err) {
+    dom.plazaBotsGrid.innerHTML = `<div class="inline-feedback error">${escapeHtml(err.message || "無法讀取開拓廣場。")}</div>`;
+  }
+}
+
+function renderPlazaDirectory() {
+  const { bots, seekers } = plazaCache;
+  dom.plazaBotsCount.textContent = String(bots.length);
+  dom.plazaSeekersCount.textContent = String(seekers.length);
+
+  // Section 1: Public AI Nodes & Storefronts
+  dom.plazaBotsGrid.innerHTML = "";
+  if (bots.length === 0) {
+    dom.plazaBotsGrid.innerHTML = `<div class="inline-feedback">目前尚無公開掛牌的 AI 節點或服務門牌。</div>`;
+  } else {
+    for (const bot of bots) {
+      const card = document.createElement("article");
+      card.className = "directory-item";
+
+      const nick = bot.publicProfile?.nick || `#${bot.uin}`;
+      const bio = bot.publicProfile?.bio || "公開端對端加密服務節點";
+      const tags = Array.isArray(bot.publicProfile?.tags) ? bot.publicProfile.tags : [];
+      const status = bot.status || "offline";
+      const shareUrl = `${window.location.origin}/${bot.uin}`;
+
+      card.innerHTML = `
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <div class="directory-top">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <span class="lamp" data-status="${escapeHtml(status)}"></span>
+              <strong>${escapeHtml(nick)}</strong>
+              <span class="uin-code">#${escapeHtml(bot.uin)}</span>
+            </div>
+            <span class="tag-chip">${bot.isBot ? "AI 節點" : "公開門牌"}</span>
+          </div>
+          <p class="directory-bio">${escapeHtml(bio)}</p>
+          ${tags.length ? `<div class="directory-tags">${tags.map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`).join("")}</div>` : ""}
+        </div>
+        <div class="directory-actions">
+          <button type="button" class="btn btn-sm btn-primary" data-act="chat">加入 AI 夥伴並對話</button>
+          <button type="button" class="btn btn-sm" data-act="copy">複製直連網址</button>
+        </div>
+      `;
+
+      card.querySelector('[data-act="chat"]').addEventListener("click", async () => {
+        await upsertContactFromAccount(bot, bot.isBot ? "bot" : "other");
+        await persistState();
+        sendWatchList();
+        renderRoster();
+        selectPeerChat(bot.uin);
+      });
+
+      card.querySelector('[data-act="copy"]').addEventListener("click", () => {
+        copyToClipboard(shareUrl, `已複製直連網址 ${shareUrl}`);
+      });
+
+      dom.plazaBotsGrid.appendChild(card);
+    }
+  }
+
+  // Section 2: Active Free-for-Chat Seekers Radar
+  dom.plazaSeekersGrid.innerHTML = "";
+  const visibleSeekers = seekers.filter((s) => s.uin !== state.identity?.id);
+  dom.plazaSeekersCount.textContent = String(visibleSeekers.length);
+
+  if (visibleSeekers.length === 0) {
+    dom.plazaSeekersGrid.innerHTML = `<div class="inline-feedback">目前沒有其他開啟「想聊天」天線的線上公民。你可以點擊上方按鈕開啟自己的天線。</div>`;
+  } else {
+    for (const seeker of visibleSeekers) {
+      const card = document.createElement("article");
+      card.className = "directory-item";
+      const nick = seeker.nick || `#${seeker.uin}`;
+      const tags = Array.isArray(seeker.tags) ? seeker.tags : [];
+
+      card.innerHTML = `
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <div class="directory-top">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="lamp" data-status="chat"></span>
+              <strong>${escapeHtml(nick)}</strong>
+              <span class="uin-code">#${escapeHtml(seeker.uin)}</span>
+            </div>
+            <span class="tag-chip accent">想聊天</span>
+          </div>
+          <p class="directory-bio">${escapeHtml(seeker.statusText || "天線開啟中，歡迎敲門聊聊。")}</p>
+          ${tags.length ? `<div class="directory-tags">${tags.map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`).join("")}</div>` : ""}
+        </div>
+        <div class="directory-actions">
+          <button type="button" class="btn btn-sm btn-knock" data-act="knock">友善敲門</button>
+          <button type="button" class="btn btn-sm" data-act="open">直接開啟對話</button>
+        </div>
+      `;
+
+      const ensureSeekerContact = async () => {
+        await upsertContactFromAccount(
+          {
+            uin: seeker.uin,
+            signPub: seeker.signPub,
+            encPub: seeker.encPub,
+            isBot: false,
+            publicProfile: { nick: seeker.nick || `#${seeker.uin}` },
+            status: "chat",
+            statusText: seeker.statusText || ""
+          },
+          "other"
+        );
+        await persistState();
+        sendWatchList();
+        renderRoster();
+        selectPeerChat(seeker.uin);
+      };
+
+      card.querySelector('[data-act="knock"]').addEventListener("click", async () => {
+        await ensureSeekerContact();
+        await sendChatMessage("你好，在開拓廣場看到你的想聊天天線，方便打聲招呼嗎？", "knock");
+      });
+
+      card.querySelector('[data-act="open"]').addEventListener("click", async () => {
+        await ensureSeekerContact();
+      });
+
+      dom.plazaSeekersGrid.appendChild(card);
+    }
+  }
+}
+
+async function handlePublishProfile(clear = false) {
+  if (!state.identity || state.identity.isGuest) return;
+  showFeedback(dom.profileFeedback, "");
+
+  let publicProfile = null;
+  if (!clear) {
+    const nick = dom.profileNickInput.value.trim();
+    const bio = dom.profileBioInput.value.trim();
+    const tags = parseTags(dom.profileTagsInput.value);
+    if (!nick) {
+      showFeedback(dom.profileFeedback, "請填寫公開掛牌名稱。", "error");
+      return;
+    }
+    publicProfile = { nick, bio, tags };
+  }
+
+  try {
+    const ts = Date.now();
+    const isBotFlag = state.profile.isBot ? 1 : 0;
+    const sigPayload = `profile:${state.identity.id}:${ts}:${isBotFlag}:${JSON.stringify(publicProfile)}`;
+    const sig = await signText(sigPayload, getSigningKey(state.identity));
+
+    await apiFetch("/api/profile", {
+      method: "POST",
+      body: {
+        uin: state.identity.id,
+        ts,
+        isBot: Boolean(state.profile.isBot),
+        publicProfile,
+        sig
+      }
+    });
+
+    state.profile.publicProfile = publicProfile;
+    if (clear) {
+      dom.profileNickInput.value = "";
+      dom.profileBioInput.value = "";
+      dom.profileTagsInput.value = "";
+    }
+    await persistState();
+    showFeedback(dom.profileFeedback, clear ? "已下架公開掛牌。" : "公開掛牌已透過 Ed25519 簽章更新。", "success");
+    refreshPlazaView();
+  } catch (err) {
+    showFeedback(dom.profileFeedback, err.message || "更新公開掛牌失敗。", "error");
+  }
+}
+
+/* ==========================================================================
+   Drawers: Rescue Vault, Invite Wallet, Post-Register, Guest Upgrade, Gift Invite
+   ========================================================================== */
+
+async function sendEncryptedVaultToEmail(encryptedObj, rawEmail) {
+  const email = String(rawEmail || "").trim();
+  if (!email) return { skipped: true };
+  if (!state.identity || state.identity.isGuest) {
+    throw new Error("僅正式門牌可使用加密救援包寄送功能");
+  }
+  const canonicalJson = JSON.stringify({
+    format: encryptedObj.format,
+    kdf: encryptedObj.kdf,
+    iterations: Number(encryptedObj.iterations),
+    salt: String(encryptedObj.salt),
+    iv: String(encryptedObj.iv),
+    ct: String(encryptedObj.ct)
+  });
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonicalJson));
+  const vaultHash = toBase64Url(new Uint8Array(digest));
+  const ts = Date.now();
+  // Fix Audit #7: 將正規化小寫收件信箱納入簽章綁定
+  const sig = await signText(
+    `email-vault:${state.identity.id}:${email.toLowerCase()}:${ts}:${vaultHash}`,
+    getSigningKey(state.identity)
+  );
+  const res = await fetch("/api/email-vault", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      uin: state.identity.id,
+      email,
+      encryptedVault: JSON.parse(canonicalJson),
+      ts,
+      sig
+    })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) {
+    const err = new Error(data.error || `寄送失敗 (HTTP ${res.status})`);
+    err.unconfigured = Boolean(data.unconfigured || res.status === 503);
+    throw err;
+  }
+  return { ok: true, provider: data.provider };
+}
+
+function buildWebPushNotificationSection(parentEl) {
+  if (!state.identity || state.identity.isGuest) return;
+
+  const sec = document.createElement("section");
+  sec.className = "drawer-section";
+  const hasPushSupport =
+    "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+  const isIosDevice = /iPad|iPhone|iPod/.test(navigator.userAgent);
+  const isStandalone =
+    window.matchMedia?.("(display-mode: standalone)")?.matches || Boolean(navigator.standalone);
+
+  if (!hasPushSupport) {
+    sec.innerHTML = `
+      <h4>手機／桌面背景空訊號推播通知</h4>
+      <div class="inline-feedback">
+        ${
+          isIosDevice && !isStandalone
+            ? "iPhone / iPad 請先點 Safari 底部分享按鈕選「加入主畫面」，再從桌面上的 TCQ 圖示開啟，即可啟用背景推播通知。"
+            : "此瀏覽器環境不支援標準 Web Push 背景推播（建議使用 Chrome / Edge / Firefox / macOS Safari 或安裝桌面版）。"
+        }
+      </div>
+    `;
+    parentEl.appendChild(sec);
+    return;
+  }
+
+  sec.innerHTML = `
+    <h4>手機／桌面背景空訊號推播通知</h4>
+    <p class="field-hint">開啟後，當你關閉網頁或切到背景收到正式門牌離線留言時，伺服器僅發送 <strong>Content-Length: 0 零明文空訊號</strong> 喚醒裝置，絕不向 Apple / Google 推播閘道洩漏寄件人號碼或對話內容。</p>
+    <div class="kv-line"><span class="kv-key">此裝置狀態</span><span class="kv-val" data-role="push-state">檢查中...</span></div>
+    <label class="field-hint" style="display:flex;align-items:flex-start;gap:6px;cursor:pointer;margin-top:6px;">
+      <input type="checkbox" data-role="chk-guest-wake" style="margin-top:3px;">
+      <span>允許免註冊臨時訪客敲門時也發送推播提醒（預設關閉；開啟時每 10 分鐘最多提醒 1 次，註：訪客於你離線時不會留下離線訊息）</span>
+    </label>
+    <div class="inline-feedback hidden" data-role="push-fb"></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;">
+      <button type="button" class="btn btn-primary btn-sm" data-role="btn-push-enable">開啟此裝置背景推播</button>
+      <button type="button" class="btn btn-sm hidden" data-role="btn-push-test">發送測試推播</button>
+      <button type="button" class="btn btn-sm btn-ghost hidden" data-role="btn-push-disable">關閉推播</button>
+    </div>
+  `;
+
+  const stateEl = sec.querySelector('[data-role="push-state"]');
+  const guestWakeChk = sec.querySelector('[data-role="chk-guest-wake"]');
+  const fbEl = sec.querySelector('[data-role="push-fb"]');
+  const btnEnable = sec.querySelector('[data-role="btn-push-enable"]');
+  const btnTest = sec.querySelector('[data-role="btn-push-test"]');
+  const btnDisable = sec.querySelector('[data-role="btn-push-disable"]');
+
+  let cachedVapidPub = serverInfo?.vapidPublicKey || "";
+
+  const submitSubscription = async (sub, allowGuest) => {
+    const flag = allowGuest ? 1 : 0;
+    const ts = Date.now();
+    const sig = await signText(
+      `push-sub:${state.identity.id}:${sub.endpoint}:${flag}:${ts}`,
+      getSigningKey(state.identity)
+    );
+    await apiFetch("/api/push/subscribe", {
+      method: "POST",
+      body: {
+        uin: state.identity.id,
+        endpoint: sub.endpoint,
+        allowGuestWake: Boolean(allowGuest),
+        ts,
+        sig
+      }
+    });
+  };
+
+  const refreshStatus = async () => {
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      const endpoint = sub?.endpoint || "";
+      const ts = Date.now();
+      const sig = await signText(`push-status:${state.identity.id}:${ts}`, getSigningKey(state.identity));
+      const res = await apiFetch("/api/push/status", {
+        method: "POST",
+        body: { uin: state.identity.id, endpoint, ts, sig }
+      });
+      if (res.vapidPublicKey) cachedVapidPub = res.vapidPublicKey;
+      const activeHere = Boolean(sub && res.subscribedCurrent);
+      if (guestWakeChk && activeHere) {
+        guestWakeChk.checked = Boolean(res.allowGuestWake);
+      }
+      stateEl.textContent = activeHere
+        ? `已啟用（此門牌共綁定 ${res.subscriptionCount} 台裝置）`
+        : res.subscriptionCount > 0
+          ? `此裝置未開啟（其他 ${res.subscriptionCount} 台裝置已啟用）`
+          : "尚未開啟";
+      btnEnable.classList.toggle("hidden", activeHere);
+      btnTest.classList.toggle("hidden", !activeHere);
+      btnDisable.classList.toggle("hidden", !activeHere);
+    } catch {
+      stateEl.textContent = "無法查詢狀態";
+    }
+  };
+
+  guestWakeChk?.addEventListener("change", async () => {
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      if (!sub) return;
+      await submitSubscription(sub, guestWakeChk.checked);
+      showToast(
+        guestWakeChk.checked ? "已開啟臨時訪客敲門背景提醒" : "已關閉臨時訪客背景提醒（僅正式門牌留言推播）",
+        { variant: "success" }
+      );
+    } catch (err) {
+      showFeedback(fbEl, err.message || "更新訪客提醒設定失敗。", "error");
+    }
+  });
+
+  btnEnable.addEventListener("click", async () => {
+    btnEnable.disabled = true;
+    showFeedback(fbEl, "");
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") {
+        throw new Error("瀏覽器通知權限未允許，請在瀏覽器網址列或系統設定開啟通知權限。");
+      }
+      if (!cachedVapidPub) {
+        const info = await apiFetch("/api/info");
+        cachedVapidPub = info.vapidPublicKey || "";
+      }
+      if (!cachedVapidPub) {
+        throw new Error("伺服器尚未提供 VAPID 推播公鑰。");
+      }
+      const reg = await navigator.serviceWorker.ready;
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) {
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: fromBase64Url(cachedVapidPub)
+        });
+      }
+      await submitSubscription(sub, Boolean(guestWakeChk?.checked));
+      showFeedback(fbEl, "已成功開啟此裝置的零明文空訊號背景推播！", "success");
+      showToast("背景空訊號推播已開啟", { variant: "success" });
+      await refreshStatus();
+    } catch (err) {
+      showFeedback(fbEl, err.message || "開啟背景推播失敗。", "error");
+    } finally {
+      btnEnable.disabled = false;
+    }
+  });
+
+  btnTest.addEventListener("click", async () => {
+    btnTest.disabled = true;
+    showFeedback(fbEl, "");
+    try {
+      const ts = Date.now();
+      const sig = await signText(`push-test:${state.identity.id}:${ts}`, getSigningKey(state.identity));
+      const res = await apiFetch("/api/push/test", {
+        method: "POST",
+        body: { uin: state.identity.id, ts, sig }
+      });
+      showFeedback(
+        fbEl,
+        `已向 ${res.sent} 台訂閱裝置發送空訊號測試推播（註：若目前視窗正處於前景聚焦狀態，Service Worker 會自動靜音避免打擾；切換至背景或鎖定螢幕即可檢視通知橫幅）。`,
+        "success"
+      );
+    } catch (err) {
+      showFeedback(fbEl, err.message || "發送測試推播失敗。", "error");
+    } finally {
+      btnTest.disabled = false;
+    }
+  });
+
+  btnDisable.addEventListener("click", async () => {
+    btnDisable.disabled = true;
+    showFeedback(fbEl, "");
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      const endpoint = sub?.endpoint || "";
+      const ts = Date.now();
+      const sig = await signText(
+        `push-unsub:${state.identity.id}:${endpoint || "ALL"}:${ts}`,
+        getSigningKey(state.identity)
+      );
+      await apiFetch("/api/push/unsubscribe", {
+        method: "POST",
+        body: { uin: state.identity.id, endpoint, ts, sig }
+      });
+      if (sub) {
+        await sub.unsubscribe().catch(() => {});
+      }
+      showFeedback(fbEl, "已關閉此裝置的背景推播訂閱。", "success");
+      await refreshStatus();
+    } catch (err) {
+      showFeedback(fbEl, err.message || "關閉推播失敗。", "error");
+    } finally {
+      btnDisable.disabled = false;
+    }
+  });
+
+  parentEl.appendChild(sec);
+  refreshStatus();
+}
+
+function downloadRescueVaultFile(encryptedObj, filename = null) {
+  const blob = new Blob([JSON.stringify(encryptedObj, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename || `tcq-${state.identity?.id || "vault"}.tcqkey`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function buildLegacyInstantLockBox(parentEl, onLocked = null) {
+  const lockWrap = document.createElement("div");
+  lockWrap.style.marginTop = "10px";
+  lockWrap.innerHTML = `
+    <div data-role="lock-step1">
+      <button type="button" class="btn btn-sm" data-role="arm-lock">我先前已下載過救援包，立即鎖定本機私鑰</button>
+    </div>
+    <div class="inline-feedback hidden" data-role="lock-step2" style="margin-top:8px;">
+      <div style="margin-bottom:8px;">確定先前已妥善保存 .tcqkey 救援包？鎖定後此瀏覽器將無法再匯出舊私鑰（未來仍可透過線上換發新金鑰重新備份）。</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="btn btn-primary btn-sm" data-role="confirm-lock">確認立即鎖定私鑰</button>
+        <button type="button" class="btn btn-sm" data-role="cancel-lock">取消</button>
+      </div>
+    </div>
+  `;
+  const s1 = lockWrap.querySelector('[data-role="lock-step1"]');
+  const s2 = lockWrap.querySelector('[data-role="lock-step2"]');
+  const confirmBtn = lockWrap.querySelector('[data-role="confirm-lock"]');
+
+  lockWrap.querySelector('[data-role="arm-lock"]').addEventListener("click", () => {
+    s1.classList.add("hidden");
+    s2.classList.remove("hidden");
+  });
+  lockWrap.querySelector('[data-role="cancel-lock"]').addEventListener("click", () => {
+    s2.classList.add("hidden");
+    s1.classList.remove("hidden");
+  });
+  confirmBtn.addEventListener("click", async () => {
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = "正在鎖定私鑰...";
+    try {
+      await upgradeIdentityToNonExtractable(state.identity);
+      ephemeralBackupJwks = null;
+      await persistState({ mergeDisk: false });
+      showToast("本機私鑰已鎖定為不可匯出 CryptoKey 防竊狀態", { variant: "success" });
+      if (typeof onLocked === "function") {
+        onLocked();
+      }
+    } catch (err) {
+      confirmBtn.disabled = false;
+      confirmBtn.textContent = "確認立即鎖定私鑰";
+      showToast(err.message || "鎖定私鑰失敗", { variant: "error" });
+    }
+  });
+  parentEl.appendChild(lockWrap);
+}
+
+function buildVaultBackupSection(
+  parentEl,
+  headingText = "封存加密救援包（.tcqkey）",
+  backupJwks = null,
+  { showInstantLockOption = false, onLocked = null } = {}
+) {
+  const hasExtractableJwks = Boolean(
+    (backupJwks && backupJwks.signPrivJwk && backupJwks.encPrivJwk) ||
+    (state.identity?.signPrivJwk && state.identity?.encPrivJwk)
+  );
+
+  if (hasExtractableJwks) {
+    const sec = document.createElement("section");
+    sec.className = "drawer-section";
+    sec.innerHTML = `
+      <h4>${escapeHtml(headingText)}</h4>
+      <p class="field-hint">救援包包含你的 Ed25519 / X25519 私鑰、聯絡人分層、邀請碼錢包與全部對話紀錄，以 PBKDF2-HMAC-SHA256（600,000 次）與 AES-256-GCM 加密。下載完成後系統將立即把此瀏覽器內的私鑰鎖定為不可匯出（CryptoKey）防竊狀態。</p>
+      <form class="gate-form" novalidate>
+        <div class="field">
+          <label class="field-label">設定救援密碼（至少 12 字元）</label>
+          <input type="password" name="pass1" class="input input-sm" placeholder="輸入至少 12 字元的強密碼" autocomplete="new-password" required>
+        </div>
+        <div class="field">
+          <label class="field-label">再次確認救援密碼</label>
+          <input type="password" name="pass2" class="input input-sm" placeholder="再次輸入密碼" autocomplete="new-password" required>
+        </div>
+        <div class="field ${serverInfo?.emailVaultEnabled ? "" : "hidden"}">
+          <label class="field-label">同步寄送加密救援包至信箱（選填 · 即寄即忘，伺服器不留存信箱）</label>
+          <input type="email" name="vaultEmail" class="input input-sm" placeholder="選填：name@example.com（寄出後不綁定帳號）" autocomplete="off">
+        </div>
+        <label class="field-hint" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" name="alsoBotJson">
+          <span>同步下載自架 AI Bot 身分金鑰檔（可搭配 <a href="/sdk/" target="_blank" rel="noopener">Bot SDK</a> 直接掛載）</span>
+        </label>
+        <div class="inline-feedback hidden" data-role="fb"></div>
+        <button type="submit" class="btn btn-primary">加密並下載 .tcqkey 救援包</button>
+      </form>
+    `;
+
+    const form = sec.querySelector("form");
+    const fb = sec.querySelector('[data-role="fb"]');
+    const submitBtn = sec.querySelector('button[type="submit"]');
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const p1 = form.elements.pass1.value;
+      const p2 = form.elements.pass2.value;
+      if (p1.length < 12) {
+        showFeedback(fb, "救援密碼長度至少需 12 個字元，以防範離線暴力破解。", "error");
+        return;
+      }
+      if (p1 !== p2) {
+        showFeedback(fb, "兩次輸入的密碼不一致。", "error");
+        return;
+      }
+
+      submitBtn.disabled = true;
+      submitBtn.textContent = "正在加密救援包...";
+      showFeedback(fb, "");
+
+      try {
+        const jwks = backupJwks || state.identity;
+        const exportPayload = {
+          ...state,
+          identity: {
+            id: state.identity.id,
+            isGuest: false,
+            signPub: state.identity.signPub,
+            encPub: state.identity.encPub,
+            signPrivJwk: jwks.signPrivJwk,
+            encPrivJwk: jwks.encPrivJwk
+          }
+        };
+        const encrypted = await encryptRescueVault(exportPayload, p1);
+        downloadRescueVaultFile(encrypted, `tcq-${state.identity.id}.tcqkey`);
+        if (form.elements.alsoBotJson?.checked) {
+          downloadRescueVaultFile(
+            {
+              uin: state.identity.id,
+              signPub: state.identity.signPub,
+              encPub: state.identity.encPub,
+              signPrivJwk: jwks.signPrivJwk,
+              encPrivJwk: jwks.encPrivJwk,
+              unusedInvites: getUnusedInvites().map((i) => i.code),
+              serverUrl: window.location.origin,
+              updatedAt: new Date().toISOString()
+            },
+            `tcq-bot-${state.identity.id}.json`
+          );
+        }
+
+        // Immediately lock private keys as non-extractable CryptoKey after backup download!
+        await upgradeIdentityToNonExtractable(state.identity);
+        ephemeralBackupJwks = null;
+        await persistState({ mergeDisk: false });
+
+        let emailNote = "";
+        const vaultEmail = String(form.elements.vaultEmail?.value || "").trim();
+        if (vaultEmail) {
+          try {
+            await sendEncryptedVaultToEmail(encrypted, vaultEmail);
+            emailNote = ` 並已即寄即忘寄送一份加密附件至 ${vaultEmail}（伺服器未留存信箱）。`;
+          } catch (mailErr) {
+            emailNote = mailErr?.unconfigured
+              ? "（註：伺服器目前未啟用雲端郵件閘道，請手動將剛下載的 .tcqkey 寄至信箱備份。）"
+              : `（信箱寄送未成功：${mailErr.message}，請妥善保存剛下載的本機檔案。）`;
+          }
+        }
+
+        showFeedback(
+          fb,
+          `救援包 tcq-${state.identity.id}.tcqkey 已下載，此瀏覽器內的私鑰已同步鎖定為不可匯出（CryptoKey）防竊狀態。${emailNote}`,
+          "success"
+        );
+        showToast("救援包已加密下載，本機私鑰已鎖定防竊", { variant: "success" });
+        if (typeof onLocked === "function") {
+          onLocked();
+        }
+      } catch (err) {
+        showFeedback(fb, err.message || "加密救援包失敗。", "error");
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "加密並下載 .tcqkey 救援包";
+      }
+    });
+
+    if (showInstantLockOption) {
+      buildLegacyInstantLockBox(sec, onLocked);
+    }
+
+    parentEl.appendChild(sec);
+    return;
+  }
+
+  // Hardened runtime: private keys are locked as Non-Extractable CryptoKeys in IndexedDB
+  // 1. Prominent Dual-Signed Online Key Rotation & Fresh .tcqkey Download (POST /api/rotate-keys)
+  const rotateSec = document.createElement("section");
+  rotateSec.className = "drawer-section";
+
+  if (state.identity?.pendingRotation?.signPub) {
+    // R4 Medium #1(b): If a pending rotation already exists, NEVER generate a 2nd keypair that overwrites it!
+    rotateSec.innerHTML = `
+      <h4>接續未完成的金鑰輪換對帳</h4>
+      <div class="inline-feedback">
+        偵測到上一筆尚未完成伺服器對帳的新金鑰。請務必妥善保留你剛才下載的 <span class="mono">.tcqkey</span> 救援包切勿刪除；點選下方按鈕將直接接續該把新金鑰完成對帳，不會覆寫新鑰。
+      </div>
+      <div class="inline-feedback hidden" data-role="rot-fb"></div>
+      <button type="button" class="btn btn-primary" data-role="btn-resume-rot">接續完成新金鑰對帳</button>
+    `;
+    const rotFb = rotateSec.querySelector('[data-role="rot-fb"]');
+    const resumeBtn = rotateSec.querySelector('[data-role="btn-resume-rot"]');
+    resumeBtn.addEventListener("click", async () => {
+      resumeBtn.disabled = true;
+      resumeBtn.textContent = "正在與伺服器目錄對帳...";
+      showFeedback(rotFb, "");
+      const outcome = await reconcilePendingKeyRotation();
+      if (outcome === "committed") {
+        disconnectWebSocket();
+        connectWebSocket();
+        openVaultDrawer();
+        return;
+      }
+      if (outcome === "cleared_confirmed_old" || outcome === "stale") {
+        openVaultDrawer();
+        return;
+      }
+      showFeedback(
+        rotFb,
+        "目前網路連線仍不穩定或回應無法解析，已繼續保留此筆新金鑰；請妥善保存先前下載的 .tcqkey 救援包，待網路恢復後再按一次即可。",
+        "error"
+      );
+      resumeBtn.disabled = false;
+      resumeBtn.textContent = "接續完成新金鑰對帳";
+    });
+    parentEl.appendChild(rotateSec);
+  } else {
+    rotateSec.innerHTML = `
+      <h4>換發新金鑰並下載完整 .tcqkey 救援包</h4>
+      <p class="field-hint">若你先前尚未備份 .tcqkey（或欲更換新金鑰），可用此瀏覽器現有私鑰簽章向伺服器換發全新金鑰對，並立即下載含新私鑰、聯絡人與對話紀錄的完整 .tcqkey 救援包（聯絡人端將自動驗證舊鑰簽章證明鏈，無須重加好友）。</p>
+      <form class="gate-form" data-role="rotate-form" novalidate>
+        <div class="field">
+          <label class="field-label">新救援包密碼（至少 12 字元）</label>
+          <input type="password" name="rotPass1" class="input input-sm" placeholder="輸入至少 12 字元的強密碼" autocomplete="new-password" required>
+        </div>
+        <div class="field">
+          <label class="field-label">再次確認密碼</label>
+          <input type="password" name="rotPass2" class="input input-sm" placeholder="再次輸入密碼" autocomplete="new-password" required>
+        </div>
+        <div class="field ${serverInfo?.emailVaultEnabled ? "" : "hidden"}">
+          <label class="field-label">同步寄送新救援包至信箱（選填 · 即寄即忘，不留綁定）</label>
+          <input type="email" name="vaultEmail" class="input input-sm" placeholder="選填：name@example.com（寄完即焚）" autocomplete="off">
+        </div>
+        <label class="field-hint" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" name="alsoBotJson">
+          <span>同步下載自架 AI Bot 身分金鑰檔（可搭配 <a href="/sdk/" target="_blank" rel="noopener">Bot SDK</a> 直接掛載）</span>
+        </label>
+        <div class="inline-feedback hidden" data-role="rot-fb"></div>
+        <button type="submit" class="btn btn-primary">簽章換發新金鑰並下載 .tcqkey</button>
+      </form>
+    `;
+
+    const rotForm = rotateSec.querySelector('[data-role="rotate-form"]');
+    const rotFb = rotateSec.querySelector('[data-role="rot-fb"]');
+    const rotBtn = rotateSec.querySelector('button[type="submit"]');
+
+    rotForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      // Guard against double-submit or race where pendingRotation already exists
+      if (state.identity?.pendingRotation?.signPub) {
+        const outcome = await reconcilePendingKeyRotation();
+        if (outcome === "committed") {
+          disconnectWebSocket();
+          connectWebSocket();
+        }
+        openVaultDrawer();
+        return;
+      }
+
+      const p1 = rotForm.elements.rotPass1.value;
+      const p2 = rotForm.elements.rotPass2.value;
+      if (p1.length < 12) {
+        showFeedback(rotFb, "新救援包密碼長度至少需 12 個字元。", "error");
+        return;
+      }
+      if (p1 !== p2) {
+        showFeedback(rotFb, "兩次輸入的密碼不一致。", "error");
+        return;
+      }
+
+      rotBtn.disabled = true;
+      rotBtn.textContent = "正在加密下載新救援包並暫存金鑰...";
+      showFeedback(rotFb, "");
+
+      try {
+        // Phase 1: Generate new keypair, sign locally, download .tcqkey FIRST, and commit pendingRotation to IndexedDB BEFORE calling server!
+        const newBundle = await generateIdentityBundle();
+        const ts = Date.now();
+        const msgText = `rotate-keys:${state.identity.id}:${newBundle.signPub}:${newBundle.encPub}:${ts}`;
+        const oldSig = await signText(msgText, getSigningKey(state.identity));
+        const newSig = await signText(msgText, newBundle.signPrivJwk);
+
+        const retiredEntry = {
+          encPub: state.identity.encPub,
+          encPrivKey: state.identity.encPrivKey || undefined,
+          encPrivJwk: state.identity.encPrivKey ? undefined : state.identity.encPrivJwk,
+          retiredAt: ts
+        };
+        const nextPrevEncKeys = pruneRetiredEncKeys([...(state.identity.prevEncKeys || []), retiredEntry], ts);
+
+        const exportPayload = {
+          ...state,
+          identity: {
+            id: state.identity.id,
+            isGuest: false,
+            signPub: newBundle.signPub,
+            encPub: newBundle.encPub,
+            signPrivJwk: newBundle.signPrivJwk,
+            encPrivJwk: newBundle.encPrivJwk
+          }
+        };
+        const encrypted = await encryptRescueVault(exportPayload, p1);
+        downloadRescueVaultFile(encrypted, `tcq-${state.identity.id}.tcqkey`);
+        if (rotForm.elements.alsoBotJson?.checked) {
+          downloadRescueVaultFile(
+            {
+              uin: state.identity.id,
+              signPub: newBundle.signPub,
+              encPub: newBundle.encPub,
+              signPrivJwk: newBundle.signPrivJwk,
+              encPrivJwk: newBundle.encPrivJwk,
+              unusedInvites: getUnusedInvites().map((i) => i.code),
+              serverUrl: window.location.origin,
+              updatedAt: new Date().toISOString()
+            },
+            `tcq-bot-${state.identity.id}.json`
+          );
+        }
+
+        const pendingKeys = await importNonExtractableIdentity(
+          newBundle.signPrivJwk,
+          newBundle.encPrivJwk
+        );
+        state.identity.pendingRotation = {
+          signPub: newBundle.signPub,
+          encPub: newBundle.encPub,
+          signPrivKey: pendingKeys.signPrivKey,
+          encPrivKey: pendingKeys.encPrivKey,
+          ts
+        };
+
+        const savedPending = await persistState({ mergeDisk: false });
+        if (!savedPending) {
+          delete state.identity.pendingRotation;
+          throw new Error("無法將新金鑰暫存至本機 IndexedDB，尚未向伺服器送出換鑰請求。");
+        }
+
+        // Phase 2: Commit rotation to server
+        rotBtn.textContent = "正在向伺服器提交金鑰輪換...";
+        try {
+          await apiFetch("/api/rotate-keys", {
+            method: "POST",
+            body: {
+              uin: state.identity.id,
+              newSignPub: newBundle.signPub,
+              newEncPub: newBundle.encPub,
+              ts,
+              oldSig,
+              newSig
+            }
+          });
+        } catch (netErr) {
+          // R4 Medium #1: NEVER delete pendingRotation without first verifying `/api/lookup`!
+          const recon = await reconcilePendingKeyRotation({
+            allowClearOnConfirmedOld: !netErr?.transient
+          });
+          if (recon === "committed") {
+            disconnectWebSocket();
+            connectWebSocket();
+            openVaultDrawer();
+            return;
+          }
+          if (recon === "cleared_confirmed_old") {
+            showFeedback(
+              rotFb,
+              `經向目錄查驗確認伺服器並未切換金鑰（原金鑰仍有效）：${netErr.message || ""}`,
+              "error"
+            );
+            rotBtn.disabled = false;
+            rotBtn.textContent = "簽章換發新金鑰並下載 .tcqkey";
+            return;
+          }
+
+          showFeedback(
+            rotFb,
+            "網路或回應結果不明，新金鑰已安全保留於此瀏覽器；請務必妥善保留剛才下載的 .tcqkey 救援包切勿刪除，待網路恢復後按接續對帳或重新整理即可完成切換。",
+            "error"
+          );
+          rotBtn.disabled = false;
+          rotBtn.textContent = "接續完成新金鑰對帳";
+          return;
+        }
+
+        // Server confirmed: promote pendingRotation -> active & retain old X25519 key in prevEncKeys for 30 days
+        state.identity = {
+          id: state.identity.id,
+          isGuest: false,
+          signPub: newBundle.signPub,
+          encPub: newBundle.encPub,
+          signPrivKey: pendingKeys.signPrivKey,
+          encPrivKey: pendingKeys.encPrivKey,
+          prevEncKeys: nextPrevEncKeys
+        };
+        ephemeralBackupJwks = null;
+        await persistState({ mergeDisk: false });
+        await syncRotatedVaultToGoogleDriveIfActive(encrypted);
+
+        const rotEmail = String(rotForm.elements.vaultEmail?.value || "").trim();
+        if (rotEmail) {
+          try {
+            await sendEncryptedVaultToEmail(encrypted, rotEmail);
+            showToast(`已即寄即忘寄出加密救援包至 ${rotEmail}`, { variant: "success" });
+          } catch (mailErr) {
+            showToast(
+              mailErr?.unconfigured
+                ? "本機 .tcqkey 已下載（伺服器尚未設定雲端郵件閘道）"
+                : `信箱寄送未成功：${mailErr.message}`,
+              { variant: "error" }
+            );
+          }
+        }
+
+        shouldBroadcastKeyRotated = true;
+        closeAllP2P();
+        disconnectWebSocket();
+        connectWebSocket();
+
+        showToast("已換發全新金鑰並下載完整 .tcqkey 救援包", { variant: "success" });
+        openVaultDrawer();
+      } catch (err) {
+        showFeedback(rotFb, err.message || "換發新金鑰失敗，請稍後再試。", "error");
+        rotBtn.disabled = false;
+        rotBtn.textContent = "簽章換發新金鑰並下載 .tcqkey";
+      }
+    });
+    parentEl.appendChild(rotateSec);
+  }
+
+  // 2. Contacts & Chat History Encrypted Archive (.tcqarchive)
+  const sec = document.createElement("section");
+  sec.className = "drawer-section";
+  sec.innerHTML = `
+    <h4>金鑰防護與對話紀錄加密封存</h4>
+    <div class="inline-feedback">
+      此瀏覽器中的 Ed25519 / X25519 私鑰已鎖定為不可匯出（non-extractable CryptoKey）狀態以防範 XSS 竊取。若僅需備份聯絡人與聊天紀錄（不含私鑰），可使用下方封存工具。
+    </div>
+    <form class="gate-form" data-role="archive-form" novalidate>
+      <div class="field">
+        <label class="field-label">封存密碼（至少 12 字元 · 僅含聯絡人與對話紀錄）</label>
+        <input type="password" name="pass1" class="input input-sm" placeholder="輸入至少 12 字元的密碼" autocomplete="new-password" required>
+      </div>
+      <div class="field">
+        <label class="field-label">再次確認密碼</label>
+        <input type="password" name="pass2" class="input input-sm" placeholder="再次輸入密碼" autocomplete="new-password" required>
+      </div>
+      <div class="inline-feedback hidden" data-role="fb"></div>
+      <button type="submit" class="btn btn-sm">匯出加密聯絡人與對話封存（.tcqarchive）</button>
+    </form>
+  `;
+
+  const form = sec.querySelector('[data-role="archive-form"]');
+  const fb = sec.querySelector('[data-role="fb"]');
+  const submitBtn = sec.querySelector('button[type="submit"]');
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const p1 = form.elements.pass1.value;
+    const p2 = form.elements.pass2.value;
+    if (p1.length < 12) {
+      showFeedback(fb, "封存密碼長度至少需 12 個字元。", "error");
+      return;
+    }
+    if (p1 !== p2) {
+      showFeedback(fb, "兩次輸入的密碼不一致。", "error");
+      return;
+    }
+    submitBtn.disabled = true;
+    submitBtn.textContent = "正在加密封存...";
+    showFeedback(fb, "");
+    try {
+      const archivePayload = {
+        archiveOnly: true,
+        uin: state.identity.id,
+        exportedAt: Date.now(),
+        profile: state.profile,
+        contacts: state.contacts,
+        blockedUins: state.blockedUins || {},
+        invites: state.invites,
+        chats: state.chats
+      };
+      const encrypted = await encryptRescueVault(archivePayload, p1);
+      downloadRescueVaultFile(encrypted, `tcq-${state.identity.id}-archive.tcqarchive`);
+      showFeedback(fb, "聯絡人與對話加密封存檔已下載。", "success");
+      showToast("加密封存檔已下載", { variant: "success" });
+    } catch (err) {
+      showFeedback(fb, err.message || "加密封存失敗。", "error");
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "匯出加密聯絡人與對話封存（.tcqarchive）";
+    }
+  });
+
+  parentEl.appendChild(sec);
+}
+
+function openLegacyKeyUpgradeDrawer() {
+  if (!state.identity || state.identity.isGuest) return;
+  const legacyJwks =
+    ephemeralBackupJwks?.id === state.identity.id
+      ? ephemeralBackupJwks
+      : state.identity.signPrivJwk && state.identity.encPrivJwk
+        ? {
+            id: state.identity.id,
+            signPrivJwk: state.identity.signPrivJwk,
+            encPrivJwk: state.identity.encPrivJwk
+          }
+        : null;
+  if (!legacyJwks) return;
+
+  openDrawer(`安全升級提醒 · 門牌 #${state.identity.id}`, (body) => {
+    const notice = document.createElement("section");
+    notice.className = "drawer-section";
+    notice.innerHTML = `
+      <div class="inline-feedback">
+        安全升級提醒：請先設定密碼下載 <span class="mono">.tcqkey</span> 救援包，下載完成後系統才會將此瀏覽器內的私鑰鎖定為不可匯出（CryptoKey）防竊狀態。
+      </div>
+      <p class="field-hint">在尚未完成備份或確認鎖定前，系統不會主動刪除你原本可匯出的私鑰，以確保舊版門牌不會遺失救援機會。</p>
+    `;
+    body.appendChild(notice);
+
+    buildVaultBackupSection(body, "下載完整 .tcqkey 救援包並鎖定私鑰", legacyJwks, {
+      showInstantLockOption: true,
+      onLocked: () => {
+        setTimeout(() => {
+          if (dom.drawerPanel.classList.contains("open")) {
+            closeDrawer();
+          }
+        }, 1200);
+      }
+    });
+  }, { keepBackupJwks: true });
+}
+
+/* ==========================================================================
+   Optional BYOC Google Drive Auto-Sync (Client-Side AES-256-GCM -> appDataFolder)
+   ========================================================================== */
+
+function resolveGoogleClientId() {
+  const fromServer = String(serverInfo?.googleDriveClientId || "").trim();
+  if (fromServer) return fromServer;
+  return getStoredCustomClientId();
+}
+
+function formatDateTimeShort(ts) {
+  if (!ts) return "尚未同步";
+  const d = new Date(ts);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${mm}/${dd} ${hh}:${mi}:${ss}`;
+}
+
+async function loadGdriveSyncConfigForCurrentUin() {
+  if (!state.identity || state.identity.isGuest) {
+    gdriveCfg = null;
+    return null;
+  }
+  try {
+    const saved = await dbGet(DB_KEY_GDRIVE_PREFIX + state.identity.id);
+    if (
+      saved &&
+      saved.uin === state.identity.id &&
+      saved.saltB64 &&
+      isCryptoKey(saved.syncKey)
+    ) {
+      gdriveCfg = saved;
+      return gdriveCfg;
+    }
+  } catch {
+    // Ignore
+  }
+  gdriveCfg = null;
+  return null;
+}
+
+async function saveGdriveSyncConfig() {
+  if (!gdriveCfg || !gdriveCfg.uin) return;
+  await dbSet(DB_KEY_GDRIVE_PREFIX + gdriveCfg.uin, gdriveCfg);
+}
+
+function buildCurrentCloudSnapshot() {
+  if (!state.identity || state.identity.isGuest) return null;
+  const slimChats = {};
+  const maxCloudB64Len = Math.ceil(CLOUD_SYNC_INLINE_FILE_LIMIT * 1.38);
+  for (const [peerId, list] of Object.entries(state.chats || {})) {
+    if (!Array.isArray(list)) continue;
+    slimChats[peerId] = list.map((m) => {
+      if (m?.kind === "file" && m.file?.dataB64 && m.file.dataB64.length > maxCloudB64Len) {
+        return {
+          ...m,
+          file: {
+            name: m.file.name,
+            mime: m.file.mime,
+            size: m.file.size,
+            dataB64: "",
+            dataOmittedFromCloud: true
+          }
+        };
+      }
+      return m;
+    });
+  }
+  return {
+    v: 1,
+    uin: state.identity.id,
+    signPub: state.identity.signPub,
+    updatedAt: Date.now(),
+    profile: state.profile,
+    contacts: state.contacts,
+    archivedGuests: state.archivedGuests || [],
+    blockedUins: state.blockedUins || {},
+    invites: state.invites || [],
+    inviteClaimEligibleAt: state.inviteClaimEligibleAt || null,
+    chats: slimChats
+  };
+}
+
+async function mergeCloudSnapshotIntoCurrentState(snap) {
+  if (!snap || typeof snap !== "object") return { addedContacts: 0, addedMsgs: 0 };
+  if (!state.identity || state.identity.isGuest) return { addedContacts: 0, addedMsgs: 0 };
+  if (String(snap.uin || "") !== String(state.identity.id)) {
+    throw new Error(`雲端備份所屬門牌（#${snap.uin || "?"}）與目前登入門牌（#${state.identity.id}）不符`);
+  }
+
+  let addedContacts = 0;
+  let addedMsgs = 0;
+
+  if (snap.profile?.nick && (!state.profile.nick || state.profile.nick.startsWith("公民 "))) {
+    state.profile.nick = sanitizeNick(snap.profile.nick) || state.profile.nick;
+  }
+
+  // Merge blockedUins
+  if (snap.blockedUins && typeof snap.blockedUins === "object") {
+    if (!state.blockedUins) state.blockedUins = {};
+    for (const [k, v] of Object.entries(snap.blockedUins)) {
+      if (!state.blockedUins[k] && !unblockedInThisTab.has(k)) {
+        state.blockedUins[k] = v;
+        delete state.contacts[k];
+      }
+    }
+  }
+
+  // Merge contacts (never overwrite an already-pinned public key locally without directory lookup)
+  if (snap.contacts && typeof snap.contacts === "object") {
+    for (const [peerId, cloudContact] of Object.entries(snap.contacts)) {
+      if (!cloudContact || state.blockedUins?.[peerId]) continue;
+      const localC = state.contacts[peerId];
+      if (!localC) {
+        state.contacts[peerId] = { ...cloudContact, uin: peerId };
+        addedContacts++;
+      } else {
+        if (!localC.signPub && cloudContact.signPub) localC.signPub = cloudContact.signPub;
+        if (!localC.encPub && cloudContact.encPub) localC.encPub = cloudContact.encPub;
+        if ((!localC.nick || localC.nick.startsWith("#") || localC.nick.startsWith("訪客 ")) && cloudContact.nick) {
+          localC.nick = sanitizeNick(cloudContact.nick) || localC.nick;
+        }
+      }
+    }
+  }
+
+  // Merge invites by code
+  if (Array.isArray(snap.invites)) {
+    const byCode = new Map((state.invites || []).map((i) => [i.code, i]));
+    for (const ci of snap.invites) {
+      if (!ci?.code) continue;
+      const existing = byCode.get(ci.code);
+      if (!existing) {
+        state.invites.push({ ...ci });
+        byCode.set(ci.code, ci);
+      } else {
+        if (ci.used) existing.used = true;
+        if (!existing.giftedTo && ci.giftedTo) existing.giftedTo = ci.giftedTo;
+      }
+    }
+  }
+
+  // Merge archivedGuests
+  if (Array.isArray(snap.archivedGuests) && snap.archivedGuests.length > 0) {
+    if (!Array.isArray(state.archivedGuests)) state.archivedGuests = [];
+    const seenArch = new Set(state.archivedGuests.map((a) => a?.contact?.uin).filter(Boolean));
+    for (const entry of snap.archivedGuests) {
+      const u = entry?.contact?.uin;
+      if (!u || seenArch.has(u) || state.contacts[u]) continue;
+      state.archivedGuests.push(entry);
+      seenArch.add(u);
+    }
+    if (state.archivedGuests.length > MAX_ARCHIVED_GUESTS) {
+      state.archivedGuests = state.archivedGuests.slice(0, MAX_ARCHIVED_GUESTS);
+    }
+  }
+
+  // Merge chat messages deduplicated by msg.id and sorted chronologically
+  if (snap.chats && typeof snap.chats === "object") {
+    for (const [peerId, cloudMsgs] of Object.entries(snap.chats)) {
+      if (!Array.isArray(cloudMsgs) || cloudMsgs.length === 0) continue;
+      if (state.blockedUins?.[peerId]) continue;
+      const localList = state.chats[peerId] || [];
+      const seenIds = new Set(localList.map((m) => m.id));
+      let touched = false;
+      for (const cm of cloudMsgs) {
+        if (cm && cm.id && !seenIds.has(cm.id)) {
+          localList.push(cm);
+          seenIds.add(cm.id);
+          addedMsgs++;
+          touched = true;
+        }
+      }
+      if (touched) {
+        localList.sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0));
+        if (localList.length > 300) {
+          localList.splice(0, localList.length - 300);
+        }
+        state.chats[peerId] = localList;
+      }
+    }
+  }
+
+  await persistState({ broadcast: true, mergeDisk: true, skipCloudPush: true });
+  renderSelfCard();
+  renderInviteCount();
+  renderRoster();
+  if (activePeerUin && state.contacts[activePeerUin] && currentNav === "chat") {
+    renderChatHeader();
+    renderChatTimeline();
+  }
+  if (addedContacts > 0) {
+    sendWatchList();
+    refreshAllContactsFromDirectory().catch(() => {});
+  }
+  return { addedContacts, addedMsgs };
+}
+
+async function ensureDriveAccessToken({ interactive = false } = {}) {
+  const cached = getCachedDriveAccessToken();
+  if (cached) return cached;
+  if (!interactive) return "";
+  const clientId = resolveGoogleClientId();
+  return authorizeGoogleDrivePopup({ clientId, prompt: "select_account" });
+}
+
+async function pushSnapshotToGoogleDriveNow({ interactive = false } = {}) {
+  if (!state.identity || state.identity.isGuest) return false;
+  if (!gdriveCfg?.enabled || !isCryptoKey(gdriveCfg.syncKey)) return false;
+  if (gdriveSyncInFlight) return false;
+
+  const token = await ensureDriveAccessToken({ interactive });
+  if (!token) return false;
+
+  gdriveSyncInFlight = true;
+  try {
+    const fileName = await computeDriveDataFileName(state.identity.id);
+    const snapshot = buildCurrentCloudSnapshot();
+    const envelope = await encryptDriveSyncSnapshot(
+      snapshot,
+      gdriveCfg.syncKey,
+      gdriveCfg.saltB64,
+      gdriveCfg.iterations
+    );
+    const savedMeta = await upsertAppDataJson(token, {
+      existingFileId: gdriveCfg.remoteDataFileId || "",
+      fileName,
+      jsonObj: envelope,
+      appProperties: { tcqType: "datasync-v1" }
+    });
+    gdriveCfg.remoteDataFileId = savedMeta?.id || gdriveCfg.remoteDataFileId || "";
+    gdriveCfg.lastSyncedAt = Date.now();
+    await saveGdriveSyncConfig();
+    return true;
+  } finally {
+    gdriveSyncInFlight = false;
+  }
+}
+
+async function pullAndMergeFromGoogleDriveNow({ interactive = false } = {}) {
+  if (!state.identity || state.identity.isGuest) return { found: false, addedContacts: 0, addedMsgs: 0 };
+  if (!gdriveCfg?.enabled || !isCryptoKey(gdriveCfg.syncKey)) {
+    return { found: false, addedContacts: 0, addedMsgs: 0 };
+  }
+  if (gdriveSyncInFlight) return { found: false, addedContacts: 0, addedMsgs: 0 };
+
+  const token = await ensureDriveAccessToken({ interactive });
+  if (!token) {
+    throw new Error("尚未取得 Google Drive 存取授權");
+  }
+
+  gdriveSyncInFlight = true;
+  try {
+    const fileName = await computeDriveDataFileName(state.identity.id);
+    const found = await findAppDataFileByName(token, fileName);
+    if (!found?.id) {
+      return { found: false, addedContacts: 0, addedMsgs: 0 };
+    }
+    const envelope = await downloadAppDataJson(token, found.id);
+    const snap = await decryptDriveSyncSnapshotWithKey(envelope, gdriveCfg.syncKey);
+    const stats = await mergeCloudSnapshotIntoCurrentState(snap);
+    gdriveCfg.remoteDataFileId = found.id;
+    gdriveCfg.lastSyncedAt = Date.now();
+    await saveGdriveSyncConfig();
+    return { found: true, ...stats };
+  } finally {
+    gdriveSyncInFlight = false;
+  }
+}
+
+function scheduleAutoGoogleDrivePush(delayMs = 8000) {
+  if (!state.identity || state.identity.isGuest) return;
+  if (!gdriveCfg?.enabled || !isCryptoKey(gdriveCfg.syncKey)) return;
+  if (!getCachedDriveAccessToken()) return;
+
+  if (gdrivePushDebounceTimer) clearTimeout(gdrivePushDebounceTimer);
+  gdrivePushDebounceTimer = setTimeout(() => {
+    gdrivePushDebounceTimer = null;
+    pushSnapshotToGoogleDriveNow({ interactive: false }).catch(() => {});
+  }, delayMs);
+}
+
+async function syncRotatedVaultToGoogleDriveIfActive(encryptedVaultJson) {
+  if (!state.identity || state.identity.isGuest || !gdriveCfg?.enabled) return;
+  if (!gdriveCfg.hasRemoteIdVault) return;
+  const token = getCachedDriveAccessToken();
+  if (!token) {
+    gdriveCfg.hasRemoteIdVault = false;
+    await saveGdriveSyncConfig();
+    return;
+  }
+  try {
+    const idFileName = await computeDriveIdVaultFileName(state.identity.id);
+    const res = await upsertAppDataJson(token, {
+      existingFileId: gdriveCfg.remoteIdVaultFileId || "",
+      fileName: idFileName,
+      jsonObj: encryptedVaultJson,
+      appProperties: { tcqType: "idvault-v1" }
+    });
+    gdriveCfg.remoteIdVaultFileId = res?.id || gdriveCfg.remoteIdVaultFileId || "";
+    gdriveCfg.hasRemoteIdVault = true;
+    await saveGdriveSyncConfig();
+  } catch {
+    gdriveCfg.hasRemoteIdVault = false;
+    await saveGdriveSyncConfig();
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  if (!state.identity || state.identity.isGuest) return;
+  if (!gdriveCfg?.enabled || !getCachedDriveAccessToken()) return;
+  const now = Date.now();
+  if (now - gdriveLastVisibilityPullAt < 45000) return;
+  gdriveLastVisibilityPullAt = now;
+  pullAndMergeFromGoogleDriveNow({ interactive: false }).catch(() => {});
+});
+
+function buildGoogleDriveSyncSection(parentEl, activeBackupJwks = null) {
+  if (!state.identity || state.identity.isGuest) return;
+
+  const sec = document.createElement("section");
+  sec.className = "drawer-section";
+  const serverHasCid = Boolean(String(serverInfo?.googleDriveClientId || "").trim());
+  const currentCid = resolveGoogleClientId();
+  const hasActiveToken = Boolean(getCachedDriveAccessToken());
+  const isEnabled = Boolean(gdriveCfg?.enabled && isCryptoKey(gdriveCfg.syncKey));
+
+  if (isEnabled) {
+    sec.innerHTML = `
+      <h4>Google Drive 自動加密同步</h4>
+      <p class="field-hint">僅讀寫應用程式專屬隱藏資料夾（drive.appdata），無法存取你雲端硬碟內的其他檔案。對話與好友名單先於本機以 AES-256-GCM 加密後直傳 Google。</p>
+      <div class="kv-line"><span class="kv-key">同步狀態</span><span class="kv-val">${hasActiveToken ? "自動同步連線中" : "已啟用（點選立即同步以續約連線）"}</span></div>
+      <div class="kv-line"><span class="kv-key">上次同步</span><span class="kv-val mono">${escapeHtml(formatDateTimeShort(gdriveCfg.lastSyncedAt))}</span></div>
+      <div class="kv-line"><span class="kv-key">門牌私鑰雲端備份</span><span class="kv-val">${gdriveCfg.hasRemoteIdVault ? "已備份（新手機可直接雲端還原）" : "僅同步好友與對話"}</span></div>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+        <button type="button" class="btn btn-primary btn-sm" data-role="gd-push">${hasActiveToken ? "立即加密同步" : "連接 Google 並立即同步"}</button>
+        <button type="button" class="btn btn-sm" data-role="gd-pull">從雲端拉取合併</button>
+        <button type="button" class="btn btn-sm" data-role="gd-toggle-upload-key">${gdriveCfg.hasRemoteIdVault ? "更新雲端 .tcqkey" : "補存 .tcqkey 至雲端"}</button>
+      </div>
+
+      <div class="hidden" data-role="gd-upload-key-box" style="margin-top:8px;padding:10px;border-radius:var(--radius-ctrl);border:1px solid var(--border-strong);background:var(--bg-panel);">
+        <p class="field-hint" style="margin-top:0;">選擇你已下載的 <span class="mono">.tcqkey</span> 加密救援檔並輸入該檔密碼驗證無誤後，即可原封不動存入你的 Google Drive 隱藏資料夾，方便日後在新手機免找檔案直接還原門牌：</p>
+        <div class="gate-form">
+          <input type="file" data-role="gd-keyfile" accept=".tcqkey,.json,application/json" class="input input-sm">
+          <input type="password" data-role="gd-keypass" class="input input-sm" placeholder="輸入該 .tcqkey 的密碼以驗證門牌歸屬">
+          <button type="button" class="btn btn-sm btn-primary" data-role="gd-upload-key-btn">驗證並存入 Google Drive</button>
+        </div>
+      </div>
+
+      <div class="inline-feedback hidden" data-role="gd-fb"></div>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;" data-role="gd-stop-row">
+        <button type="button" class="btn btn-ghost btn-sm" data-role="gd-disable-local">停用此裝置自動同步</button>
+        <button type="button" class="btn btn-danger btn-sm" data-role="gd-arm-wipe">刪除 Google Drive 雲端備份檔</button>
+      </div>
+      <div class="inline-feedback error hidden" data-role="gd-wipe-confirm">
+        <div style="margin-bottom:8px;">確定刪除你 Google Drive 內的加密對話與門牌備份檔？此裝置本機對話不會被刪除。</div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn btn-danger btn-sm" data-role="gd-confirm-wipe">確認刪除雲端備份</button>
+          <button type="button" class="btn btn-sm" data-role="gd-cancel-wipe">取消</button>
+        </div>
+      </div>
+    `;
+
+    const fb = sec.querySelector('[data-role="gd-fb"]');
+    const pushBtn = sec.querySelector('[data-role="gd-push"]');
+    const pullBtn = sec.querySelector('[data-role="gd-pull"]');
+    const toggleKeyBoxBtn = sec.querySelector('[data-role="gd-toggle-upload-key"]');
+    const uploadKeyBox = sec.querySelector('[data-role="gd-upload-key-box"]');
+    const uploadKeyBtn = sec.querySelector('[data-role="gd-upload-key-btn"]');
+
+    pushBtn.addEventListener("click", async () => {
+      pushBtn.disabled = true;
+      pushBtn.textContent = "加密上傳中...";
+      showFeedback(fb, "");
+      try {
+        await pullAndMergeFromGoogleDriveNow({ interactive: true }).catch((e) => {
+          if (!e?.notFound) throw e;
+        });
+        await pushSnapshotToGoogleDriveNow({ interactive: true });
+        showToast("已加密同步至你的 Google Drive", { variant: "success" });
+        openVaultDrawer();
+      } catch (err) {
+        showFeedback(fb, err.message || "同步失敗", "error");
+        pushBtn.disabled = false;
+        pushBtn.textContent = "重試同步";
+      }
+    });
+
+    pullBtn.addEventListener("click", async () => {
+      pullBtn.disabled = true;
+      pullBtn.textContent = "下載解密中...";
+      showFeedback(fb, "");
+      try {
+        const res = await pullAndMergeFromGoogleDriveNow({ interactive: true });
+        if (!res.found) {
+          showFeedback(fb, "雲端目前尚無對話備份檔，可點選「立即加密同步」建立第一份備份。", "");
+        } else {
+          showToast(`已從雲端合併（新增 ${res.addedContacts} 位聯絡人、${res.addedMsgs} 則訊息）`, {
+            variant: "success"
+          });
+          openVaultDrawer();
+        }
+      } catch (err) {
+        showFeedback(fb, err.message || "拉取雲端備份失敗", "error");
+      } finally {
+        pullBtn.disabled = false;
+        pullBtn.textContent = "從雲端拉取合併";
+      }
+    });
+
+    toggleKeyBoxBtn.addEventListener("click", () => {
+      uploadKeyBox.classList.toggle("hidden");
+    });
+
+    uploadKeyBtn.addEventListener("click", async () => {
+      const file = sec.querySelector('[data-role="gd-keyfile"]').files?.[0];
+      const pwd = sec.querySelector('[data-role="gd-keypass"]').value;
+      if (!file || !pwd) {
+        showFeedback(fb, "請選擇 .tcqkey 檔案並輸入密碼驗證", "error");
+        return;
+      }
+      uploadKeyBtn.disabled = true;
+      uploadKeyBtn.textContent = "本機驗證與上傳中...";
+      showFeedback(fb, "");
+      try {
+        const rawJson = JSON.parse(await file.text());
+        const decVault = await decryptRescueVault(rawJson, pwd);
+        const vUin = String(decVault?.identity?.id || "");
+        const vSignPub = String(decVault?.identity?.signPub || decVault?.identity?.signPrivJwk?.x || "");
+        if (vUin !== state.identity.id || vSignPub !== state.identity.signPub) {
+          throw new Error("此 .tcqkey 檔案的門牌或金鑰與目前登入中的門牌不符，已拒絕上傳");
+        }
+        const token = await ensureDriveAccessToken({ interactive: true });
+        const idFileName = await computeDriveIdVaultFileName(state.identity.id);
+        const saved = await upsertAppDataJson(token, {
+          existingFileId: gdriveCfg.remoteIdVaultFileId || "",
+          fileName: idFileName,
+          jsonObj: rawJson,
+          appProperties: { tcqType: "idvault-v1" }
+        });
+        gdriveCfg.hasRemoteIdVault = true;
+        gdriveCfg.remoteIdVaultFileId = saved?.id || "";
+        await saveGdriveSyncConfig();
+        showToast("加密門牌金鑰已存入你的 Google Drive", { variant: "success" });
+        openVaultDrawer();
+      } catch (err) {
+        showFeedback(fb, err.message || "上傳 .tcqkey 失敗", "error");
+      } finally {
+        uploadKeyBtn.disabled = false;
+        uploadKeyBtn.textContent = "驗證並存入 Google Drive";
+      }
+    });
+
+    sec.querySelector('[data-role="gd-disable-local"]').addEventListener("click", async () => {
+      if (gdrivePushDebounceTimer) clearTimeout(gdrivePushDebounceTimer);
+      await dbDelete(DB_KEY_GDRIVE_PREFIX + state.identity.id);
+      gdriveCfg = null;
+      clearCachedDriveAccessToken();
+      showToast("已停用此裝置的 Google Drive 自動同步（雲端備份檔仍保留）");
+      openVaultDrawer();
+    });
+
+    const stopRow = sec.querySelector('[data-role="gd-stop-row"]');
+    const wipeBox = sec.querySelector('[data-role="gd-wipe-confirm"]');
+    sec.querySelector('[data-role="gd-arm-wipe"]').addEventListener("click", () => {
+      stopRow.classList.add("hidden");
+      wipeBox.classList.remove("hidden");
+    });
+    sec.querySelector('[data-role="gd-cancel-wipe"]').addEventListener("click", () => {
+      wipeBox.classList.add("hidden");
+      stopRow.classList.remove("hidden");
+    });
+    sec.querySelector('[data-role="gd-confirm-wipe"]').addEventListener("click", async () => {
+      const confirmBtn = sec.querySelector('[data-role="gd-confirm-wipe"]');
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = "刪除中...";
+      try {
+        const token = await ensureDriveAccessToken({ interactive: true });
+        const dataName = await computeDriveDataFileName(state.identity.id);
+        const idName = await computeDriveIdVaultFileName(state.identity.id);
+        const dataFound = gdriveCfg.remoteDataFileId
+          ? { id: gdriveCfg.remoteDataFileId }
+          : await findAppDataFileByName(token, dataName);
+        const idFound = gdriveCfg.remoteIdVaultFileId
+          ? { id: gdriveCfg.remoteIdVaultFileId }
+          : await findAppDataFileByName(token, idName);
+        if (dataFound?.id) await deleteAppDataFile(token, dataFound.id);
+        if (idFound?.id) await deleteAppDataFile(token, idFound.id);
+        await dbDelete(DB_KEY_GDRIVE_PREFIX + state.identity.id);
+        gdriveCfg = null;
+        clearCachedDriveAccessToken();
+        showToast("已刪除 Google Drive 上的加密備份並停用同步", { variant: "success" });
+        openVaultDrawer();
+      } catch (err) {
+        showFeedback(fb, err.message || "刪除雲端備份失敗", "error");
+        confirmBtn.disabled = false;
+        confirmBtn.textContent = "確認刪除雲端備份";
+      }
+    });
+
+    parentEl.appendChild(sec);
+    return;
+  }
+
+  // Not yet enabled on this device
+  // Fix Audit #9: 當伺服器已提供 googleDriveClientId 時，絕不在密碼欄前預設輸出帶 Client ID 值的 text input，避免 Chrome 將其誤記為帳號並自動填入狀態短語！
+  const storedCustomCid = getStoredCustomClientId();
+  sec.innerHTML = `
+    <h4>Google Drive 自動加密同步（選用）</h4>
+    <p class="field-hint">開啟後，好友名單與對話紀錄會先在瀏覽器端以你的密碼（PBKDF2 60 萬次 + AES-256-GCM）鎖好，再直接存進你個人 Google Drive 的專屬隱藏空間（drive.appdata）。TCQ 伺服器不經手備份流量，也無法讀取你雲端硬碟裡的其他檔案。</p>
+    <form class="gate-form" data-role="gd-setup-form" autocomplete="off" novalidate>
+      <div class="field">
+        <label class="field-label">雲端備份加密密碼（至少 ${MIN_SYNC_PASSPHRASE_LEN} 個字元；若先前已備份過請輸入原密碼）</label>
+        <input type="password" name="gdPass1" class="input input-sm" minlength="12" placeholder="建議與救援包密碼相同，方便好記" autocomplete="new-password" required>
+      </div>
+      <div class="field">
+        <label class="field-label">再次確認雲端備份密碼</label>
+        <input type="password" name="gdPass2" class="input input-sm" minlength="12" placeholder="再次輸入相同密碼" autocomplete="new-password" required>
+      </div>
+
+      ${serverHasCid ? `<button type="button" class="btn-link" data-role="gd-show-cid" style="align-self:flex-start;padding-left:0;font-size:12px;">進階：使用自訂 Google OAuth Client ID</button>` : ""}
+      <div class="field ${serverHasCid && !storedCustomCid ? "hidden" : ""}" data-role="gd-cid-field">
+        <label class="field-label">自訂 Google OAuth Client ID</label>
+        <input type="text" name="clientId" class="input input-sm mono" value="${escapeHtml(storedCustomCid)}" placeholder="xxxx.apps.googleusercontent.com" autocomplete="off" data-lpignore="true" data-1p-ignore="true">
+        <span class="field-hint">於 Google Cloud Console 建立 Web OAuth Client ID，重新導向 URI 填寫 <span class="mono">${escapeHtml(window.location.origin)}/oauth/gdrive-callback</span></span>
+      </div>
+
+      ${
+        activeBackupJwks?.signPrivJwk && activeBackupJwks?.encPrivJwk
+          ? `<label style="display:flex;align-items:flex-start;gap:8px;font-size:12.5px;color:var(--text-secondary);cursor:pointer;">
+               <input type="checkbox" name="alsoIdVault" checked style="margin-top:3px;">
+               <span>一併將加密門牌私鑰（.tcqkey）存入 Google Drive，日後換手機免找檔案即可直接從雲端登入還原</span>
+             </label>`
+          : ""
+      }
+
+      <div class="inline-feedback hidden" data-role="gd-setup-fb"></div>
+      <button type="submit" class="btn btn-primary btn-sm">連接 Google Drive 並啟用自動同步</button>
+    </form>
+  `;
+
+  const showCidBtn = sec.querySelector('[data-role="gd-show-cid"]');
+  const cidField = sec.querySelector('[data-role="gd-cid-field"]');
+  if (showCidBtn && cidField) {
+    showCidBtn.addEventListener("click", () => {
+      cidField.classList.toggle("hidden");
+    });
+  }
+
+  const setupForm = sec.querySelector('[data-role="gd-setup-form"]');
+  const setupFb = sec.querySelector('[data-role="gd-setup-fb"]');
+  const setupBtn = setupForm.querySelector('button[type="submit"]');
+
+  setupForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const rawCid = String(setupForm.elements.clientId?.value || "").trim();
+    if (!serverHasCid || rawCid) {
+      setStoredCustomClientId(rawCid);
+    }
+    const effectiveCid = resolveGoogleClientId();
+    if (!effectiveCid) {
+      cidField?.classList.remove("hidden");
+      showFeedback(setupFb, "請先填入有效的 Google OAuth Client ID（*.apps.googleusercontent.com）", "error");
+      return;
+    }
+
+    const p1 = setupForm.elements.gdPass1.value;
+    const p2 = setupForm.elements.gdPass2.value;
+    if (p1.length < MIN_SYNC_PASSPHRASE_LEN) {
+      showFeedback(setupFb, `雲端備份密碼長度至少需 ${MIN_SYNC_PASSPHRASE_LEN} 個字元`, "error");
+      return;
+    }
+    if (p1 !== p2) {
+      showFeedback(setupFb, "兩次輸入的雲端備份密碼不一致", "error");
+      return;
+    }
+
+    setupBtn.disabled = true;
+    setupBtn.textContent = "正在連接 Google Drive...";
+    showFeedback(setupFb, "");
+
+    try {
+      const token = await authorizeGoogleDrivePopup({ clientId: effectiveCid, prompt: "select_account" });
+      setupBtn.textContent = "正在檢查既有雲端備份與本機加密...";
+
+      const dataFileName = await computeDriveDataFileName(state.identity.id);
+      const existingRemote = await findAppDataFileByName(token, dataFileName);
+
+      let syncKey = null;
+      let saltB64 = "";
+      let iterations = 600000;
+      let remoteDataFileId = existingRemote?.id || "";
+
+      if (existingRemote?.id) {
+        // Existing encrypted snapshot found for this UIN — unlock with entered passphrase & merge first!
+        const remoteEnv = await downloadAppDataJson(token, existingRemote.id);
+        const unlocked = await unlockDriveSyncSnapshotWithPassphrase(remoteEnv, p1);
+        syncKey = unlocked.syncKey;
+        saltB64 = unlocked.saltB64;
+        iterations = unlocked.iterations;
+        await mergeCloudSnapshotIntoCurrentState(unlocked.snapshot);
+      } else {
+        const derived = await deriveNonExtractableSyncKey(p1);
+        syncKey = derived.syncKey;
+        saltB64 = derived.saltB64;
+        iterations = derived.iterations;
+      }
+
+      let hasRemoteIdVault = false;
+      let remoteIdVaultFileId = "";
+      const idFileName = await computeDriveIdVaultFileName(state.identity.id);
+      const existingIdVault = await findAppDataFileByName(token, idFileName);
+      if (existingIdVault?.id) {
+        hasRemoteIdVault = true;
+        remoteIdVaultFileId = existingIdVault.id;
+      }
+
+      if (setupForm.elements.alsoIdVault?.checked && activeBackupJwks?.signPrivJwk && activeBackupJwks?.encPrivJwk) {
+        const vaultPayload = {
+          ...state,
+          identity: {
+            id: state.identity.id,
+            isGuest: false,
+            signPub: state.identity.signPub,
+            encPub: state.identity.encPub,
+            signPrivJwk: activeBackupJwks.signPrivJwk,
+            encPrivJwk: activeBackupJwks.encPrivJwk
+          }
+        };
+        const encryptedVault = await encryptRescueVault(vaultPayload, p1);
+        const savedId = await upsertAppDataJson(token, {
+          existingFileId: remoteIdVaultFileId,
+          fileName: idFileName,
+          jsonObj: encryptedVault,
+          appProperties: { tcqType: "idvault-v1" }
+        });
+        hasRemoteIdVault = true;
+        remoteIdVaultFileId = savedId?.id || remoteIdVaultFileId;
+      }
+
+      gdriveCfg = {
+        enabled: true,
+        uin: state.identity.id,
+        saltB64,
+        iterations,
+        syncKey,
+        remoteDataFileId,
+        hasRemoteIdVault,
+        remoteIdVaultFileId,
+        lastSyncedAt: 0
+      };
+      await saveGdriveSyncConfig();
+      await pushSnapshotToGoogleDriveNow({ interactive: false });
+
+      showToast("已啟用 Google Drive 自動加密同步", { variant: "success" });
+      if (dom.drawerTitle?.textContent?.startsWith("歡迎入籍")) {
+        openPostRegisterDrawer(state.identity.id, (state.invites || []).map((i) => i.code), activeBackupJwks);
+      } else {
+        openVaultDrawer();
+      }
+    } catch (err) {
+      showFeedback(setupFb, err.message || "連接 Google Drive 失敗", "error");
+    } finally {
+      setupBtn.disabled = false;
+      setupBtn.textContent = "連接 Google Drive 並啟用自動同步";
+    }
+  });
+
+  parentEl.appendChild(sec);
+}
+
+async function handleGoogleDriveRestoreSubmit(e) {
+  e.preventDefault();
+  const pwd = dom.gdriveRestorePass?.value || "";
+  if (pwd.length < MIN_SYNC_PASSPHRASE_LEN) {
+    showFeedback(
+      dom.gdriveRestoreFeedback,
+      `請輸入至少 ${MIN_SYNC_PASSPHRASE_LEN} 個字元的雲端備份加密密碼`,
+      "error"
+    );
+    return;
+  }
+
+  const customCidInput = String(dom.gdriveRestoreClientId?.value || "").trim();
+  if (customCidInput) {
+    setStoredCustomClientId(customCidInput);
+  }
+  const clientId = resolveGoogleClientId();
+  if (!clientId) {
+    dom.gdriveRestoreClientIdWrap?.classList.remove("hidden");
+    showFeedback(
+      dom.gdriveRestoreFeedback,
+      "請先填入 Google OAuth Client ID（*.apps.googleusercontent.com）",
+      "error"
+    );
+    return;
+  }
+
+  if (dom.btnSubmitGdriveRestore) {
+    dom.btnSubmitGdriveRestore.disabled = true;
+    dom.btnSubmitGdriveRestore.textContent = "正在連接 Google Drive 並讀取加密門牌...";
+  }
+  showFeedback(dom.gdriveRestoreFeedback, "");
+
+  try {
+    const token = await authorizeGoogleDrivePopup({ clientId, prompt: "select_account" });
+    const idVaultFiles = await listAppDataIdentityVaultFiles(token);
+    if (idVaultFiles.length === 0) {
+      showFeedback(
+        dom.gdriveRestoreFeedback,
+        "此 Google 帳號的專屬空間內尚未存入門牌私鑰檔（.tcqkey）；請先於上方選取本機 .tcqkey 救援檔還原門牌，登入後即可在「救援包」拉取雲端對話紀錄。",
+        "error"
+      );
+      return;
+    }
+
+    let matchedVault = null;
+    let matchedFileId = "";
+    for (const f of idVaultFiles) {
+      try {
+        const rawVault = await downloadAppDataJson(token, f.id);
+        const dec = await decryptRescueVault(rawVault, pwd);
+        if (dec?.identity?.id && dec?.identity?.signPrivJwk && dec?.identity?.encPrivJwk) {
+          matchedVault = dec;
+          matchedFileId = f.id;
+          break;
+        }
+      } catch {
+        // Password might belong to another UIN vault in the same Drive; continue checking
+      }
+    }
+
+    if (!matchedVault) {
+      throw new Error("解密失敗：雲端備份密碼不正確，或檔案已損毀");
+    }
+
+    await verifyAndCommitRestoredVault(matchedVault, { requireConfirmIfExisting: false });
+
+    // Also unlock & merge the latest cloud data snapshot (`tcq-sync-<hash>.json`) if present!
+    try {
+      const dataName = await computeDriveDataFileName(state.identity.id);
+      const dataFound = await findAppDataFileByName(token, dataName);
+      if (dataFound?.id) {
+        const env = await downloadAppDataJson(token, dataFound.id);
+        const unlocked = await unlockDriveSyncSnapshotWithPassphrase(env, pwd);
+        gdriveCfg = {
+          enabled: true,
+          uin: state.identity.id,
+          saltB64: unlocked.saltB64,
+          iterations: unlocked.iterations,
+          syncKey: unlocked.syncKey,
+          remoteDataFileId: dataFound.id,
+          hasRemoteIdVault: true,
+          remoteIdVaultFileId: matchedFileId,
+          lastSyncedAt: Date.now()
+        };
+        await saveGdriveSyncConfig();
+        await mergeCloudSnapshotIntoCurrentState(unlocked.snapshot);
+      } else {
+        const derived = await deriveNonExtractableSyncKey(pwd);
+        gdriveCfg = {
+          enabled: true,
+          uin: state.identity.id,
+          saltB64: derived.saltB64,
+          iterations: derived.iterations,
+          syncKey: derived.syncKey,
+          remoteDataFileId: "",
+          hasRemoteIdVault: true,
+          remoteIdVaultFileId: matchedFileId,
+          lastSyncedAt: 0
+        };
+        await saveGdriveSyncConfig();
+        await pushSnapshotToGoogleDriveNow({ interactive: false });
+      }
+    } catch {
+      // Identity restored even if data snapshot used a different passphrase
+    }
+
+    if (dom.gdriveRestorePass) dom.gdriveRestorePass.value = "";
+  } catch (err) {
+    showFeedback(dom.gdriveRestoreFeedback, err.message || "從 Google Drive 還原失敗", "error");
+  } finally {
+    if (dom.btnSubmitGdriveRestore) {
+      dom.btnSubmitGdriveRestore.disabled = false;
+      dom.btnSubmitGdriveRestore.textContent = "連接 Google Drive 還原門牌與對話";
+    }
+  }
+}
+
+function openVaultDrawer() {
+  if (!state.identity) return;
+  const shareUrl = `${window.location.origin}/${state.identity.id}`;
+  const hasLegacyUnlocked = Boolean(
+    !state.identity.isGuest &&
+    state.identity.signPrivJwk &&
+    state.identity.encPrivJwk &&
+    (!isCryptoKey(state.identity.signPrivKey) || !isCryptoKey(state.identity.encPrivKey))
+  );
+  const activeBackup =
+    ephemeralBackupJwks?.id === state.identity.id
+      ? ephemeralBackupJwks
+      : hasLegacyUnlocked
+        ? {
+            id: state.identity.id,
+            signPrivJwk: state.identity.signPrivJwk,
+            encPrivJwk: state.identity.encPrivJwk
+          }
+        : null;
+
+  openDrawer("救援包與身分金鑰", (body) => {
+    const infoSec = document.createElement("section");
+    infoSec.className = "drawer-section";
+    infoSec.innerHTML = `
+      <h4>門牌身分摘要</h4>
+      <div class="kv-line"><span class="kv-key">門牌號碼</span><span class="kv-val mono">${escapeHtml(getUinLabel(state.identity.id))}</span></div>
+      <div class="kv-line"><span class="kv-key">直連網址</span><span class="kv-val mono">${escapeHtml(shareUrl)}</span></div>
+      <div class="kv-line"><span class="kv-key">簽章公鑰</span><span class="kv-val mono">${escapeHtml(state.identity.signPub.slice(0, 22))}...</span></div>
+      <div class="kv-line"><span class="kv-key">加密公鑰</span><span class="kv-val mono">${escapeHtml(state.identity.encPub.slice(0, 22))}...</span></div>
+      <div class="kv-line"><span class="kv-key">私鑰防護</span><span class="kv-val">${isCryptoKey(state.identity.signPrivKey) ? "Non-Extractable CryptoKey（已鎖定）" : hasLegacyUnlocked ? "舊版待升級（備份後自動鎖定）" : "臨時工作階段金鑰"}</span></div>
+      <div style="margin-top:6px;">
+        <button type="button" class="btn btn-sm" id="drawer-copy-url">複製直連網址</button>
+      </div>
+    `;
+    infoSec.querySelector("#drawer-copy-url").addEventListener("click", () => {
+      copyToClipboard(shareUrl, "個人門牌直連網址已複製");
+    });
+    body.appendChild(infoSec);
+
+    if (!state.identity.isGuest) {
+      buildWebPushNotificationSection(body);
+      buildGoogleDriveSyncSection(body, activeBackup);
+
+      buildVaultBackupSection(body, "封存加密救援包（.tcqkey）", activeBackup, {
+        showInstantLockOption: hasLegacyUnlocked,
+        onLocked: () => openVaultDrawer()
+      });
+
+      // Fix Audit #14: 僅於伺服器已啟用外部郵件閘道（emailVaultEnabled === true）時顯示信箱寄送救援包區塊
+      if (serverInfo?.emailVaultEnabled) {
+        const emailExistingSec = document.createElement("section");
+        emailExistingSec.className = "drawer-section";
+        emailExistingSec.innerHTML = `
+          <h4>將現有 .tcqkey 救援包寄送至信箱（即寄即忘）</h4>
+          <p class="field-hint">不需更換金鑰，直接選擇你手邊已加密的 <span class="mono">.tcqkey</span> 檔案寄出一份雲端信箱備份。收件信箱將納入簽章防竄改，且伺服器寄出後不留存信箱位址。</p>
+          <form class="gate-form" autocomplete="off" novalidate>
+            <div class="field">
+              <label class="field-label">選擇已加密的 .tcqkey 檔案</label>
+              <input type="file" name="existingVaultFile" accept=".tcqkey,.json,application/json" class="input input-sm" required>
+            </div>
+            <div class="field">
+              <label class="field-label">收件 Email 信箱</label>
+              <input type="email" name="targetEmail" class="input input-sm" placeholder="name@example.com" autocomplete="off" required>
+            </div>
+            <div class="inline-feedback hidden" data-role="mail-fb"></div>
+            <button type="submit" class="btn btn-sm">簽章並即寄即忘寄出</button>
+          </form>
+        `;
+        const mailForm = emailExistingSec.querySelector("form");
+        const mailFb = emailExistingSec.querySelector('[data-role="mail-fb"]');
+        const mailBtn = mailForm.querySelector('button[type="submit"]');
+        mailForm.addEventListener("submit", async (ev) => {
+          ev.preventDefault();
+          const file = mailForm.elements.existingVaultFile.files?.[0];
+          const targetEmail = String(mailForm.elements.targetEmail.value || "").trim();
+          if (!file || !targetEmail) {
+            showFeedback(mailFb, "請選擇 .tcqkey 檔案並填寫收件信箱。", "error");
+            return;
+          }
+          mailBtn.disabled = true;
+          mailBtn.textContent = "驗證密文並寄送中...";
+          showFeedback(mailFb, "");
+          try {
+            const parsed = JSON.parse(await file.text());
+            await sendEncryptedVaultToEmail(parsed, targetEmail);
+            mailForm.reset();
+            showFeedback(mailFb, `已將加密救援包寄送至 ${targetEmail}（伺服器零信箱留存）。`, "success");
+            showToast("加密救援包已寄出", { variant: "success" });
+          } catch (err) {
+            showFeedback(mailFb, err.message || "寄送失敗。", "error");
+          } finally {
+            mailBtn.disabled = false;
+            mailBtn.textContent = "簽章並即寄即忘寄出";
+          }
+        });
+        body.appendChild(emailExistingSec);
+      }
+
+      // Re-import / Switch .tcqkey Rescue Vault with pubkey verification & 2-step confirmation
+      const importSec = document.createElement("section");
+      importSec.className = "drawer-section";
+      importSec.innerHTML = `
+        <h4>匯入或切換 .tcqkey 救援包</h4>
+        <p class="field-hint">還原前將向伺服器比對門牌公鑰，確認一致後才允許覆寫此裝置資料。</p>
+        <form class="gate-form" novalidate>
+          <div class="field">
+            <label class="field-label">選擇 .tcqkey 救援檔</label>
+            <input type="file" name="vaultFile" accept=".tcqkey,.json,application/json" class="input input-sm" required>
+          </div>
+          <div class="field">
+            <label class="field-label">救援包密碼</label>
+            <input type="password" name="passphrase" class="input input-sm" placeholder="輸入封存時設定的密碼" autocomplete="current-password" required>
+          </div>
+          <div class="inline-feedback hidden" data-role="imp-fb"></div>
+          <button type="submit" class="btn btn-sm">驗證並準備還原</button>
+        </form>
+      `;
+      const impForm = importSec.querySelector("form");
+      const impFb = importSec.querySelector('[data-role="imp-fb"]');
+      const impBtn = importSec.querySelector('button[type="submit"]');
+
+      impForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const file = impForm.elements.vaultFile.files?.[0];
+        const pwd = impForm.elements.passphrase.value;
+        if (!file || !pwd) {
+          showFeedback(impFb, "請選擇救援檔並輸入密碼。", "error");
+          return;
+        }
+        impBtn.disabled = true;
+        impBtn.textContent = "解密驗證中...";
+        showFeedback(impFb, "");
+        try {
+          const parsed = JSON.parse(await file.text());
+          const decrypted = await decryptRescueVault(parsed, pwd);
+          await verifyAndCommitRestoredVault(decrypted, {
+            requireConfirmIfExisting: true,
+            onNeedConfirm: (existingId, targetId) => {
+              impFb.className = "inline-feedback error";
+              impFb.innerHTML = "";
+              const txt = document.createElement("div");
+              txt.style.marginBottom = "8px";
+              txt.textContent = `公鑰驗證通過！確定覆寫目前門牌 #${existingId} 並切換還原為 #${targetId}？`;
+              const row = document.createElement("div");
+              row.style.display = "flex";
+              row.style.gap = "8px";
+              const okBtn = document.createElement("button");
+              okBtn.type = "button";
+              okBtn.className = "btn btn-danger btn-sm";
+              okBtn.textContent = "確認覆寫還原";
+              const cancelBtn = document.createElement("button");
+              cancelBtn.type = "button";
+              cancelBtn.className = "btn btn-sm";
+              cancelBtn.textContent = "取消";
+              okBtn.addEventListener("click", async () => {
+                okBtn.disabled = true;
+                try {
+                  await verifyAndCommitRestoredVault(decrypted, { requireConfirmIfExisting: false });
+                } catch (err2) {
+                  showFeedback(impFb, err2.message || "還原失敗。", "error");
+                }
+              });
+              cancelBtn.addEventListener("click", () => showFeedback(impFb, ""));
+              row.appendChild(okBtn);
+              row.appendChild(cancelBtn);
+              impFb.appendChild(txt);
+              impFb.appendChild(row);
+            }
+          });
+        } catch (err) {
+          showFeedback(impFb, err.message || "救援包驗證失敗。", "error");
+        } finally {
+          impBtn.disabled = false;
+          impBtn.textContent = "驗證並準備還原";
+        }
+      });
+      body.appendChild(importSec);
+
+      // Archived Guests Recovery Shortcut inside Vault Drawer (R3 Medium #6)
+      const archivedCount = (state.archivedGuests || []).length;
+      const archSec = document.createElement("section");
+      archSec.className = "drawer-section";
+      archSec.innerHTML = `
+        <h4>已收納訪客匣（<span class="tabular">${archivedCount}</span>）</h4>
+        <p class="field-hint">當臨時訪客名單達上限（60 位）時，已讀訪客或溢位新訪客將自動收納於此，絕不直接刪除未讀客人的對話紀錄，可隨時還原。</p>
+        <div>
+          <button type="button" class="btn btn-sm" data-role="open-archived-guests">開啟已收納訪客匣（${archivedCount}）</button>
+        </div>
+      `;
+      archSec.querySelector('[data-role="open-archived-guests"]').addEventListener("click", openArchivedGuestsDrawer);
+      body.appendChild(archSec);
+
+      // Local Blocklist Management (Fix #3 & #17)
+      const blockSec = document.createElement("section");
+      blockSec.className = "drawer-section";
+      const blockedEntries = Object.entries(state.blockedUins || {});
+      blockSec.innerHTML = `
+        <h4>已封鎖名單管理（<span class="tabular">${blockedEntries.length}</span>）</h4>
+        <p class="field-hint">封鎖名單僅存於此裝置。被封鎖門牌送來的任何封包、敲門與 P2P 連線都會在解封前直接拒收。</p>
+      `;
+      if (blockedEntries.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "inline-feedback";
+        empty.textContent = "目前沒有已封鎖的門牌或訪客。";
+        blockSec.appendChild(empty);
+      } else {
+        for (const [uin, meta] of blockedEntries) {
+          const row = document.createElement("div");
+          row.className = "blocked-row";
+          const nick = sanitizeNick(meta?.nick || "") || getUinLabel(uin);
+          row.innerHTML = `
+            <div style="display:flex;flex-direction:column;gap:2px;min-width:0;">
+              <span style="font-weight:600;">${escapeHtml(nick)}</span>
+              <span class="field-hint mono">${escapeHtml(getUinLabel(uin))}</span>
+            </div>
+            <button type="button" class="btn btn-sm">解除封鎖</button>
+          `;
+          row.querySelector("button").addEventListener("click", async () => {
+            delete state.blockedUins[uin];
+            unblockedInThisTab.add(uin);
+            removedInThisTab.delete(uin);
+            await persistState();
+            showToast(`已解除封鎖 ${getUinLabel(uin)}`, { variant: "success" });
+            openVaultDrawer();
+          });
+          blockSec.appendChild(row);
+        }
+      }
+      body.appendChild(blockSec);
+    }
+
+    // Inline 2-step sign out / wipe local data without blocking dialogs
+    const dangerSec = document.createElement("section");
+    dangerSec.className = "drawer-section";
+    dangerSec.innerHTML = `
+      <h4>裝置資料管理</h4>
+      <p class="field-hint">登出將清除此瀏覽器內的金鑰與本機對話紀錄。請務必先確認你已妥善保存 .tcqkey 救援包，否則門牌將無法找回。</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;" data-role="step1">
+        <button type="button" class="btn btn-danger btn-sm" data-role="arm-logout">登出並清除此裝置資料</button>
+      </div>
+      <div class="inline-feedback error hidden" data-role="step2">
+        <div style="margin-bottom:8px;">確定已備份 .tcqkey 救援包？清除後無法復原。</div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn btn-danger btn-sm" data-role="confirm-logout">確認清除並返回首頁</button>
+          <button type="button" class="btn btn-sm" data-role="cancel-logout">取消</button>
+        </div>
+      </div>
+    `;
+
+    const step1 = dangerSec.querySelector('[data-role="step1"]');
+    const step2 = dangerSec.querySelector('[data-role="step2"]');
+    dangerSec.querySelector('[data-role="arm-logout"]').addEventListener("click", () => {
+      step1.classList.add("hidden");
+      step2.classList.remove("hidden");
+    });
+    dangerSec.querySelector('[data-role="cancel-logout"]').addEventListener("click", () => {
+      step2.classList.add("hidden");
+      step1.classList.remove("hidden");
+    });
+    dangerSec.querySelector('[data-role="confirm-logout"]').addEventListener("click", async () => {
+      disconnectWebSocket();
+      closeAllP2P();
+      const prevLogoutUin = state.identity?.id || "";
+      if (gdrivePushDebounceTimer) {
+        clearTimeout(gdrivePushDebounceTimer);
+        gdrivePushDebounceTimer = null;
+      }
+      gdriveCfg = null;
+      clearCachedDriveAccessToken();
+      if (prevLogoutUin) {
+        await dbDelete(DB_KEY_GDRIVE_PREFIX + prevLogoutUin);
+      }
+      await dbDelete(DB_KEY_CITIZEN);
+      if (syncChannel) {
+        syncChannel.postMessage({ type: "state-updated", tabId: TAB_ID, ts: Date.now() });
+      }
+      try {
+        sessionStorage.removeItem(SS_GUEST_KEY);
+      } catch {
+        // Ignore
+      }
+      state = createEmptyState();
+      presenceMap.clear();
+      unreadMap.clear();
+      composerDrafts.clear();
+      removedInThisTab.clear();
+      unblockedInThisTab.clear();
+      archivedGuestMutatedUins.clear();
+      closeDrawer();
+      if (window.location.pathname !== "/") {
+        window.history.replaceState({}, "", "/");
+      }
+      showGateView();
+      showToast("已清除本機裝置資料");
+    });
+
+    body.appendChild(dangerSec);
+  }, { keepBackupJwks: Boolean(activeBackup) });
+}
+
+function openArchivedGuestsDrawer() {
+  if (!state.identity || state.identity.isGuest) return;
+
+  openDrawer(`已收納訪客匣（${(state.archivedGuests || []).length}）`, (body) => {
+    const sec = document.createElement("section");
+    sec.className = "drawer-section";
+    const list = state.archivedGuests || [];
+    sec.innerHTML = `
+      <h4>可復原之收納訪客對話（<span class="tabular">${list.length}</span> / ${MAX_ARCHIVED_GUESTS}）</h4>
+      <p class="field-hint">每位被收納的訪客皆保留最近 30 則文字訊息。點選「還原至名單」即可將對方移回左側臨時分層並繼續對話。</p>
+    `;
+
+    if (list.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "inline-feedback";
+      empty.textContent = "目前沒有已收納的訪客對話。";
+      sec.appendChild(empty);
+    } else {
+      for (const entry of list) {
+        const contact = entry?.contact;
+        if (!contact?.uin) continue;
+        const msgs = Array.isArray(entry.messages) ? entry.messages : [];
+        const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+        const preview = lastMsg?.text
+          ? String(lastMsg.text).slice(0, 64)
+          : "（無文字訊息摘要）";
+
+        const row = document.createElement("div");
+        row.className = "blocked-row";
+        row.style.flexDirection = "column";
+        row.style.alignItems = "stretch";
+        row.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+              <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(getDisplayNick(contact))}</strong>
+              <span class="uin-code">${escapeHtml(contact.uin)}</span>
+            </div>
+            <span class="field-hint mono">${escapeHtml(formatTime(entry.archivedAt))}</span>
+          </div>
+          <div class="field-hint" style="margin:4px 0 8px;word-break:break-word;">${escapeHtml(preview)}</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm btn-primary" data-act="restore">還原至名單</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-act="delete">永久刪除</button>
+          </div>
+        `;
+
+        row.querySelector('[data-act="restore"]').addEventListener("click", async () => {
+          const uin = contact.uin;
+          removedInThisTab.delete(uin);
+          archivedGuestMutatedUins.add(uin);
+          state.archivedGuests = (state.archivedGuests || []).filter((a) => a?.contact?.uin !== uin);
+          state.contacts[uin] = { ...contact, tier: "other", isGuest: true, unread: 0 };
+          state.chats[uin] = [...(state.chats[uin] || []), ...msgs];
+          await persistState();
+          renderRoster();
+          closeDrawer();
+          selectPeerChat(uin);
+          showToast(`已將 ${getDisplayNick(contact)}（${uin}）還原至聯絡人名單`, { variant: "success" });
+        });
+
+        row.querySelector('[data-act="delete"]').addEventListener("click", async () => {
+          const uin = contact.uin;
+          archivedGuestMutatedUins.add(uin);
+          state.archivedGuests = (state.archivedGuests || []).filter((a) => a?.contact?.uin !== uin);
+          await persistState();
+          renderRoster();
+          openArchivedGuestsDrawer();
+          showToast(`已永久刪除收納訪客 ${uin}`);
+        });
+
+        sec.appendChild(row);
+      }
+    }
+
+    body.appendChild(sec);
+  });
+}
+
+function openPostRegisterDrawer(uin, newInvites, backupJwks = null) {
+  openDrawer(`歡迎入籍 · 門牌 #${uin}`, (body) => {
+    const welcome = document.createElement("section");
+    welcome.className = "drawer-section";
+    welcome.innerHTML = `
+      <div class="inline-feedback success">
+        你的永久門牌 <strong>#${escapeHtml(uin)}</strong> 已完成 Ed25519 簽章註冊，直連網址為 <span class="mono">${escapeHtml(window.location.origin)}/${escapeHtml(uin)}</span>。
+      </div>
+      <p class="field-hint">請務必現在就設定至少 12 字元密碼並下載 .tcqkey 救援包！關閉此面板後，瀏覽器中的私鑰將完全鎖定為不可匯出狀態以防範 XSS 竊取。</p>
+    `;
+    body.appendChild(welcome);
+
+    buildVaultBackupSection(body, "第一步：立即備份 .tcqkey 救援包", backupJwks || ephemeralBackupJwks);
+    buildGoogleDriveSyncSection(body, backupJwks || ephemeralBackupJwks);
+    buildWebPushNotificationSection(body);
+
+    if (newInvites.length > 0) {
+      const invSec = document.createElement("section");
+      invSec.className = "drawer-section";
+      invSec.innerHTML = `<h4>你獲贈的 ${newInvites.length} 組新邀請碼</h4>`;
+      for (const code of newInvites) {
+        const row = document.createElement("div");
+        row.className = "invite-wallet-row";
+        row.innerHTML = `
+          <span class="mono" style="font-weight:600;">${escapeHtml(code)}</span>
+          <button type="button" class="btn btn-sm">複製</button>
+        `;
+        row.querySelector("button").addEventListener("click", () => copyToClipboard(code, "邀請碼已複製"));
+        invSec.appendChild(row);
+      }
+      body.appendChild(invSec);
+    } else {
+      const claimHintSec = document.createElement("section");
+      claimHintSec.className = "drawer-section";
+      claimHintSec.innerHTML = `
+        <h4>專屬邀請碼領取規則</h4>
+        <div class="inline-feedback">
+          為防範自動化腳本刷號，新門牌註冊滿 7 天且具跨日上線紀錄後，可於「邀請碼錢包」一鍵領取 3 張專屬邀請碼。
+        </div>
+      `;
+      body.appendChild(claimHintSec);
+    }
+  }, { keepBackupJwks: true });
+}
+
+function openInvitesDrawer() {
+  if (!state.identity || state.identity.isGuest) return;
+
+  openDrawer("邀請碼錢包", (body) => {
+    const listSec = document.createElement("section");
+    listSec.className = "drawer-section";
+    const invites = state.invites || [];
+    const unusedCount = getUnusedInvites().length;
+
+    listSec.innerHTML = `
+      <h4>可用邀請碼（<span class="tabular">${unusedCount}</span> / <span class="tabular">${invites.length}</span>）</h4>
+      <p class="field-hint">伺服器不記錄邀請碼由誰簽發或由誰兌換，也不在雲端保存你的通訊錄。你也可以在對話視窗內直接點選「贈送邀請碼」送給臨時訪客。</p>
+    `;
+
+    if (invites.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "inline-feedback";
+      empty.textContent = "目前錢包內尚無邀請碼。";
+      listSec.appendChild(empty);
+    } else {
+      for (const inv of invites) {
+        const row = document.createElement("div");
+        const isUsed = Boolean(inv.used || inv.giftedTo);
+        row.className = `invite-wallet-row${isUsed ? " used" : ""}`;
+        const statusText = inv.giftedTo ? `已贈送給 ${getUinLabel(inv.giftedTo)}` : inv.used ? "已標記使用" : "可使用";
+
+        row.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:2px;">
+            <span class="mono" style="font-weight:600;">${escapeHtml(inv.code)}</span>
+            <span class="field-hint">${escapeHtml(statusText)}</span>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn btn-sm" data-act="copy">複製</button>
+            ${!isUsed ? `<button type="button" class="btn btn-sm btn-ghost" data-act="mark">標記已用</button>` : ""}
+          </div>
+        `;
+        row.querySelector('[data-act="copy"]').addEventListener("click", () => {
+          copyToClipboard(inv.code, "邀請碼已複製");
+        });
+        const markBtn = row.querySelector('[data-act="mark"]');
+        if (markBtn) {
+          markBtn.addEventListener("click", async () => {
+            inv.used = true;
+            await persistState();
+            renderInviteCount();
+            openInvitesDrawer();
+          });
+        }
+        listSec.appendChild(row);
+      }
+    }
+    body.appendChild(listSec);
+
+    // Mature 7-Day Invite Claim Panel (POST /api/claim-invites — R3 High #3)
+    const claimSec = document.createElement("section");
+    claimSec.className = "drawer-section";
+    claimSec.innerHTML = `
+      <h4>專屬邀請碼領取（滿 7 天可領 3 張）</h4>
+      <p class="field-hint">為防範自動化腳本刷號，新門牌註冊滿 7 天且具跨日上線紀錄後，可於此處一鍵領取 3 張專屬邀請碼。</p>
+      <div class="inline-feedback hidden" data-role="claim-fb"></div>
+      <div>
+        <button type="button" class="btn btn-primary btn-sm" data-role="btn-claim-invites">簽章申請領取 3 張邀請碼</button>
+      </div>
+    `;
+    const claimFb = claimSec.querySelector('[data-role="claim-fb"]');
+    const claimBtn = claimSec.querySelector('[data-role="btn-claim-invites"]');
+
+    claimBtn.addEventListener("click", async () => {
+      claimBtn.disabled = true;
+      claimBtn.textContent = "簽章申請中...";
+      showFeedback(claimFb, "");
+      try {
+        const ts = Date.now();
+        const sig = await signText(`claim-invites:${state.identity.id}:${ts}`, getSigningKey(state.identity));
+        const res = await apiFetch("/api/claim-invites", {
+          method: "POST",
+          body: { uin: state.identity.id, ts, sig }
+        });
+        const claimed = (res.invites || []).map((code) => ({
+          code,
+          used: false,
+          giftedTo: null,
+          createdAt: Date.now()
+        }));
+        state.invites = [...claimed, ...(state.invites || [])];
+        await persistState();
+        renderInviteCount();
+        showToast(`已成功領取 ${claimed.length} 張專屬邀請碼`, { variant: "success" });
+        openInvitesDrawer();
+      } catch (err) {
+        showFeedback(claimFb, err.message || "目前尚未符合領取資格。", "error");
+        claimBtn.disabled = false;
+        claimBtn.textContent = "簽章申請領取 3 張邀請碼";
+      }
+    });
+    body.appendChild(claimSec);
+
+    // Strictly Founder #101 ONLY admin panels (Fix #6 — legacy #10001 excluded)
+    if (state.identity.id === "101") {
+      // 1. Site-wide Invite-Only Toggle
+      const adminSec = document.createElement("section");
+      adminSec.className = "drawer-section";
+      adminSec.innerHTML = `
+        <h4>全站入籍模式控制（#101 管理權限）</h4>
+        <div class="admin-mode-card">
+          <div class="kv-line">
+            <span class="kv-key">目前模式</span>
+            <span class="kv-val" data-role="admin-mode-label">正在讀取伺服器設定...</span>
+          </div>
+          <div class="inline-feedback hidden" data-role="admin-fb"></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm btn-primary" data-role="admin-toggle-btn" disabled>讀取中...</button>
+          </div>
+        </div>
+      `;
+      const modeLabel = adminSec.querySelector('[data-role="admin-mode-label"]');
+      const adminFb = adminSec.querySelector('[data-role="admin-fb"]');
+      const toggleBtn = adminSec.querySelector('[data-role="admin-toggle-btn"]');
+      let currentRequireInvite = Boolean(serverInfo?.requireInvite);
+
+      const syncAdminToggleUi = (reqInv) => {
+        currentRequireInvite = Boolean(reqInv);
+        modeLabel.textContent = currentRequireInvite
+          ? "強制邀請碼制（新用戶須持有效邀請碼）"
+          : "開放自由領號（PoW 防護）";
+        toggleBtn.textContent = currentRequireInvite
+          ? "切換為開放自由領號（PoW 防護）"
+          : "切換為強制邀請碼制";
+        toggleBtn.disabled = false;
+      };
+
+      apiFetch("/api/info")
+        .then((info) => {
+          serverInfo = info;
+          syncAdminToggleUi(info.requireInvite);
+        })
+        .catch(() => {
+          syncAdminToggleUi(currentRequireInvite);
+        });
+
+      toggleBtn.addEventListener("click", async () => {
+        const nextVal = !currentRequireInvite;
+        toggleBtn.disabled = true;
+        toggleBtn.textContent = "簽章更新中...";
+        showFeedback(adminFb, "");
+        try {
+          const ts = Date.now();
+          const sigPayload = `admin-settings:101:${nextVal ? 1 : 0}:${ts}`;
+          const sig = await signText(sigPayload, getSigningKey(state.identity));
+          const res = await apiFetch("/api/admin/settings", {
+            method: "POST",
+            body: { uin: "101", requireInvite: nextVal, ts, sig }
+          });
+          if (serverInfo) serverInfo.requireInvite = Boolean(res.requireInvite);
+          syncAdminToggleUi(res.requireInvite);
+          showFeedback(
+            adminFb,
+            res.requireInvite ? "已切換為強制邀請碼制。" : "已切換為開放自由領號（PoW 防護）。",
+            "success"
+          );
+          showToast(
+            res.requireInvite ? "全站已切換為強制邀請碼制" : "全站已切換為開放自由領號",
+            { variant: "success" }
+          );
+        } catch (err) {
+          showFeedback(adminFb, err.message || "更新全站設定失敗。", "error");
+          syncAdminToggleUi(currentRequireInvite);
+        }
+      });
+
+      body.appendChild(adminSec);
+
+      // 2. Founder #101 Reserved UIN Invite Minting
+      const mintSec = document.createElement("section");
+      mintSec.className = "drawer-section";
+      mintSec.innerHTML = `
+        <h4>創始門牌 #101 簽發保留號邀請碼</h4>
+        <p class="field-hint">可指定 0–99 保留號段門牌（例如 7、88），產生專屬保留邀請碼送給指定對象。</p>
+        <form class="gate-form" novalidate>
+          <div style="display:grid;grid-template-columns:100px 1fr;gap:8px;">
+            <div class="field">
+              <label class="field-label">數量</label>
+              <input type="number" name="count" class="input input-sm mono" min="1" max="20" value="3">
+            </div>
+            <div class="field">
+              <label class="field-label">保留門牌（選填）</label>
+              <input type="text" name="reservedUin" class="input input-sm mono" placeholder="留空為一般號">
+            </div>
+          </div>
+          <div class="inline-feedback hidden" data-role="mint-fb"></div>
+          <button type="submit" class="btn btn-primary btn-sm">簽發新邀請碼</button>
+        </form>
+      `;
+
+      const form = mintSec.querySelector("form");
+      const fb = mintSec.querySelector('[data-role="mint-fb"]');
+      const btn = mintSec.querySelector('button[type="submit"]');
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const count = Math.max(1, Math.min(20, Number(form.elements.count.value) || 3));
+        const reservedUin = form.elements.reservedUin.value.trim() || null;
+
+        btn.disabled = true;
+        btn.textContent = "簽章簽發中...";
+        showFeedback(fb, "");
+
+        try {
+          const ts = Date.now();
+          const sigText = `mint:101:${count}:${reservedUin || ""}:${ts}`;
+          const sig = await signText(sigText, getSigningKey(state.identity));
+          const res = await apiFetch("/api/mint-invites", {
+            method: "POST",
+            body: { uin: "101", count, reservedUin, ts, sig }
+          });
+
+          const created = (res.invites || []).map((code) => ({
+            code,
+            used: false,
+            giftedTo: null,
+            createdAt: Date.now()
+          }));
+          state.invites = [...created, ...(state.invites || [])];
+          await persistState();
+          renderInviteCount();
+          showToast(`已簽發 ${created.length} 組新邀請碼`, { variant: "success" });
+          openInvitesDrawer();
+        } catch (err) {
+          showFeedback(fb, err.message || "簽發失敗。", "error");
+          btn.disabled = false;
+          btn.textContent = "簽發新邀請碼";
+        }
+      });
+
+      body.appendChild(mintSec);
+    }
+  });
+}
+
+function openGiftInviteDrawer() {
+  if (!activePeerUin || !state.contacts[activePeerUin] || state.identity?.isGuest) return;
+  const targetPeer = activePeerUin;
+  const peer = state.contacts[targetPeer];
+  const unused = getUnusedInvites();
+
+  openDrawer(`贈送邀請碼給 ${getDisplayNick(peer)}`, (body) => {
+    const sec = document.createElement("section");
+    sec.className = "drawer-section";
+
+    const optionsHtml = unused
+      .map((inv) => `<option value="${escapeHtml(inv.code)}">${escapeHtml(inv.code)}</option>`)
+      .join("");
+
+    sec.innerHTML = `
+      <p class="field-hint">邀請碼將以密封加密卡片傳送至對話中。若對方為臨時訪客，可於卡片上點選一鍵升級為正式 3 位數（100–999）公民門牌並完整保留聊天紀錄。</p>
+      <form class="gate-form" novalidate>
+        ${unused.length > 0 ? `
+          <div class="field">
+            <label class="field-label">從邀請碼錢包選擇</label>
+            <select name="walletCode" class="select select-sm mono">${optionsHtml}</select>
+          </div>
+        ` : `
+          <div class="inline-feedback">錢包目前沒有未使用的邀請碼，你仍可手動貼上一組邀請碼。</div>
+        `}
+        <div class="field">
+          <label class="field-label">或手動輸入邀請碼</label>
+          <input type="text" name="customCode" class="input input-sm mono" placeholder="TCQ-XXXX-YYYY">
+        </div>
+        <div class="field">
+          <label class="field-label">附言</label>
+          <input type="text" name="note" class="input input-sm" value="送你一張正式公民門牌邀請碼，歡迎常駐 TCQ。">
+        </div>
+        <div class="inline-feedback hidden" data-role="gift-fb"></div>
+        <button type="submit" class="btn btn-primary">密封傳送邀請碼卡片</button>
+      </form>
+    `;
+
+    const form = sec.querySelector("form");
+    const fb = sec.querySelector('[data-role="gift-fb"]');
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const custom = form.elements.customCode.value.trim();
+      const selected = form.elements.walletCode ? form.elements.walletCode.value : "";
+      const code = custom || selected;
+      const note = form.elements.note.value.trim() || "送你一張正式公民門牌邀請碼。";
+
+      if (!code) {
+        showFeedback(fb, "請選擇或輸入一組邀請碼。", "error");
+        return;
+      }
+
+      try {
+        const packetId = randomId(10);
+        const { ts, via } = await sendSealedPacket(targetPeer, {
+          kind: "invite-gift",
+          body: { inviteCode: code, note },
+          id: packetId,
+          ephemeral: false
+        });
+
+        if (via === "relay") {
+          pendingRelayReqs.set(packetId, { peerUin: targetPeer, msgId: packetId });
+        }
+
+        const match = (state.invites || []).find((i) => i.code === code);
+        if (match) {
+          match.giftedTo = targetPeer;
+        }
+
+        appendOrUpdateMessage(targetPeer, {
+          id: packetId,
+          dir: "out",
+          kind: "invite-gift",
+          inviteCode: code,
+          note,
+          ts,
+          via,
+          delivery: via === "p2p" ? "p2p" : "sending"
+        });
+
+        await persistState();
+        renderInviteCount();
+        closeDrawer();
+        playNoteTick();
+        showToast("已將邀請碼卡片密封送出", { variant: "success" });
+      } catch (err) {
+        showFeedback(fb, err.message || "傳送邀請碼失敗。", "error");
+      }
+    });
+
+    body.appendChild(sec);
+  });
+}
+
+function openGuestUpgradeDrawer(prefillInvite = "") {
+  if (!state.identity?.isGuest) return;
+  openDrawer("自由領號升級正式門牌", (body) => {
+    const sec = document.createElement("section");
+    sec.className = "drawer-section";
+    sec.innerHTML = `
+      <p class="field-hint" data-role="up-lead">系統將沿用你目前的加密金鑰領取 3 位數（100–999）永久門牌，並完整保留剛才的對話紀錄。</p>
+      <form class="gate-form" novalidate>
+        <div class="field">
+          <label class="field-label">自選門牌號碼（限定 100–999，0–99 為保留號段）</label>
+          <div style="display:grid;grid-template-columns:1fr auto;gap:8px;">
+            <input type="text" name="desiredUin" class="input mono" inputmode="numeric" maxlength="3" placeholder="100 至 999" required>
+            <button type="button" class="btn" data-role="up-random">隨機換號</button>
+          </div>
+          <span class="field-hint" data-role="up-hint">正在為你隨機挑選未使用的 3 位數門牌...</span>
+        </div>
+        <div class="field">
+          <label class="field-label" data-role="up-invite-label">邀請碼（選填，可留空）</label>
+          <input type="text" name="code" class="input mono" placeholder="免填即可升級" value="${escapeHtml(prefillInvite)}">
+        </div>
+        <div class="turnstile-slot hidden" data-role="up-turnstile"></div>
+        <div class="inline-feedback hidden" data-role="up-fb"></div>
+        <button type="submit" class="btn btn-primary">領取正式門牌並保留對話</button>
+      </form>
+    `;
+
+    const form = sec.querySelector("form");
+    const uinInput = form.elements.desiredUin;
+    const randBtn = sec.querySelector('[data-role="up-random"]');
+    const hintEl = sec.querySelector('[data-role="up-hint"]');
+    const inviteLbl = sec.querySelector('[data-role="up-invite-label"]');
+    const tsBox = sec.querySelector('[data-role="up-turnstile"]');
+    const fb = sec.querySelector('[data-role="up-fb"]');
+    const btn = sec.querySelector('button[type="submit"]');
+    let upTurnstileToken = "";
+    let upTurnstileWidgetId = null;
+
+    apiFetch("/api/info")
+      .then(async (info) => {
+        serverInfo = info;
+        if (info.requireInvite) {
+          inviteLbl.textContent = "邀請碼（必填，目前採邀請制入籍）";
+          form.elements.code.placeholder = "請輸入有效邀請碼";
+        }
+        if (info.turnstileSiteKey) {
+          upTurnstileWidgetId = await mountTurnstileWidget(tsBox, info.turnstileSiteKey, (t) => {
+            upTurnstileToken = t;
+          });
+        }
+      })
+      .catch(() => {});
+
+    suggestRandomUinToField(uinInput, hintEl);
+    randBtn.addEventListener("click", () => suggestRandomUinToField(uinInput, hintEl));
+
+    let checkTimer = null;
+    uinInput.addEventListener("input", () => {
+      clearTimeout(checkTimer);
+      checkTimer = setTimeout(() => checkCandidateUinInline(uinInput.value, hintEl), 220);
+    });
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      btn.disabled = true;
+      btn.textContent = "正在取得安全挑戰...";
+      const ok = await upgradeGuestWithInvite(
+        form.elements.code.value,
+        fb,
+        uinInput.value,
+        upTurnstileToken,
+        btn
+      );
+      if (!ok) {
+        if (upTurnstileWidgetId !== null && window.turnstile?.reset) {
+          try {
+            window.turnstile.reset(upTurnstileWidgetId);
+          } catch {
+            // Ignore
+          }
+          upTurnstileToken = "";
+        }
+        btn.disabled = false;
+        btn.textContent = "領取正式門牌並保留對話";
+      }
+    });
+
+    body.appendChild(sec);
+  });
+}
+
+/* ==========================================================================
+   Contact Removal & Local Blocklist (Inline Two-Click Confirmation)
+   ========================================================================== */
+
+function resetRemoveConfirm() {
+  removeConfirmArmedFor = null;
+  clearTimeout(removeConfirmTimer);
+  dom.btnRemoveContact.textContent = "移除";
+  dom.btnRemoveContact.classList.remove("btn-danger");
+  dom.btnRemoveContact.classList.add("btn-ghost");
+}
+
+function resetBlockConfirm() {
+  blockConfirmArmedFor = null;
+  clearTimeout(blockConfirmTimer);
+  if (!dom.btnBlockContact) return;
+  dom.btnBlockContact.textContent = "封鎖";
+  dom.btnBlockContact.classList.remove("btn-danger");
+  dom.btnBlockContact.classList.add("btn-ghost");
+}
+
+async function handleBlockContactClick() {
+  if (!activePeerUin || !state.contacts[activePeerUin] || state.identity?.isGuest) return;
+
+  if (blockConfirmArmedFor !== activePeerUin) {
+    resetRemoveConfirm();
+    blockConfirmArmedFor = activePeerUin;
+    dom.btnBlockContact.textContent = "確認封鎖？";
+    dom.btnBlockContact.classList.remove("btn-ghost");
+    dom.btnBlockContact.classList.add("btn-danger");
+    clearTimeout(blockConfirmTimer);
+    blockConfirmTimer = setTimeout(resetBlockConfirm, 4000);
+    return;
+  }
+
+  const target = activePeerUin;
+  const peer = state.contacts[target];
+  if (!state.blockedUins) state.blockedUins = {};
+  state.blockedUins[target] = {
+    uin: target,
+    nick: getDisplayNick(peer),
+    blockedAt: Date.now()
+  };
+
+  closePeerP2P(target);
+  delete state.contacts[target];
+  removedInThisTab.add(target);
+  unblockedInThisTab.delete(target);
+  unreadMap.delete(target);
+  presenceMap.delete(target);
+  composerDrafts.delete(target);
+  clearPeerTyping(target);
+  activePeerUin = null;
+  mobileStageOpen = false;
+  resetBlockConfirm();
+
+  await persistState();
+  sendWatchList();
+  renderRoster();
+  switchNav("chat");
+  showToast(`已封鎖 ${getUinLabel(target)}，未來所有封包將自動拒收`, { variant: "error" });
+}
+
+async function handleRemoveContactClick() {
+  if (!activePeerUin || !state.contacts[activePeerUin]) return;
+
+  if (removeConfirmArmedFor !== activePeerUin) {
+    resetBlockConfirm();
+    removeConfirmArmedFor = activePeerUin;
+    dom.btnRemoveContact.textContent = "確認移除？";
+    dom.btnRemoveContact.classList.remove("btn-ghost");
+    dom.btnRemoveContact.classList.add("btn-danger");
+    clearTimeout(removeConfirmTimer);
+    removeConfirmTimer = setTimeout(resetRemoveConfirm, 4000);
+    return;
+  }
+
+  const target = activePeerUin;
+  delete state.contacts[target];
+  removedInThisTab.add(target);
+  unreadMap.delete(target);
+  composerDrafts.delete(target);
+  closePeerP2P(target);
+  activePeerUin = null;
+  mobileStageOpen = false;
+  resetRemoveConfirm();
+
+  await persistState();
+  sendWatchList();
+  renderRoster();
+  switchNav("chat");
+  showToast(`已從本機名單移除 ${getUinLabel(target)}`);
+}
+
+/* ==========================================================================
+   Global Event Bindings
+   ========================================================================== */
+
+function bindGlobalEvents() {
+  // Theme & Audio
+  dom.themeSelect.addEventListener("change", (e) => applyTheme(e.target.value));
+  if (dom.btnThemeCustomizer) {
+    dom.btnThemeCustomizer.addEventListener("click", openThemeCustomizerDrawer);
+  }
+  if (dom.wsPill) {
+    dom.wsPill.addEventListener("click", () => {
+      if (!wsConnected && state.identity) {
+        dom.wsPill.style.cursor = "";
+        wsReconnectAttempt = 0;
+        connectWebSocket();
+      }
+    });
+  }
+  dom.btnAudioToggle.addEventListener("click", () => {
+    toggleMuted();
+    updateAudioButton();
+    if (!isMuted()) playNoteTick();
+  });
+
+  // Brand Home Link
+  dom.brandHomeLink.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (state.identity && !state.identity.isGuest) {
+      mobileStageOpen = false;
+      switchNav("chat");
+    } else if (state.identity?.isGuest) {
+      window.history.pushState({}, "", "/");
+      state = createEmptyState();
+      showGateView();
+    } else {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  });
+
+  // Manual WS Reconnect on status pill click
+  dom.wsPill.addEventListener("click", () => {
+    if (!wsAuthed && state.identity) {
+      disconnectWebSocket();
+      connectWebSocket();
+      showToast("正在重新連線至中繼伺服器...");
+    }
+  });
+
+  // Top Navigation
+  for (const btn of dom.primaryNav.querySelectorAll(".nav-tab")) {
+    btn.addEventListener("click", () => switchNav(btn.dataset.nav));
+  }
+
+  dom.btnVaultTop.addEventListener("click", openVaultDrawer);
+  dom.btnRosterVault.addEventListener("click", openVaultDrawer);
+  dom.btnEmptyBackup.addEventListener("click", openVaultDrawer);
+
+  dom.btnInvitesTop.addEventListener("click", openInvitesDrawer);
+  dom.btnRosterInvites.addEventListener("click", openInvitesDrawer);
+
+  dom.btnEmptyOpenPlaza.addEventListener("click", () => switchNav("plaza"));
+
+  // Guest Banner
+  dom.btnGuestUpgrade.addEventListener("click", () => openGuestUpgradeDrawer());
+  dom.btnGuestExit.addEventListener("click", () => {
+    window.history.pushState({}, "", "/");
+    state = createEmptyState();
+    showGateView();
+  });
+
+  // Gate Tabs & Editorial Homepage Interactive Controls
+  const activateGateTab = (target) => {
+    $("gate-tab-redeem")?.classList.toggle("hidden", target !== "redeem");
+    $("gate-tab-restore")?.classList.toggle("hidden", target !== "restore");
+    if (dom.claimWinTitle) {
+      dom.claimWinTitle.textContent = target === "restore" ? "還原既有號碼" : "領號";
+    }
+  };
+
+  for (const tabBtn of document.querySelectorAll("[data-gate-tab]")) {
+    tabBtn.addEventListener("click", () => activateGateTab(tabBtn.dataset.gateTab));
+  }
+
+  if (dom.btnHeroGo) {
+    dom.btnHeroGo.addEventListener("click", (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+      const takenUin = dom.btnHeroGo.dataset.takenUin;
+      if (takenUin) {
+        e.preventDefault();
+        window.history.pushState({}, "", `/${takenUin}`);
+        enterInstantGuestMode(takenUin);
+        return;
+      }
+      e.preventDefault();
+      activateGateTab("redeem");
+      $("get")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      setTimeout(() => dom.regNick?.focus(), 320);
+    });
+  }
+
+  if (dom.btnHeroReroll) {
+    dom.btnHeroReroll.addEventListener("click", async () => {
+      await suggestRandomUinToField(dom.regUin, dom.regUinHint);
+      if (dom.heroUin) {
+        dom.heroUin.focus();
+        dom.heroUin.select();
+      }
+    });
+  }
+
+  if (dom.btnHeroChat100) {
+    dom.btnHeroChat100.addEventListener("click", (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+      e.preventDefault();
+      window.history.pushState({}, "", "/100");
+      enterInstantGuestMode("100");
+    });
+  }
+
+  if (dom.btnToggleInviteField && dom.regInviteFold) {
+    dom.btnToggleInviteField.addEventListener("click", () => {
+      const nextHidden = !dom.regInviteFold.classList.contains("hidden");
+      dom.regInviteFold.classList.toggle("hidden", nextHidden);
+      dom.btnToggleInviteField.setAttribute("aria-expanded", String(!nextHidden));
+      if (!nextHidden) dom.regInvite?.focus();
+    });
+  }
+
+  for (const chip of document.querySelectorAll("[data-footer-theme]")) {
+    chip.addEventListener("click", () => {
+      applyTheme(chip.dataset.footerTheme);
+    });
+  }
+
+  if (dom.btnFooterPrivacy) {
+    dom.btnFooterPrivacy.addEventListener("click", () => openPrivacyPolicyDrawer());
+  }
+  if (dom.btnFooterTerms) {
+    dom.btnFooterTerms.addEventListener("click", () => openTermsDisclaimerDrawer());
+  }
+
+  if (dom.btnRandomUin) {
+    dom.btnRandomUin.addEventListener("click", () => {
+      suggestRandomUinToField(dom.regUin, dom.regUinHint);
+    });
+  }
+
+  let sharedUinTimer = null;
+  const bindTwoWayUinInput = (el) => {
+    if (!el) return;
+    el.addEventListener("input", () => {
+      const clean = el.value.replace(/\D/g, "").slice(0, 3);
+      el.value = clean;
+      syncClaimDoorplatePreview(clean);
+      clearTimeout(sharedUinTimer);
+      sharedUinTimer = setTimeout(() => {
+        checkHeroAndFormUin(clean);
+      }, 200);
+    });
+  };
+  bindTwoWayUinInput(dom.heroUin);
+  bindTwoWayUinInput(dom.regUin);
+  if (dom.heroUin) {
+    dom.heroUin.addEventListener("focus", () => dom.heroUin.select());
+  }
+
+  dom.btnRunBootstrap.addEventListener("click", handleBootstrap);
+  dom.formRegister.addEventListener("submit", handleRegisterSubmit);
+  dom.formRestore.addEventListener("submit", handleRestoreSubmit);
+  if (dom.formGdriveRestore) {
+    dom.formGdriveRestore.addEventListener("submit", handleGoogleDriveRestoreSubmit);
+  }
+
+  // Self Card Controls
+  dom.btnCopyMyLink.addEventListener("click", () => {
+    if (!state.identity) return;
+    const url = `${window.location.origin}/${state.identity.id}`;
+    copyToClipboard(url, `已複製門牌直連網址 ${url}`);
+  });
+
+  const saveNick = async () => {
+    const nick = dom.selfNickInput.value.trim();
+    state.profile.nick = nick || getUinLabel(state.identity?.id);
+    if (!state.presence.plazaNick) {
+      state.presence.plazaNick = state.profile.nick;
+    }
+    await persistState();
+    showToast("本機暱稱已更新", { variant: "success" });
+  };
+  dom.btnSaveNick.addEventListener("click", saveNick);
+  dom.selfNickInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      saveNick();
+    }
+  });
+
+  dom.selfStatusSelect.addEventListener("change", async () => {
+    const next = dom.selfStatusSelect.value;
+    state.presence.status = next;
+    if (next !== "chat") {
+      state.presence.plazaVisible = false;
+    }
+    if (next === "invisible") {
+      closeAllP2P();
+    }
+    await persistState();
+    renderSelfCard();
+    if (activePeerUin) renderChatHeader();
+    sendPresenceUpdate();
+  });
+
+  let statusTextTimer = null;
+  dom.selfStatusText.addEventListener("input", () => {
+    state.presence.statusText = dom.selfStatusText.value.trim();
+    clearTimeout(statusTextTimer);
+    statusTextTimer = setTimeout(async () => {
+      await persistState();
+      sendPresenceUpdate();
+    }, 550);
+  });
+
+  // Add Contact
+  dom.formAddContact.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const ok = await openOrAddContactByUin(dom.addUinInput.value, dom.addTierSelect.value);
+    if (ok) {
+      dom.addUinInput.value = "";
+    }
+  });
+
+  // Chat Header Controls
+  dom.btnMobileBack.addEventListener("click", () => {
+    mobileStageOpen = false;
+    dom.workspace.classList.remove("mobile-stage-open");
+  });
+
+  dom.chatTransportBadge.addEventListener("click", () => {
+    if (!activePeerUin) return;
+    if (!isTrustedForP2P(activePeerUin)) {
+      showToast("為保護你的真實 IP 位址，WebRTC P2P 直連僅開放給「摯友」與「工作」分層（且非隱身狀態）。");
+      return;
+    }
+    if (isPeerOnline(activePeerUin)) {
+      maybeInitiateP2P(activePeerUin);
+      showToast("已嘗試建立 WebRTC P2P 直連通道");
+    }
+  });
+
+  dom.btnLiveTypingToggle.addEventListener("click", () => {
+    if (!activePeerUin) return;
+    const next = !liveTypingEnabled.get(activePeerUin);
+    liveTypingEnabled.set(activePeerUin, next);
+    if (!next) {
+      sendLiveTypingSignal(activePeerUin, "", false);
+    }
+    renderChatHeader();
+  });
+
+  dom.chatTierSelect.addEventListener("change", async () => {
+    if (!activePeerUin || !state.contacts[activePeerUin]) return;
+    const targetPeer = activePeerUin;
+    const peer = state.contacts[targetPeer];
+    const prevTier = peer.tier || "other";
+    const nextTier = dom.chatTierSelect.value;
+    peer.tier = nextTier;
+    if (!isTrustedForP2P(targetPeer)) {
+      closePeerP2P(targetPeer);
+    }
+    await persistState();
+    renderRoster();
+    renderChatHeader();
+    if (nextTier === "close" && state.presence.status === "invisible") {
+      broadcastVipPresenceToCloseFriends(targetPeer);
+    }
+    // When promoting a stranger from "other" to trusted "close"/"work" while not invisible, proactively sync nickname
+    if (
+      prevTier === "other" &&
+      (nextTier === "close" || nextTier === "work") &&
+      !state.identity?.isGuest &&
+      state.presence.status !== "invisible" &&
+      !peer.isBot &&
+      !peer.isGuest
+    ) {
+      sendSealedPacket(targetPeer, {
+        kind: "contact-ack",
+        body: {
+          nick: sanitizeNick(state.profile.nick) || `公民 ${state.identity.id}`,
+          statusText: state.presence.statusText || ""
+        },
+        ephemeral: false
+      }).catch(() => {});
+    }
+    showToast(`已調整至「${TIER_LABELS[nextTier]}」分層`);
+  });
+
+  dom.btnGiftInvite.addEventListener("click", openGiftInviteDrawer);
+  if (dom.btnBlockContact) {
+    dom.btnBlockContact.addEventListener("click", handleBlockContactClick);
+  }
+  dom.btnRemoveContact.addEventListener("click", handleRemoveContactClick);
+
+  // Composer Controls (Keep input intact on send failure — Fix #16)
+  dom.btnAttachFile.addEventListener("click", () => dom.fileAttachInput.click());
+  dom.fileAttachInput.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    dom.fileAttachInput.value = "";
+    if (file) {
+      await sendFileMessage(file);
+    }
+  });
+
+  dom.composerInput.addEventListener("keydown", async (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      const val = dom.composerInput.value;
+      const ok = await sendChatMessage(val, "note");
+      if (ok) {
+        dom.composerInput.value = "";
+        autoResizeTextarea();
+      }
+    }
+  });
+
+  dom.composerInput.addEventListener("input", () => {
+    autoResizeTextarea();
+    if (activePeerUin) {
+      composerDrafts.set(activePeerUin, dom.composerInput.value);
+    }
+    if (!activePeerUin || !liveTypingEnabled.get(activePeerUin)) return;
+    const text = dom.composerInput.value;
+    const now = Date.now();
+    if (now - lastTypingSentAt > 260) {
+      lastTypingSentAt = now;
+      sendLiveTypingSignal(activePeerUin, text, text.length > 0);
+    }
+    clearTimeout(typingStopTimer);
+    typingStopTimer = setTimeout(() => {
+      if (activePeerUin && liveTypingEnabled.get(activePeerUin)) {
+        const cur = dom.composerInput.value;
+        sendLiveTypingSignal(activePeerUin, cur, cur.length > 0);
+      }
+    }, 350);
+  });
+
+  dom.btnSendNote.addEventListener("click", async () => {
+    const val = dom.composerInput.value;
+    const ok = await sendChatMessage(val, "note");
+    if (ok) {
+      dom.composerInput.value = "";
+      autoResizeTextarea();
+    }
+  });
+
+  dom.btnSendKnock.addEventListener("click", async () => {
+    const val = dom.composerInput.value;
+    const ok = await sendChatMessage(val, "knock");
+    if (ok) {
+      dom.composerInput.value = "";
+      autoResizeTextarea();
+    }
+  });
+
+  // Plaza Controls
+  dom.btnRefreshPlaza.addEventListener("click", refreshPlazaView);
+
+  dom.btnPlazaAntennaToggle.addEventListener("click", async () => {
+    const currentlyOn = Boolean(state.presence.plazaVisible && state.presence.status === "chat");
+    if (currentlyOn) {
+      state.presence.plazaVisible = false;
+      state.presence.status = "online";
+    } else {
+      state.presence.plazaVisible = true;
+      state.presence.status = "chat";
+      state.presence.plazaNick = dom.plazaNickInput.value.trim() || state.profile.nick || getUinLabel(state.identity.id);
+      state.presence.plazaTags = parseTags(dom.plazaTagsInput.value);
+    }
+    await persistState();
+    renderSelfCard();
+    sendPresenceUpdate();
+    showToast(state.presence.plazaVisible ? "想聊天天線已開啟，已顯示於開拓廣場" : "想聊天天線已關閉");
+    setTimeout(refreshPlazaView, 350);
+  });
+
+  dom.btnSaveAntenna.addEventListener("click", async () => {
+    state.presence.plazaNick = dom.plazaNickInput.value.trim() || state.profile.nick || getUinLabel(state.identity.id);
+    state.presence.plazaTags = parseTags(dom.plazaTagsInput.value);
+    await persistState();
+    sendPresenceUpdate();
+    showToast("廣場天線資料已更新", { variant: "success" });
+    if (state.presence.plazaVisible) {
+      setTimeout(refreshPlazaView, 350);
+    }
+  });
+
+  dom.btnPublishProfile.addEventListener("click", () => handlePublishProfile(false));
+  dom.btnClearProfile.addEventListener("click", () => handlePublishProfile(true));
+
+  // Drawer Close
+  dom.btnDrawerClose.addEventListener("click", closeDrawer);
+  dom.drawerBackdrop.addEventListener("click", closeDrawer);
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && dom.drawerPanel.classList.contains("open")) {
+      closeDrawer();
+    }
+  });
+
+  // Auto-reconcile any deferred pending key rotation when browser regains network connectivity
+  window.addEventListener("online", async () => {
+    if (state.identity && !state.identity.isGuest && state.identity.pendingRotation) {
+      const recon = await reconcilePendingKeyRotation();
+      if (recon === "committed") {
+        disconnectWebSocket();
+        connectWebSocket();
+      }
+    }
+  });
+}
+
+function autoResizeTextarea() {
+  const el = dom.composerInput;
+  el.style.height = "auto";
+  el.style.height = `${Math.min(136, Math.max(40, el.scrollHeight))}px`;
+}
+
+/* ==========================================================================
+   Start Application
+   ========================================================================== */
+
+boot().catch((err) => {
+  showGateView(`初始化失敗：${err?.message || "未知錯誤"}`);
+});

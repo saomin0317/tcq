@@ -1,0 +1,25 @@
+{
+  "name": "tcq-hub",
+  "version": "0.7.4",
+  "private": true,
+  "type": "module",
+  "description": "TCQ — End-to-End Encrypted Companion Messenger & Self-Hosted AI Bot Network",
+  "scripts": {
+    "dev": "wrangler dev --port 8787",
+    "build:sdk": "node scripts/sync-sdk.mjs",
+    "deploy": "node scripts/sync-sdk.mjs && wrangler deploy",
+    "bot:demo": "node bot/demo-ai-bot.mjs",
+    "workspace:hub": "node workspace/company-workspace-hub.mjs",
+    "tauri:icons": "node scripts/gen-tauri-icons.mjs",
+    "tauri:dev": "npx @tauri-apps/cli@^2 dev",
+    "tauri:build": "npx @tauri-apps/cli@^2 build",
+    "test": "node tests/run-all.mjs",
+    "test:e2e": "node tests/e2e-verify.mjs",
+    "test:security": "node tests/security-regression.mjs",
+    "test:phase2": "node tests/phase2-features.mjs",
+    "test:hibernation": "node tests/hibernation-persistence.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.14.0"
+  }
+}

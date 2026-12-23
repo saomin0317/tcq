@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="TCQ Logo 05">
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#0b0c0e"/>
+  <path d="M 9 23 H 20 M 14.5 23 V 41" stroke="#e8e4dc" stroke-width="3.1" stroke-linecap="round"/>
+  <path d="M 34 25.2 A 8.5 8.5 0 1 0 34 38.8" stroke="#e8e4dc" stroke-width="3.1" stroke-linecap="round"/>
+  <circle cx="46.5" cy="32" r="8.5" stroke="#c8a856" stroke-width="3.1"/>
+  <line x1="50.5" y1="36.2" x2="56" y2="41.8" stroke="#c8a856" stroke-width="3.1" stroke-linecap="round"/>
+</svg>

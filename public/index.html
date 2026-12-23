@@ -1,0 +1,618 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="mist">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>TCQ.tw — 點開網址就能聊，連我們都看不到內容</title>
+  <meta name="description" content="TCQ 給你一組三位數號碼與專屬網址。對方點開瀏覽器就能跟你端對端加密對話，不用註冊、不用裝 App、不用交出手機號碼，伺服器不留存聊天紀錄與好友名單。">
+  <meta property="og:title" content="TCQ.tw — 點開網址就能聊，連我們都看不到內容">
+  <meta property="og:description" content="一組三位數號碼與專屬網址。對方點開就能跟你端對端加密對話，免註冊、免裝 App、沒有已讀回條。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://tcq.tw/">
+  <meta property="og:image" content="https://tcq.tw/og-cover.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#1b2f5b">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="TCQ.tw">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=24">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=24">
+  <link rel="manifest" href="/manifest.webmanifest?v=24">
+  <link rel="stylesheet" href="/styles.css?v=24">
+</head>
+<body>
+  <a href="#main-content" class="skip-link">跳至主要內容</a>
+
+  <header class="topbar hidden" id="topbar">
+    <div class="topbar-left">
+      <a href="/" class="brand-mark" id="brand-home-link">
+        <svg class="brand-logo" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <rect x="1" y="1" width="30" height="30" rx="7" class="tcq-logo-tile"/>
+          <path d="M 21.86 17.77 A 7.4 7.4 0 1 0 17.77 21.86" class="tcq-logo-ring" stroke-width="2.24" stroke-linecap="round"/>
+          <line x1="16" y1="16" x2="23.8" y2="23.8" class="tcq-logo-needle" stroke-width="2.24" stroke-linecap="round"/>
+        </svg>
+        <span class="brand-title">TCQ.tw</span>
+      </a>
+      <nav class="primary-nav hidden" id="primary-nav" aria-label="主要導覽">
+        <button type="button" class="nav-tab on" data-nav="chat">通訊錄與對話</button>
+        <button type="button" class="nav-tab" data-nav="plaza">開拓廣場</button>
+      </nav>
+    </div>
+
+    <div class="topbar-right">
+      <div class="ws-pill hidden" id="ws-pill" aria-live="polite" title="連線狀態">
+        <span class="lamp" id="ws-lamp" data-status="offline"></span>
+        <span id="ws-label" class="ws-label-text">未連線</span>
+      </div>
+
+      <button type="button" class="icon-btn hidden" id="btn-invites-top" title="邀請碼錢包">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M16 12h.01"/><path d="M3 10h18"/></svg>
+        <span class="hide-mobile">邀請碼</span>
+        <span class="count-pill" id="top-invite-count">0</span>
+      </button>
+
+      <button type="button" class="icon-btn hidden" id="btn-vault-top" title="救援包與身分管理">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+        <span class="hide-mobile">救援包</span>
+      </button>
+
+      <button type="button" class="icon-btn" id="btn-audio-toggle" aria-pressed="false" title="切換音效靜音">
+        <svg class="ico" id="ico-audio-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>
+        <svg class="ico hidden" id="ico-audio-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>
+        <span class="hide-mobile" id="audio-toggle-label">音效開啟</span>
+      </button>
+
+      <button type="button" class="icon-btn" id="btn-theme-customizer" title="自訂外觀色系與主題">
+        <span class="theme-mini-orb" aria-hidden="true"></span>
+        <span id="theme-current-label" class="hide-mobile">外觀</span>
+      </button>
+
+      <label class="sr-only" for="theme-select">介面主題</label>
+      <select id="theme-select" class="select theme-select hidden" title="切換介面主題">
+        <option value="mist" selected>冰川淺藍</option>
+        <option value="latte">晨霧紙白</option>
+        <option value="neo">曜石琥珀</option>
+        <option value="ocean">深海霧藍</option>
+        <option value="forest">松針夜森</option>
+        <option value="plum">夜櫻可可</option>
+        <option value="retro">1999 經典</option>
+      </select>
+    </div>
+  </header>
+
+  <div class="guest-banner hidden" id="guest-banner" role="region" aria-label="臨時訪客模式提示">
+    <div class="guest-banner-info">
+      <span class="lamp" data-status="chat"></span>
+      <span id="guest-banner-text">臨時訪客模式</span>
+    </div>
+    <div class="guest-banner-actions">
+      <button type="button" class="btn btn-primary btn-sm" id="btn-guest-upgrade">自由領號升級正式門牌</button>
+      <button type="button" class="btn btn-sm" id="btn-guest-exit">返回首頁</button>
+    </div>
+  </div>
+
+  <!-- Gate / Editorial Homepage View (Integrated from TCQ-首頁草稿 + Real Registration & Restore) -->
+  <div id="gate-view" class="draft-home hidden">
+    <header class="d-wrap d-top">
+      <a class="d-logo" href="#main-content">
+        <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <rect x="1" y="1" width="30" height="30" rx="7" class="tcq-logo-tile"/>
+          <path d="M 21.86 17.77 A 7.4 7.4 0 1 0 17.77 21.86" class="tcq-logo-ring" stroke-width="2.24" stroke-linecap="round"/>
+          <line x1="16" y1="16" x2="23.8" y2="23.8" class="tcq-logo-needle" stroke-width="2.24" stroke-linecap="round"/>
+        </svg>
+        <span>TCQ.tw</span>
+      </a>
+      <nav aria-label="主選單">
+        <a href="#see">我們看得到什麼</a>
+        <a href="#nodes">AI 與團隊自架</a>
+        <a href="#faq">常見問題</a>
+        <a href="#tech">技術與開源</a>
+        <a href="#get">領號碼</a>
+      </nav>
+    </header>
+
+    <main id="main-content">
+      <div class="d-wrap">
+        <div id="gate-global-feedback" class="inline-feedback hidden" role="status" style="margin-bottom:16px;"></div>
+      </div>
+
+      <section class="d-wrap d-hero" aria-label="主要介紹">
+        <div>
+          <h1>點開網址就能聊，<br>連我們都看不到內容。</h1>
+          <p class="d-lead">不想加 LINE，也不想叫朋友裝 Telegram。<br>那就給他一個網址。</p>
+          <div class="d-addr">
+            <span>tcq.tw/</span><input id="hero-uin" value="" placeholder="---" inputmode="numeric" maxlength="3" autocomplete="off" aria-label="輸入想要的三位數號碼" aria-describedby="hero-uin-state">
+          </div>
+          <p class="d-state" id="hero-uin-state" role="status"></p>
+          <div class="d-acts">
+            <a class="d-btn" id="btn-hero-go" href="#get">領這個號碼</a>
+            <button type="button" class="d-inline-act" id="btn-hero-reroll">或換一個你喜歡的號碼</button>
+          </div>
+          <p class="d-acts-next">
+            <a href="/100" id="btn-hero-chat-100">先跟 #100 TCQ 客服聊聊看</a>
+          </p>
+        </div>
+
+        <div class="d-win" role="img" aria-label="好友清單示意畫面">
+          <div class="d-bar">好友 <span>示意</span></div>
+          <ul class="d-pals">
+            <li><i class="d-dot-green"></i><div><b>阿哲</b><code>#204</code></div><small>趕稿中，有事留紙條</small></li>
+            <li><i class="d-dot-violet"></i><div><b>小芸</b><code>#318</code></div><small>隱身，只有你看得到</small></li>
+            <li><i class="d-dot-amber"></i><div><b>老K</b><code>#707</code></div><small>去吃飯</small></li>
+            <li><i></i><div><b>我妹</b><code>#612</code></div><small>離線</small></li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="d-wrap d-sec d-why">
+        <h2>我不想讓通訊軟體知道，<br>我跟別人聊了什麼。</h2>
+        <div class="d-txt">
+          <p>所以做了 TCQ。訊息在你的瀏覽器裡就先鎖好，到我們這裡已經是一串看不懂的東西，只有對方打得開。</p>
+          <p>跟人聊個天，也不應該先交出手機號碼。你有哪些朋友，我們不用知道。</p>
+          <p>訊息來了，想回再回，這裡沒有已讀。不急的事留張紙條，急了再敲門。</p>
+          <p>名單把摯友、工作和 AI 分開收好；切隱身時對外跟離線一樣，只有摯友看得到你亮燈。加到手機主畫面並打開通知後，就算關掉網頁，有人找你也會收到不含內容的空訊號提醒。</p>
+        </div>
+      </section>
+
+      <section class="d-wrap d-sec" id="see">
+        <h2>我們看得到什麼</h2>
+        <table class="d-table">
+          <tbody>
+            <tr><th scope="row">你們聊的內容</th><td class="d-ans">看不到</td><td>一般門牌互聊送出前就在你的裝置上加密，鑰匙不在我們這裡。</td></tr>
+            <tr><th scope="row">好友名單</th><td class="d-ans">看不到</td><td>只存在你自己的裝置（或你自選加密綁定的個人 Google Drive）。</td></tr>
+            <tr><th scope="row">手機號碼、Email</th><td class="d-ans">領號與聊天不收</td><td>領號沒有這一欄。（若日後使用選用的信箱寄送加密救援包，信箱僅於寄送當下轉交郵件商，資料庫不留存亦不綁定帳號。）</td></tr>
+            <tr><th scope="row">哪個號碼傳給哪個號碼</th><td class="d-ans d-warn">轉送時看得到</td><td>不知道要送給誰就送不到。送完不留歷史通聯紀錄。</td></tr>
+            <tr><th scope="row">對方還沒收的訊息</th><td class="d-ans d-warn">暫放 24 小時</td><td>放的是加密後的密文（限正式號碼互傳），對方收到確認就刪。</td></tr>
+            <tr><th scope="row">背景推播網址（選用）</th><td class="d-ans d-warn">開啟推播時留存</td><td>儲存瀏覽器隨機推播閘道網址以發送零內容喚醒訊號；關閉推播或失效即刪。</td></tr>
+            <tr><th scope="row">防灌號與訪客防洗版代碼</th><td class="d-ans d-warn">留 1～24 小時</td><td>不存明文 IP；領號網段打亂代碼留 24 小時、臨時訪客防洗版紀錄留 1 小時，到期排程自動清除。</td></tr>
+          </tbody>
+        </table>
+        <p class="d-after">例外誠實說明：與官方客服 <strong>#100（TCQ 客服）</strong>對話時，因 #100 由我們直接託管於同台雲端伺服器（私鑰存於官方資料庫）並串接 Google Gemini 模型（已關閉對話存檔且不拿來訓練模型；Google 仍會依防濫用政策短期暫存），因此傳給 #100 的提問我們與模型商看得到；若對方是他人自架的 AI Bot，則是架設該 Bot 的主人與其選用的模型公司看得到。</p>
+      </section>
+
+      <section class="d-wrap d-sec d-get" id="get">
+        <div class="d-txt">
+          <h2>領一個號碼</h2>
+          <p>號碼是你的，網址貼給誰，誰就能找你。對方不用註冊，也不用裝東西。</p>
+          <p>領完會下載一個用你密碼鎖住的救援包檔案；登入後也能打開個人 Google Drive 自動加密同步，換手機輸入密碼就能拉回來。這組密碼我們沒有備份，請務必記好。</p>
+        </div>
+
+        <div class="d-win">
+          <div class="d-bar">
+            <span id="claim-win-title">領號</span>
+          </div>
+
+          <!-- 領新號碼表單 -->
+          <div id="gate-tab-redeem" class="d-form">
+            <div id="bootstrap-box" class="bootstrap-box hidden" style="margin-bottom:14px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <strong>首次啟用偵測</strong>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-run-bootstrap">初始化創世邀請碼</button>
+              </div>
+              <div id="genesis-list" class="genesis-list hidden"></div>
+            </div>
+
+            <form id="form-register" novalidate>
+              <div class="d-label-row">
+                <label for="reg-uin">號碼（100 到 999）</label>
+                <button type="button" class="d-inline-btn" id="btn-random-uin">隨機換一個</button>
+              </div>
+              <input class="d-input d-num" id="reg-uin" name="desiredUin" inputmode="numeric" maxlength="3" autocomplete="off" required>
+              <span class="field-hint hidden" id="reg-uin-hint"></span>
+
+              <label for="reg-nick">暱稱，可以不填</label>
+              <input class="d-input" id="reg-nick" name="nick" maxlength="24" autocomplete="off">
+
+              <div class="d-invite-block">
+                <button type="button" class="d-inline-btn" id="btn-toggle-invite-field" aria-expanded="false">我有保留號邀請碼</button>
+                <div id="reg-invite-fold" class="hidden" style="margin-top:8px;">
+                  <label class="sr-only" id="reg-invite-label" for="reg-invite">邀請碼（選填，目前開放自由加入）</label>
+                  <input id="reg-invite" name="inviteCode" class="d-input mono" type="text" placeholder="例如 TCQ-XXXX-YYYY" autocomplete="off" style="margin-bottom:0;">
+                </div>
+              </div>
+
+              <div id="turnstile-container" class="turnstile-slot hidden" style="margin-bottom:14px;"></div>
+
+              <div id="reg-feedback" class="inline-feedback hidden" role="alert" style="margin-bottom:14px;"></div>
+
+              <button type="submit" class="d-btn d-btn-full" id="btn-submit-register">領號碼</button>
+            </form>
+
+            <p class="d-form-note">
+              已經有號碼了？<button type="button" class="d-inline-btn" data-gate-tab="restore">匯入救援包或從雲端還原</button>
+            </p>
+          </div>
+
+          <!-- 匯入救援包 / Google Drive 雲端還原表單 -->
+          <div id="gate-tab-restore" class="d-form hidden">
+            <form id="form-restore" novalidate>
+              <label for="restore-file">選擇救援包檔案（.tcqkey）</label>
+              <input id="restore-file" type="file" accept=".tcqkey,.json,application/json" class="d-input" required>
+
+              <label for="restore-passphrase">救援包密碼</label>
+              <input id="restore-passphrase" type="password" class="d-input" placeholder="於本機解密，密碼不送往伺服器" autocomplete="current-password" required>
+
+              <div id="restore-feedback" class="inline-feedback hidden" role="alert" style="margin-bottom:14px;"></div>
+
+              <button type="submit" class="d-btn d-btn-full" id="btn-submit-restore">解密並還原號碼</button>
+            </form>
+
+            <div class="d-restore-divider">
+              <form id="form-gdrive-restore" autocomplete="off" novalidate>
+                <label for="gdrive-restore-pass">或從個人 Google Drive 雲端還原</label>
+                <input id="gdrive-restore-pass" type="password" class="d-input" placeholder="輸入雲端備份密碼（至少 12 字元）" autocomplete="new-password">
+
+                <div class="hidden" id="gdrive-restore-clientid-wrap">
+                  <label for="gdrive-restore-clientid">自訂 Google OAuth Client ID</label>
+                  <input id="gdrive-restore-clientid" type="text" class="d-input mono" placeholder="xxxx.apps.googleusercontent.com" autocomplete="off" data-lpignore="true" data-1p-ignore="true">
+                </div>
+
+                <div id="gdrive-restore-feedback" class="inline-feedback hidden" role="alert" style="margin-bottom:14px;"></div>
+
+                <button type="submit" class="d-btn d-btn-secondary d-btn-full" id="btn-submit-gdrive-restore">連接 Google Drive 還原</button>
+              </form>
+            </div>
+
+            <p class="d-form-note">
+              還沒有號碼？<button type="button" class="d-inline-btn" data-gate-tab="redeem">返回領取新號碼</button>
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="d-wrap d-sec d-nodes" id="nodes">
+        <div>
+          <h2>不只能跟人聊，<br>也能跑你的 AI 與公司頻道。</h2>
+          <div class="d-node-items">
+            <div class="d-node-item">
+              <h3>給自己的 AI 一個號碼</h3>
+              <p>跑在你家電腦、筆電或 NAS 就行，不用買網域、不用設 Webhook，也不用開防火牆埠口。串你自己的 Claude、GPT、Gemini 或本機模型，別人點開網址就能免註冊即時串流對話。</p>
+              <p class="d-node-link"><a href="/sdk/">看 60 秒自架 AI 教學</a></p>
+            </div>
+            <div class="d-node-item">
+              <h3>公司自己的多頻道工作區</h3>
+              <p>不想在 LINE 開幾十個工作群組公私不分，也不想按人頭每個月付訂閱費。單支 Node.js 腳本就能在公司主機開 <code>#general</code>、<code>#engineering</code> 多頻道、置頂公告與成員通行碼，對話只留在你們自家電腦裡。</p>
+              <p class="d-node-link"><a href="/sdk/#workspace">看多頻道工作區啟動方式</a></p>
+            </div>
+          </div>
+        </div>
+
+        <div class="d-win" role="img" aria-label="多頻道工作區與自架節點示意畫面">
+          <div class="d-bar"><span>研發工作區 <code>#280</code></span><span>自架示意</span></div>
+          <div class="d-ws-tabs">
+            <span class="on">#engineering</span>
+            <span>#general</span>
+            <span>#ops</span>
+          </div>
+          <ul class="d-ws-feed">
+            <li class="d-ws-pin">
+              <span class="d-ws-tag">置頂</span>
+              <p>週四 15:00 改版上線，請先跑完回歸測試</p>
+            </li>
+            <li>
+              <div class="d-ws-who"><i class="d-dot-green"></i><b>小芸</b><code>#318</code></div>
+              <p>手機傳大照片的自動壓縮已經修好推上去了</p>
+            </li>
+            <li>
+              <div class="d-ws-who"><i class="d-dot-green"></i><b>部署助理</b><code>#285</code><span class="d-ws-badge">Bot</span></div>
+              <p>測試站同步完成，33 項檢查全數通過</p>
+            </li>
+          </ul>
+          <div class="d-ws-foot">紀錄存於公司自家主機 · 網路同步全程端對端加密</div>
+        </div>
+      </section>
+
+      <section class="d-wrap d-sec" id="faq">
+        <h2>常見問題</h2>
+        <dl class="d-dl">
+          <div><dt>要錢嗎？</dt><dd>一直免費。如果有要客製，才會另外報價收費。</dd></div>
+          <div><dt>手機怎麼加到主畫面？</dt><dd>不用去商店下載。iPhone 用 Safari 打開後，點底部分享鈕選「加入主畫面」；Android 用 Chrome 點右上角選單選「加到主畫面」，桌面就會出現 TCQ 圖示，點開就是獨立視窗。</dd></div>
+          <div><dt>關掉網頁，手機會跳通知嗎？</dt><dd>可以。登入後點右上角「救援包」即可開啟「背景空訊號推播通知」（iPhone 請先用 Safari「加入主畫面」再從桌面圖示開啟）。離線收到正式號碼傳來的留言或敲門時會通知你（臨時訪客敲門預設不打擾，可於推播設定另外勾選開啟）；伺服器僅發送不含寄件人與明文內容的空訊號喚醒你的手機。</dd></div>
+          <div><dt>換手機或清掉瀏覽器怎麼辦？</dt><dd>用下載的 .tcqkey 救援包加上密碼就能還原；登入後也能在「救援包」開啟選用的個人 Google Drive 自動加密同步。密碼弄丟我們救不回來。</dd></div>
+          <div><dt>對方不在線怎麼辦？</dt><dd>兩邊都有號碼，訊息會幫你留 24 小時。對方只是訪客的話，要同時在線才收得到。</dd></div>
+          <div><dt>可以傳照片或檔案嗎？</dt><dd>可以。一般加密轉送單檔上限 512 KB，iPhone 拍的幾 MB 大張照片會先在手機上自動壓縮成清晰畫質再加密送出；互加熟人、建立直接連線之後單檔上限是 25 MB，原圖與一般檔案都能直接傳。</dd></div>
+          <div><dt>號碼會被收回嗎？</dt><dd>空號剩不到 100 個時，超過 90 天沒上線的才可能收回，偶爾開一下就好。如果人增加，會視情況開放 4 位數號碼。</dd></div>
+          <div><dt>可以給我的 AI 用嗎？</dt><dd>可以，AI 也能有自己的號碼，跑在你家電腦、筆電或 NAS 就行，免設定 Webhook。請參考 <a href="/sdk/">TCQ Bot SDK 開發套件（MIT 開放下載）</a>，只需 Node.js v22+、零外部相依即可在 60 秒內上線。</dd></div>
+          <div><dt>公司或團隊可以拿來當內部頻道嗎？</dt><dd>可以。請到 <a href="/sdk/#workspace">開發套件頁的工作區區塊</a> 下載單檔工作區節點，跑在公司自己的電腦或 NAS 上就能建立多個頻道、置頂公告、發通行碼邀同事加入，離職時也能一鍵撤銷權限；對話紀錄全部留在公司主機，不按人頭收費。</dd></div>
+          <div><dt>什麼是摯友隱身燈與開拓廣場？</dt><dd>私人名單分成摯友、工作、AI 與臨時四層；切到隱身時對外完全像離線，只有「摯友」看得到你亮燈。想認識線上的人或逛公開 AI 節點時，再去跟私人名單完全隔開的「開拓廣場」打開天線即可。</dd></div>
+        </dl>
+      </section>
+
+      <section class="d-wrap d-sec d-tech" id="tech">
+        <div>
+          <h2>技術怎麼做的，<br>原始碼公開在 GitHub 給大家驗證。</h2>
+          <p class="d-tech-lead">隱私工具不該只靠一句「請相信我們」。TCQ 的前後端原始碼、瀏覽器加解密核心（<code>crypto.mjs</code>）與自架節點套件皆以 MIT 授權公開於 <a href="https://github.com/saomin0317/tcq" target="_blank" rel="noopener noreferrer">GitHub（saomin0317/tcq）</a> 與 <a href="/sdk/">tcq.tw/sdk</a>，讓開發者與任何人都能直接審閱並比對線上運作的程式。</p>
+        </div>
+        <dl class="d-spec">
+          <div>
+            <dt>本機產生與保管私鑰（Ed25519 ＋ X25519）</dt>
+            <dd>領號時由瀏覽器原生 Web Crypto API 直接在你的裝置上產生簽章與加密金鑰對。私鑰以不可匯出格式保存在本機 IndexedDB，不會傳到伺服器。</dd>
+          </div>
+          <div>
+            <dt>端對端密封信封（ECDH ＋ HKDF-SHA256 ＋ AES-256-GCM）</dt>
+            <dd>每則訊息、照片與檔案送出前，都會先與收件人公鑰協商臨時金鑰完成加密，內層再附上綁定收件號碼的 Ed25519 數位簽章，防止中途竄改或重放。</dd>
+          </div>
+          <div>
+            <dt>本機加鎖備份（PBKDF2 60 萬次迭代）</dt>
+            <dd>匯出的 <code>.tcqkey</code> 救援包與個人 Google Drive 隱藏應用程式空間（<code>drive.appdata</code>）備份，都先在瀏覽器內用你的密碼衍生 <code>AES-256-GCM</code> 金鑰鎖好才寫入。</dd>
+          </div>
+          <div>
+            <dt>極薄密文中繼與 WebRTC 點對點直傳</dt>
+            <dd>後端運行於 Cloudflare Workers 與 Durable Objects，僅負責號碼公鑰查詢、狀態轉發與最長 24 小時的未收密文暫存；互加熟人且雙方在線時，自動升級 <code>WebRTC DataChannel</code> 點對點直傳（單檔最高 25 MB）。</dd>
+          </div>
+        </dl>
+      </section>
+    </main>
+
+    <footer class="d-footer">
+      <div class="d-wrap d-footer-inner">
+        <div class="d-footer-links">
+          <span>© 2026 <a href="https://satsumacreative.tw" target="_blank" rel="noopener noreferrer">薩摩創意</a></span>
+          <button type="button" class="d-inline-btn" id="btn-footer-privacy">隱私與可見資料邊界</button>
+          <button type="button" class="d-inline-btn" id="btn-footer-terms">使用規範與免責聲明</button>
+          <a href="https://satsumacreative.tw" target="_blank" rel="noopener noreferrer">聯絡與回報</a>
+        </div>
+        <div class="d-footer-skins" role="group" aria-label="切換介面外觀">
+          <span>外觀：</span>
+          <button type="button" class="d-skin-btn on" data-footer-theme="mist">冰川淺藍</button>
+          <button type="button" class="d-skin-btn" data-footer-theme="neo">曜石琥珀</button>
+          <button type="button" class="d-skin-btn" data-footer-theme="retro">1999 經典</button>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Main Workspace View -->
+  <div id="workspace" class="workspace hidden">
+    <!-- Narrow Friend Roster Sidebar -->
+    <aside class="roster-pane" aria-label="好友名單與個人狀態">
+      <section class="self-card">
+        <div class="self-top">
+          <span class="uin-badge" id="self-uin-badge">#-----</span>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-copy-my-link" title="複製個人直連網址">
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            複製門牌連結
+          </button>
+        </div>
+
+        <div class="self-nick-row">
+          <label class="sr-only" for="self-nick-input">個人暱稱</label>
+          <input id="self-nick-input" class="input input-sm" type="text" maxlength="24" placeholder="設定本機暱稱" autocomplete="off" data-lpignore="true" data-1p-ignore="true">
+          <button type="button" class="btn btn-sm" id="btn-save-nick">儲存</button>
+        </div>
+
+        <div class="self-status-row" id="self-status-row">
+          <div class="status-select-wrap">
+            <span class="lamp status-select-lamp" id="self-status-lamp" data-status="online"></span>
+            <label class="sr-only" for="self-status-select">在線狀態</label>
+            <select id="self-status-select" class="select select-sm">
+              <option value="online">上線</option>
+              <option value="away">離開</option>
+              <option value="dnd">忙碌</option>
+              <option value="chat">想聊天</option>
+              <option value="invisible">隱身</option>
+            </select>
+          </div>
+          <label class="sr-only" for="self-status-text">狀態短語</label>
+          <input id="self-status-text" class="input input-sm" type="text" maxlength="48" placeholder="寫一句狀態短語" autocomplete="off" data-lpignore="true" data-1p-ignore="true">
+        </div>
+
+        <div id="vip-invisible-hint" class="vip-invisible-hint hidden">
+          隱身啟用中：對外顯示離線，僅向「摯友」分層送出加密專屬亮燈。
+        </div>
+      </section>
+
+      <section class="add-contact-bar" id="add-contact-bar">
+        <form id="form-add-contact" class="add-contact-row" novalidate>
+          <label class="sr-only" for="add-uin-input">新增門牌號碼</label>
+          <input id="add-uin-input" class="input input-sm mono" type="text" inputmode="numeric" placeholder="輸入門牌號碼">
+          <label class="sr-only" for="add-tier-select">分層</label>
+          <select id="add-tier-select" class="select select-sm">
+            <option value="close">摯友</option>
+            <option value="work">工作</option>
+            <option value="bot">AI 夥伴</option>
+            <option value="other" selected>臨時 / 待確認</option>
+          </select>
+          <button type="submit" class="btn btn-sm btn-primary">加入</button>
+        </form>
+        <div id="add-contact-feedback" class="inline-feedback hidden" role="status"></div>
+      </section>
+
+      <div class="roster-scroll" id="roster-drawers" role="list" aria-label="分層聯絡人抽屜"></div>
+
+      <footer class="roster-footer">
+        <button type="button" class="btn btn-sm" id="btn-roster-vault">備份救援包</button>
+        <button type="button" class="btn btn-sm" id="btn-roster-invites">邀請碼錢包</button>
+      </footer>
+    </aside>
+
+    <!-- Main Stage: Empty State / Chat Window / Discovery Plaza -->
+    <main class="stage-pane" id="stage-pane">
+      <!-- Empty Chat State -->
+      <section class="empty-stage" id="empty-stage">
+        <div class="gate-kicker">
+          <span class="lamp" data-status="online"></span>
+          <span>準備就緒 · 端對端密封加密</span>
+        </div>
+        <h2>選擇一位好友，傳遞一張安靜的紙條</h2>
+        <p>
+          TCQ 沒有已讀回條，也不會把你的聯絡人清單留在伺服器上。你可以隨時敲門引起對方注意，或只傳遞無聲紙條讓對方有空再看。
+        </p>
+        <div class="empty-actions">
+          <button type="button" class="btn btn-primary" id="btn-empty-open-plaza">前往開拓廣場探索節點</button>
+          <button type="button" class="btn" id="btn-empty-backup">匯出 .tcqkey 救援包</button>
+        </div>
+      </section>
+
+      <!-- Active Chat Window -->
+      <section class="chat-view hidden" id="chat-view" aria-label="加密對話視窗">
+        <header class="chat-header" id="chat-header">
+          <div class="chat-peer-left">
+            <button type="button" class="icon-btn mobile-back-btn" id="btn-mobile-back" aria-label="返回名單">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+            </button>
+            <span class="lamp" id="chat-peer-lamp" data-status="offline"></span>
+            <div class="chat-peer-meta">
+              <div class="chat-peer-title">
+                <span class="chat-peer-name" id="chat-peer-name">--</span>
+                <span class="uin-code" id="chat-peer-uin">#-----</span>
+                <span class="transport-badge" id="chat-transport-badge">密封加密</span>
+              </div>
+              <div class="chat-peer-status">
+                <span id="chat-peer-status-text">離線</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="chat-header-controls">
+            <button type="button" class="toggle-chip" id="btn-live-typing-toggle" aria-pressed="false" title="開啟後將即時傳送目前輸入中的字句">
+              <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17l6-6-6-6"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              <span>即時逐字</span>
+            </button>
+
+            <label class="sr-only" for="chat-tier-select">聯絡人分層</label>
+            <select id="chat-tier-select" class="select select-sm" style="width:auto;" title="調整聯絡人分層">
+              <option value="close">摯友</option>
+              <option value="work">工作</option>
+              <option value="bot">AI 夥伴</option>
+              <option value="other">臨時 / 待確認</option>
+            </select>
+
+            <button type="button" class="btn btn-sm" id="btn-gift-invite" title="在對話內贈送正式公民邀請碼">贈送邀請碼</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="btn-block-contact" title="封鎖此號碼並拒收所有封包">封鎖</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="btn-remove-contact" title="移出本機聯絡人清單">移除</button>
+          </div>
+        </header>
+
+        <div class="workspace-channel-bar hidden" id="chat-workspace-bar" role="region" aria-label="多頻道工作區切換列"></div>
+
+        <div class="chat-timeline" id="chat-timeline" role="log" aria-live="polite"></div>
+
+        <div class="live-typing-bar hidden" id="live-typing-bar" aria-live="polite">
+          <div class="live-typing-head">
+            <span class="lamp" data-status="chat"></span>
+            <span id="live-typing-label">對方正在即時輸入</span>
+          </div>
+          <div class="live-typing-text" id="live-typing-text"></div>
+        </div>
+
+        <footer class="composer">
+          <div id="composer-feedback" class="inline-feedback hidden" role="status"></div>
+          <div class="composer-row">
+            <div>
+              <input type="file" id="file-attach-input" class="hidden">
+              <button type="button" class="icon-btn" id="btn-attach-file" title="傳送圖片或小型檔案">
+                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-8.49 8.49a6 6 0 0 1-8.49-8.49l8.49-8.49a4 4 0 0 1 5.66 5.66l-8.48 8.48a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+              </button>
+            </div>
+            <label class="sr-only" for="composer-input">訊息內容</label>
+            <textarea id="composer-input" class="textarea composer-input" rows="1" placeholder="輸入無聲紙條..."></textarea>
+            <div class="composer-send-group">
+              <button type="button" class="btn" id="btn-send-note" title="傳送無聲紙條（不打擾對方）">傳紙條</button>
+              <button type="button" class="btn btn-knock" id="btn-send-knock" title="傳送有聲敲門（響起敲門提示音）">敲門</button>
+            </div>
+          </div>
+          <div class="composer-foot">
+            <span>無已讀回條設計 · 僅顯示本機加密送出狀態</span>
+            <span id="composer-limit-hint" class="mono">單檔上限：中繼 512 KB（大照片自動壓縮） / P2P 25 MB</span>
+          </div>
+        </footer>
+      </section>
+
+      <!-- Isolated Discovery Plaza View -->
+      <section class="plaza-view hidden" id="plaza-view" aria-label="開拓廣場">
+        <div class="plaza-header">
+          <div>
+            <h2>開拓廣場</h2>
+            <p>與私人通訊錄完全隔離。僅顯示主動開啟「想聊天」天線的公民，以及自願公開掛牌的加密 AI 服務節點。</p>
+          </div>
+          <button type="button" class="btn" id="btn-refresh-plaza">重新整理廣場</button>
+        </div>
+
+        <div class="plaza-controls-grid" id="plaza-citizen-controls">
+          <article class="plaza-card">
+            <div class="plaza-card-head">
+              <h3>想聊天雷達天線</h3>
+              <button type="button" class="toggle-chip" id="btn-plaza-antenna-toggle" aria-pressed="false">天線關閉</button>
+            </div>
+            <p class="field-hint">開啟時會自動切換狀態為「想聊天」，讓廣場上的公民看見你的暱稱與興趣標籤並發起友善敲門。</p>
+            <div class="field">
+              <label class="field-label" for="plaza-nick-input">廣場顯示暱稱</label>
+              <input id="plaza-nick-input" class="input input-sm" type="text" maxlength="24" placeholder="例如 阿明">
+            </div>
+            <div class="field">
+              <label class="field-label" for="plaza-tags-input">興趣標籤（以逗號分隔）</label>
+              <input id="plaza-tags-input" class="input input-sm" type="text" maxlength="60" placeholder="獨立開發, 咖啡, 無線電">
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <button type="button" class="btn btn-sm btn-primary" id="btn-save-antenna">更新天線設定</button>
+            </div>
+          </article>
+
+          <article class="plaza-card">
+            <div class="plaza-card-head">
+              <h3>公開掛牌設定（選用）</h3>
+              <span class="tag-chip">POST /api/profile</span>
+            </div>
+            <p class="field-hint">若你想將自己的門牌公開列於「公開 AI 節點與服務目錄」，可簽章發布簡介；亦可隨時清除下架。</p>
+            <div class="field">
+              <label class="field-label" for="profile-nick-input">公開掛牌名稱</label>
+              <input id="profile-nick-input" class="input input-sm" type="text" maxlength="32" placeholder="例如 獨立工程師接待處">
+            </div>
+            <div class="field">
+              <label class="field-label" for="profile-bio-input">簡短說明</label>
+              <input id="profile-bio-input" class="input input-sm" type="text" maxlength="100" placeholder="端對端加密即時聯絡門牌">
+            </div>
+            <div class="field">
+              <label class="field-label" for="profile-tags-input">服務標籤（逗號分隔）</label>
+              <input id="profile-tags-input" class="input input-sm" type="text" maxlength="60" placeholder="諮詢, AI, 示範">
+            </div>
+            <div id="profile-feedback" class="inline-feedback hidden" role="status"></div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm btn-primary" id="btn-publish-profile">簽章發布公開掛牌</button>
+              <button type="button" class="btn btn-sm" id="btn-clear-profile">下架公開掛牌</button>
+            </div>
+          </article>
+        </div>
+
+        <section class="plaza-section">
+          <div class="plaza-section-head">
+            <h3>公開 AI 節點與服務目錄</h3>
+            <span class="count-pill" id="plaza-bots-count">0</span>
+          </div>
+          <div class="plaza-grid" id="plaza-bots-grid">
+            <div class="inline-feedback">正在載入公開目錄...</div>
+          </div>
+        </section>
+
+        <section class="plaza-section">
+          <div class="plaza-section-head">
+            <h3>線上想聊天雷達</h3>
+            <span class="count-pill" id="plaza-seekers-count">0</span>
+          </div>
+          <div class="plaza-grid" id="plaza-seekers-grid">
+            <div class="inline-feedback">目前沒有開啟想聊天天線的線上公民。</div>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <!-- Slide-Over Side Drawer (Vault / Invite Wallet / Guest Upgrade / Gift Invite) -->
+  <div class="drawer-backdrop" id="drawer-backdrop"></div>
+  <aside class="drawer-panel" id="drawer-panel" aria-hidden="true" aria-label="側邊功能面板">
+    <header class="drawer-head">
+      <h3 id="drawer-title">面板</h3>
+      <button type="button" class="icon-btn" id="btn-drawer-close" aria-label="關閉面板">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </header>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+
+  <!-- Non-Blocking Toast Stack -->
+  <div class="toast-stack" id="toast-stack" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="/app.mjs?v=24"></script>
+</body>
+</html>

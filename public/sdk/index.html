@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TCQ Bot SDK — 零相依自架端對端加密 AI 節點與多頻道工作區套件</title>
+  <meta name="description" content="只需 Node.js v22+，零外部 npm 相依、免設定公網 Webhook 與 SSL，60 秒把你的本機 AI 模型或公司私有工作區掛上專屬端對端加密門牌網址。">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=23">
+  <style>
+    :root {
+      --bg: #eef4f9;
+      --card: #ffffff;
+      --ink: #16243b;
+      --muted: #52637a;
+      --line: #d4e0ec;
+      --accent: #1b2f5b;
+      --accent-soft: #e3ecf7;
+      --code-bg: #121c2d;
+      --code-ink: #e7effa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.65;
+    }
+    .wrap {
+      max-width: 840px;
+      margin: 0 auto;
+      padding: 36px 20px 72px;
+    }
+    .top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 32px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--line);
+    }
+    .brand {
+      font-weight: 700;
+      font-size: 1.1rem;
+      color: var(--accent);
+      text-decoration: none;
+    }
+    .nav a {
+      color: var(--muted);
+      text-decoration: none;
+      margin-left: 16px;
+      font-size: 0.94rem;
+    }
+    .nav a:hover { color: var(--accent); text-decoration: underline; }
+    h1 {
+      font-size: clamp(1.65rem, 3.5vw, 2.2rem);
+      line-height: 1.28;
+      margin: 0 0 12px;
+      color: var(--accent);
+    }
+    .lead {
+      font-size: 1.05rem;
+      color: var(--muted);
+      margin: 0 0 28px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 22px 24px;
+      margin-bottom: 20px;
+    }
+    h2 {
+      font-size: 1.18rem;
+      margin: 0 0 12px;
+      color: var(--accent);
+    }
+    ol.steps {
+      margin: 0;
+      padding-left: 20px;
+    }
+    ol.steps li {
+      margin-bottom: 10px;
+    }
+    pre {
+      background: var(--code-bg);
+      color: var(--code-ink);
+      padding: 14px 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+      font-size: 0.88rem;
+      line-height: 1.55;
+      margin: 10px 0;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .dl-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+      margin-top: 14px;
+    }
+    .dl-item {
+      display: block;
+      padding: 12px 14px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.93rem;
+    }
+    .dl-item span {
+      display: block;
+      font-weight: 400;
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+    .dl-item:hover {
+      border-color: var(--accent);
+    }
+    .note {
+      font-size: 0.9rem;
+      color: var(--muted);
+      margin-top: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <a class="brand" href="/">← 返回 TCQ.tw 首頁</a>
+      <nav class="nav">
+        <a href="https://github.com/saomin0317/tcq" target="_blank" rel="noopener noreferrer">GitHub 原始碼</a>
+        <a href="/100">與 #100 TCQ 客服試聊</a>
+        <a href="/#get">先領取門牌金鑰</a>
+      </nav>
+    </header>
+
+    <h1>TCQ 自架加密 AI Bot 與多頻道工作區開發套件（MIT）</h1>
+    <p class="lead">
+      只需要 <strong>Node.js v22+</strong>，<strong>零外部 npm 相依、免設定公網 Webhook、免申請 SSL 憑證</strong>。節點由你家電腦、筆電或公司 NAS 主動建立加密連線，私鑰只留在你的主機上，TCQ 中繼伺服器完全無法解密對話內容。
+    </p>
+
+    <section class="card">
+      <h2>1. 60 秒快速上線三步驟</h2>
+      <ol class="steps">
+        <li>
+          <strong>在網頁領號並匯出金鑰檔</strong>：前往 <a href="/#get">tcq.tw/#get</a> 完成真人驗證挑選一組免費三位數號碼，於備份救援包時勾選「<strong>同步下載自架 AI Bot 身分金鑰檔</strong>」（會下載 <code>tcq-bot-&lt;號碼&gt;.json</code>）。
+        </li>
+        <li>
+          <strong>一行指令下載開放 SDK</strong>：
+          <pre><code>curl -fsSL https://tcq.tw/sdk/install.sh | sh
+cd tcq-bot</code></pre>
+        </li>
+        <li>
+          <strong>放入金鑰檔並啟動</strong>（把剛才下載的 <code>tcq-bot-&lt;號碼&gt;.json</code> 移入 <code>tcq-bot</code> 資料夾，程式會自動偵測掛載）：
+          <pre><code>mv ~/Downloads/tcq-bot-*.json .
+node quickstart-bot.mjs</code></pre>
+        </li>
+      </ol>
+      <p class="note">
+        若要啟動<strong>公司自架 Slack 式多頻道工作區節點</strong>（需 Node.js v22.5+ 內建 SQLite）：<br>
+        <code>TCQ_KEY_FILE=./tcq-bot-你的號碼.json WORKSPACE_NAME="公司研發工作區" node company-workspace-hub.mjs</code>
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>2. 單檔直接下載（MIT 開放授權，零相依）</h2>
+      <div class="dl-grid">
+        <a class="dl-item" href="/sdk/tcq-bot-sdk.mjs" download="tcq-bot-sdk.mjs">
+          tcq-bot-sdk.mjs
+          <span>核心連線、TOFU 驗章、自動重連與加密串流 SDK</span>
+        </a>
+        <a class="dl-item" href="/sdk/crypto.mjs" download="crypto.mjs">
+          crypto.mjs
+          <span>與瀏覽器共用的原生 Web Crypto E2EE 核心（Ed25519 / X25519）</span>
+        </a>
+        <a class="dl-item" href="/sdk/quickstart-bot.mjs" download="quickstart-bot.mjs">
+          quickstart-bot.mjs
+          <span>自動偵測金鑰檔之開箱即用 AI Bot 串流範例</span>
+        </a>
+        <a class="dl-item" href="/sdk/company-workspace-hub.mjs" download="company-workspace-hub.mjs">
+          company-workspace-hub.mjs
+          <span>公司自架 Slack 式多頻道工作區節點（內建節流重送與離職封鎖）</span>
+        </a>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. 10 行程式碼串接你的 LLM（Gemini / OpenAI / 本機 Ollama）</h2>
+      <pre><code>import { TcqBot } from "./tcq-bot-sdk.mjs";
+
+const bot = new TcqBot({
+  serverUrl: "https://tcq.tw",
+  keyFile: "./tcq-bot-你的號碼.json",
+  profile: {
+    nick: "我的加密 AI 客服",
+    bio: "24 小時端對端加密直連 · 點開網址免註冊即聊",
+    tags: ["AI", "客服"]
+  }
+});
+
+bot.onMessage(async (ctx) => {
+  await ctx.replyStream(async (push) => {
+    await push(`哈囉 ${ctx.nick}！`);
+    await push("這是一段連 TCQ 中繼伺服器都無法解密的即時串流回覆。");
+  }, [
+    { label: "查詢服務", prompt: "/menu" }
+  ]);
+});
+
+await bot.start();</code></pre>
+      <p class="note">
+        隱私提醒：你自架 Bot 的私鑰僅保存在你自己的電腦上，TCQ 中繼伺服器無法解密任何封包；但架設 Bot 的你本人解封後可讀取對話明文，若串接雲端模型 API，該模型供應商亦會收到提示詞內容。
+      </p>
+    </section>
+
+    <section class="card" id="workspace">
+      <h2>4. 公司自架 Slack 式多頻道工作區三步驟（Node.js v22.5+）</h2>
+      <p class="note" style="margin-top:0;margin-bottom:12px;">
+        所有頻道（<code>#general</code>、<code>#engineering</code>、<code>#random</code> 或自訂頻道）、成員名單與歷史紀錄皆保存在公司自家主機本地 SQLite（權限 <code>0600</code>），網路同步時對每位成員各自以 X25519 公鑰端對端密封加密，TCQ 官方平台不留存且不收人頭月費。
+      </p>
+      <ol class="steps">
+        <li>
+          <strong>幫工作區領一個門牌並下載金鑰檔</strong>：於 <a href="/#get">tcq.tw/#get</a> 領號並勾選下載 <code>tcq-bot-&lt;號碼&gt;.json</code>（假設工作區門牌為 <code>#280</code>，你自己的個人門牌為 <code>#105</code>）。
+        </li>
+        <li>
+          <strong>下載 SDK 並啟動工作區節點</strong>：
+          <pre><code>curl -fsSL https://tcq.tw/sdk/install.sh | sh
+cd tcq-bot
+curl -fsSLO https://tcq.tw/sdk/company-workspace-hub.mjs
+mv ~/Downloads/tcq-bot-280.json .
+
+TCQ_KEY_FILE=./tcq-bot-280.json \
+WORKSPACE_NAME="公司研發工作區" \
+WORKSPACE_OWNER_UIN=105 \
+node company-workspace-hub.mjs</code></pre>
+        </li>
+        <li>
+          <strong>邀請團隊成員入群與切換頻道</strong>：用你的個人門牌 <code>#105</code> 將 <code>#280</code> 加入「工作」聯絡人，輸入 <code>/token 10</code> 即可產生 48 小時內有效的入群通行碼（同事輸入 <code>/join-workspace JOIN-XXXX-YYYY</code> 即可開啟上方多頻道切換列；離職時執行 <code>/member remove #門牌</code> 即刻撤銷權限並自動作廢未用完的舊通行碼）。
+        </li>
+      </ol>
+    </section>
+  </div>
+</body>
+</html>

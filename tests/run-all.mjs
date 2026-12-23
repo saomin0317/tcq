@@ -1,0 +1,174 @@
+#!/usr/bin/env node
+/**
+ * TCQ — 一鍵完整自動化驗證執行器（E2E + 13 項資安回歸 + 休眠記憶體重建實測）
+ * 自動啟動隔離之本地 wrangler dev 測試實例，執行完畢後自動清理暫存 SQLite 目錄。
+ */
+
+import { spawn } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function pickFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 8799;
+      srv.close(() => resolve(port));
+    });
+    srv.on("error", reject);
+  });
+}
+
+async function waitForReady(url, proc = null, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (proc && proc.exitCode !== null) {
+      throw new Error(`測試伺服器程序已提前結束 (exit code ${proc.exitCode})`);
+    }
+    try {
+      const res = await fetch(`${url}/api/info`, { signal: AbortSignal.timeout(1500) });
+      if (res.ok) return;
+    } catch {
+      // Waiting
+    }
+    await sleep(300);
+  }
+  throw new Error(`測試伺服器未於 ${timeoutMs}ms 內啟動 (${url})`);
+}
+
+function runScript(scriptPath, extraEnv = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [scriptPath], {
+      stdio: "inherit",
+      env: { ...process.env, ...extraEnv }
+    });
+    child.on("exit", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`${scriptPath} 失敗 (exit code ${code})`));
+    });
+    child.on("error", reject);
+  });
+}
+
+async function stopProc(child) {
+  if (!child || child.killed) return;
+  await new Promise((resolve) => {
+    const t = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch {}
+      resolve();
+    }, 4000);
+    child.once("exit", () => {
+      clearTimeout(t);
+      resolve();
+    });
+    try { child.kill("SIGTERM"); } catch {
+      clearTimeout(t);
+      resolve();
+    }
+  });
+}
+
+async function main() {
+  const PORT = Number(process.env.TCQ_TEST_PORT) || (await pickFreePort());
+  const BASE_URL = `http://127.0.0.1:${PORT}`;
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "tcq-all-tests-"));
+  const npxBin = process.platform === "win32" ? "npx.cmd" : "npx";
+  let server = null;
+
+  // 啟動本地隔離的即寄即忘郵件閘道接收器（故意延遲 250ms 回應，實彈壓測 12 併發請求原子預扣限流！）
+  let lastCapturedEmail = null;
+  let totalEmailsSent = 0;
+  const mockMailSrv = http.createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/send") {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        try {
+          lastCapturedEmail = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          totalEmailsSent += 1;
+          setTimeout(() => {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
+          }, 250);
+        } catch {
+          res.writeHead(400);
+          res.end();
+        }
+      });
+      return;
+    }
+    if (req.method === "POST" && req.url === "/reset") {
+      totalEmailsSent = 0;
+      lastCapturedEmail = null;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/last") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ lastEmail: lastCapturedEmail, count: totalEmailsSent }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockMailSrv.listen(0, "127.0.0.1", resolve));
+  const mailPort = mockMailSrv.address().port;
+
+  try {
+    server = spawn(
+      npxBin,
+      [
+        "wrangler",
+        "dev",
+        "--local",
+        "--port",
+        String(PORT),
+        "--persist-to",
+        tmpDir,
+        "--ip",
+        "127.0.0.1",
+        "--var",
+        `EMAIL_WEBHOOK_URL:http://127.0.0.1:${mailPort}/send`
+      ],
+      {
+        stdio: "ignore",
+        env: {
+          ...process.env,
+          CI: "1",
+          WRANGLER_SEND_METRICS: "false",
+          WRANGLER_LOG_PATH: path.join(tmpDir, "wrangler-logs"),
+          XDG_CONFIG_HOME: tmpDir
+        }
+      }
+    );
+    await waitForReady(BASE_URL, server);
+
+    await runScript("tests/e2e-verify.mjs", { TCQ_URL: BASE_URL });
+    console.log("");
+    await runScript("tests/security-regression.mjs", { TCQ_URL: BASE_URL });
+    console.log("");
+    await runScript("tests/phase2-features.mjs", {
+      TCQ_URL: BASE_URL,
+      MOCK_EMAIL_CAPTURE_URL: `http://127.0.0.1:${mailPort}/last`
+    });
+  } finally {
+    mockMailSrv.close();
+    await stopProc(server);
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  console.log("");
+  await runScript("tests/hibernation-persistence.mjs");
+}
+
+main().catch((err) => {
+  console.error("\n完整測試套件未通過：", err?.message || err);
+  process.exit(1);
+});

@@ -1,0 +1,76 @@
+# TCQ Protocol & Integration Contract (v4 — Security & Hibernation Hardened)
+
+All modules (`src/worker.mjs`, `public/*`, `bot/*`, `tests/*`) adhere to this contract and share `/public/crypto.mjs` for all cryptographic operations.
+
+---
+
+## 1. Identity Formats
+
+1. **Citizen (Permanent Number / UIN)**:
+   - Pure numeric string (`^(0|[1-9]\d{0,8})$`):
+     - **`0`–`99`**: Reserved official tier (claimable only via an invite code bound to `reserved_uin`, minted by founder admin `#101`).
+     - **`100`–`999`**: 3-digit tier (`#100` official demo AI Bot, `#101` founder admin; remaining numbers open for random/custom selection or invite-only toggle, with 18-bit SHA-256 PoW, IPv4 / IPv6 `/64` rate limiting, global hourly open-registration cap, and 90-day idle reclamation when free pool < 100).
+   - Registered in server SQLite directory: `{ uin, signPub, encPub, isBot, publicProfile, rotationChain }`.
+2. **Temporary Guest**:
+   - Format: `"G-" + 12 base64url chars` deterministically derived from `SHA-256("tcq-guest-v2:" + signPubX)` (`deriveGuestIdFromSignPub`).
+   - Not stored in SQLite `accounts`. Bound strictly to a single `targetUin` on `/ws`, cannot write to `sealed_mailbox`, only receives public presence for opted-in public nodes/bots, and can upgrade in-place via `POST /api/register`.
+
+---
+
+## 2. Privacy & Ephemeral Anti-Abuse Data Disclosure
+
+- **What is never stored**: Message plaintexts, contact lists (rosters/social graphs), read receipts, phone numbers, email addresses, or invite-redemption graphs.
+- **Transient anti-abuse & routing metadata**:
+  - During live WebSocket relay, the server routes frames in memory using authenticated session attachments (`id`, `status`, `watchCsv`).
+  - Registration anti-Sybil protection stores a salted one-way `SHA-256` hash (`ip_hash`) of the client IPv4 address or IPv6 `/64` subnet prefix (never plaintext IP) in `ip_reg_log` for 24 hours, plus `pow_challenges` (5-minute TTL). Rolling Durable Object `alarm()` schedules continue running even while the server is idle until all expired `ip_reg_log`, `pow_challenges`, and `sealed_mailbox` rows are purged.
+  - Offline mailbox (`sealed_mailbox`, citizens only, 24h TTL, max 50 total / max 10 per sender in box / max 10 per sender per hour in `mailbox_hourly_quota`) stores a salted `SHA-256` sender-recipient `pair_tag` alongside the outer ciphertext `{ eph, iv, ct }`, and deletes rows only upon authenticated `mailbox-ack` (or 24h expiry).
+
+---
+
+## 3. HTTP REST Endpoints (`src/worker.mjs` -> `TcqHub` Durable Object)
+
+All endpoints return JSON `{ ok: true, ... }` or `{ ok: false, error: "繁體中文錯誤說明" }` with full security headers (`Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`).
+
+- **`GET /api/info`**: Returns `{ ok, service: "TCQ Encrypted Relay", version: "0.7.4", registeredCount, onlineCount, openRegistration, requireInvite, uinRange, availableUinCount, turnstileSiteKey, googleDriveClientId, vapidPublicKey, emailVaultEnabled, builtinBot100Active, bootstrapAvailable }`.
+- **`GET /api/reg-challenge`** (optional `?invite=1`): Returns `{ ok, challenge, difficulty: 18, expiresAt, requireInvite, turnstileSiteKey }`.
+- **`GET /api/suggest-uin`** & **`GET /api/check-uin/:uin`**: Suggests or validates an available `100`–`999` UIN.
+- **`POST /api/bootstrap`**: Requires `X-Admin-Token` matching `env.ADMIN_BOOTSTRAP_TOKEN`.
+- **`POST /api/register`**: Validates IPv4 / IPv6 `/64` rate quota, global hourly open-registration (20/hr) and invite-registration (30/hr) caps, single-use 18-bit PoW challenge, optional Turnstile token, 32-byte `Ed25519`/`X25519` public keys, and `Ed25519` signature over `register:${desiredUin}:${inviteCode}:${powChallenge}:${signPub}:${encPub}`. Returns `newInvites: []` on day 0 to prevent Sybil invite multiplication.
+- **`POST /api/claim-invites`**: Signed over `claim-invites:${uin}:${ts}`; awards 3 invite codes once an account is `>= 7` days old and has cross-day connection activity (`last_seen - created_at >= 24h`).
+- **`POST /api/rotate-keys`**: Crash-safe dual-signed key rotation for existing Citizens:
+  - Body: `{ uin, newSignPub, newEncPub, ts, oldSig, newSig }` (`newSignPub !== current sign_pub`).
+  - Both `oldSig` (by current `sign_pub`) and `newSig` (by `newSignPub`) sign `rotate-keys:${uin}:${newSignPub}:${newEncPub}:${ts}` (`±5 min` window, single-use replay guard in SQLite `used_http_sigs`).
+  - Appends the signed certificate link to `accounts.rotation_chain` (last 5 links) so peers with TOFU-pinned keys can verify end-to-end key continuity (binding BOTH `signPub` and `encPub`) via `verifyRotationChain()`. Clients persist `pendingRotation` before calling the server and retain retired `X25519` decryption keys (`prevEncKeys`) for 30 days.
+- **`GET /api/lookup/:uin`** & **`POST /api/lookup-batch`**: Returns `{ uin, signPub, encPub, isBot, publicProfile, rotationChain, status, statusText }` (private Citizen live presence is never exposed over unauthenticated HTTP lookup; only opted-in public nodes/bots show live status).
+- **`POST /api/profile`**: Signed over `profile:${uin}:${ts}:${isBot ? 1 : 0}:${JSON.stringify(publicProfile ?? null)}` (`used_http_sigs` SQLite replay guard).
+- **`POST /api/mint-invites`** & **`POST /api/admin/settings`**: Restricted strictly to founder admin `#101` with SQLite signature replay protection.
+- **`GET /api/plaza`**: Returns opted-in `seekers` (`status === "chat" && plazaVisible`) and `bots` (`publicProfile IS NOT NULL`).
+- **`GET /api/push/status/:uin`**, **`POST /api/push/subscribe`**, **`POST /api/push/unsubscribe`**, **`POST /api/push/test`**: Signed Web Push endpoints using native Web Crypto RFC 8292 VAPID `ES256` with `Content-Length: 0` zero-plaintext wake-up signals, strict push-gateway host allowlisting (anti-SSRF), atomic pre-claimed cooldowns, and opt-in `allowGuestWake` (off by default).
+- **`POST /api/email-vault`**: Fire-and-forget encrypted `.tcqkey` rescue vault delivery; strictly validates `tcq-rescue-vault-v2` ciphertext schema, binds lowercase recipient email + SHA-256 vault hash into the Ed25519 signature, atomically pre-claims hourly/daily quota without storing email addresses in SQLite.
+
+---
+
+## 4. WebSocket Hibernation Protocol (`GET /ws`)
+
+1. **Challenge**: Server sends `{ "type": "challenge", "nonce": "<random>" }` and schedules a `10.5s` cleanup alarm so unauthenticated sockets are closed with `4008` at ~10s.
+2. **Auth**:
+   - Citizen: `{ "type": "auth", "mode": "citizen", "id": "101", "sig": "<Ed25519 over ws-auth:citizen:101:nonce>", "status": "online", "statusText": "...", "watch": ["100", "102"] }`
+   - Guest: `{ "type": "auth", "mode": "guest", "id": "G-<12chars>", "signPub": "...", "encPub": "...", "targetUin": "100", "sig": "<Ed25519 over ws-auth:guest:G-...:nonce>" }`
+3. **Auth-OK & Reliable Mailbox Delivery**:
+   - Server sends `auth-ok` and pushes queued `sealed_mailbox` rows as `{ "type": "sealed", "mailboxId": 42, "seal": { "eph", "iv", "ct" }, "queuedAt": ... }`.
+   - Rows remain in `sealed_mailbox` until the client verifies and persists the message locally and replies `{ "type": "mailbox-ack", "ids": [42] }`. Transient lookup/network errors do **not** send `mailbox-ack`, preventing message loss.
+4. **Hibernation-Safe Auto-Ping & Presence**:
+   - Exact `'{"type":"ping"}'` frames are answered with `'{"type":"pong"}'` via `setWebSocketAutoResponse` without waking the Durable Object.
+   - Public presence diffs are computed statelessly from Hibernation-persisted WebSocket attachments (`computePublicPresenceForUin` + `broadcastPresenceDiff`), ensuring switching to `invisible` or closing a tab after hibernation reliably broadcasts `offline` to watchers while `invisible` sessions emit zero spurious events.
+5. **Anti-Oracle `relay-ack` & Close-Friend `vipPass`**:
+   - Guests **always** receive `delivered: "accepted"` regardless of whether the target is online, invisible, or offline (rendered clearly in UI as non-buffered relay delivery).
+   - Citizens without a `vipPass` sending to an `invisible` target receive `"queued"` (non-ephemeral, charging the exact same 10/hr `mailbox_hourly_quota` so the 11th message returns `"quota_exceeded"` identically to offline) or `"dropped"` (ephemeral) while live delivery still happens silently within quota.
+   - When an `invisible` Citizen privately lights up for a Close Friend via encrypted `presence-direct`, they embed a short-lived `Ed25519`-signed capability pass `vipPass` (`vip-relay:${targetUin}:${friendUin}:${exp}`). Presenting `vipPass` on `relay` verifies in memory (without storing any contact list in the database) and exempts that authorized Close Friend from the 10/hr quota.
+
+---
+
+## 5. Inner v2 Sealed Envelope (`public/crypto.mjs`)
+
+- Outer ciphertext: `{ eph, iv, ct }` (`X25519` ephemeral ECDH + `HKDF-SHA256` bound to `tcq-seal-v2:${eph}:${recipientEncPub}` + `AES-256-GCM`).
+- Inner signed payload (`v: 2`, 256-byte bucket padded): `{ v: 2, from, to, toEncPub, fromSignPub, fromEncPub, fromNick, id, ts, kind, body }`.
+- Supported `kind`: `"note"`, `"knock"`, `"typing"`, `"stream-chunk"`, `"stream-done"`, `"invite-gift"`, `"presence-direct"`, `"webrtc-offer"`, `"webrtc-answer"`, `"webrtc-ice"`, `"file"`, `"contact-hello"`, `"contact-ack"`, `"key-rotated"`, `"workspace-state"`, `"workspace-msg"`, `"workspace-cmd"`.

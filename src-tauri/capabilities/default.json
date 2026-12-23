@@ -1,0 +1,22 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "TCQ 桌面常駐視窗最小必要權限設定",
+  "windows": ["main"],
+  "remote": {
+    "urls": [
+      "https://tcq.tw/*",
+      "http://127.0.0.1:8787/*"
+    ]
+  },
+  "permissions": [
+    "core:default",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "core:window:allow-set-size",
+    "notification:default",
+    "global-shortcut:default",
+    "opener:default"
+  ]
+}
