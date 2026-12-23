@@ -1349,6 +1349,8 @@ function openHome() {
   if (activePeerUin) composerDrafts.set(activePeerUin, dom.composerInput.value);
   stopVoice();
   homePeek = { nav: currentNav };
+  // 訪客的對話只活在這個分頁，連去客服要另開，免得被蓋掉
+  $("link-footer-contact").target = state.identity.isGuest ? "_blank" : "";
   currentNav = "home"; // 不算正在看對話，新訊息才會標未讀
   document.body.classList.add("home-peek");
   dom.workspace.classList.add("hidden");
@@ -1368,6 +1370,7 @@ function closeHome() {
 }
 
 function endHomePeek() {
+  $("link-footer-contact").target = "";
   if (homePeek && currentNav === "home") currentNav = homePeek.nav;
   homePeek = null;
   document.body.classList.remove("home-peek");

@@ -108,6 +108,21 @@ async function main() {
     await pc.locator("#chat-timeline").getByText("第三句").waitFor();
     pass("H-3. 訪客看完首頁回來，對話還在、還能繼續聊");
 
+    const visitor = await device(small);
+    await visitor.goto(BASE);
+    await visitor.locator("#link-footer-contact").click();
+    await visitor.locator("#composer-input").waitFor();
+    assert.match(await visitor.locator("#chat-peer-uin").textContent(), /100/);
+    await pc.locator("#brand-home-link").click();
+    await pc.locator("#link-footer-contact").click();
+    await pc.locator("#drawer-title", { hasText: "#100" }).waitFor();
+    await phone.locator("#brand-home-link").click();
+    const [tab] = await Promise.all([phone.context().waitForEvent("page"), phone.locator("#link-footer-contact").click()]);
+    await tab.locator("#composer-input").waitFor();
+    await back(phone).click();
+    await phone.locator("#chat-timeline").getByText("第三句").waitFor();
+    pass("H-4. 「聯絡與回報」開 #100 客服；訪客原本的對話不會被蓋掉");
+
     for (const [name, opts] of [["h5-article-pc", {}], ["h6-article-phone", small]]) {
       const page = await device(opts);
       await page.goto(`${BASE}/chat-without-adding-friends/`);
@@ -115,7 +130,7 @@ async function main() {
       await shot(page, name);
       if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}.png`, fullPage: true });
     }
-    pass("H-4. 說明文章桌機與手機沒有溢出");
+    pass("H-5. 說明文章桌機與手機沒有溢出");
     assert.deepEqual(errors, []);
     console.log("\n✅ 首頁往返全部通過\n");
   } finally {
