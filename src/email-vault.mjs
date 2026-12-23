@@ -83,7 +83,7 @@ function toStandardBase64(utf8Str) {
 
 export function isServerEmailDeliveryConfigured(env = {}) {
   return Boolean(
-    String(env.RESEND_API_KEY || "").trim() ||
+    /^re_[\w-]+$/.test(String(env.RESEND_API_KEY || "").trim()) || // 存錯內容時不要讓使用者看到寄信選項
     String(env.BREVO_API_KEY || "").trim() ||
     String(env.SENDGRID_API_KEY || "").trim() ||
     String(env.EMAIL_WEBHOOK_URL || "").trim()
@@ -171,7 +171,12 @@ export async function dispatchEncryptedVaultEmail(env, { toEmail, canonicalVault
       signal: AbortSignal.timeout(12000)
     });
     if (!res.ok) {
-      throw new Error(`Resend 發信失敗 (HTTP ${res.status})`);
+      const reason = String((await res.json().catch(() => null))?.message || "");
+      console.error(`resend rejected: HTTP ${res.status} ${reason}`);
+      if (/api key/i.test(reason)) {
+        return { ok: false, unconfigured: true, error: "寄信功能暫時有問題，請先用其他方式備份" };
+      }
+      throw new Error("信件沒有寄出，請檢查 Email 是否正確，或先用其他方式備份");
     }
     return { ok: true, provider: "resend" };
   }

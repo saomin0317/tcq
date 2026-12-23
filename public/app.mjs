@@ -7159,7 +7159,7 @@ async function performBackup({ password, toFile, toDrive, email, botJson, replac
     );
   }
   if (drive) {
-    await attempt("已存到你的 Google Drive，之後會自動更新", "Google Drive 沒有存成功", () => saveBackupToDrive(token, drive, vault));
+    await attempt("已存到你的 Google Drive（隱藏空間，硬碟裡看不到檔案），之後會自動更新", "Google Drive 沒有存成功", () => saveBackupToDrive(token, drive, vault));
   }
   if (email) {
     await attempt(`已寄到 ${email}，請去信箱確認有收到（也看一下垃圾信）`, "Email 沒有寄成功", async () =>
@@ -7197,7 +7197,7 @@ function buildBackupForm(parentEl, { showBotKey = false, onDone = null } = {}) {
       <fieldset class="backup-places">
         <legend class="field-label">備份放哪裡（可以多選）</legend>
         <label><input type="checkbox" name="toFile" checked> <span>下載成檔案</span></label>
-        <label class="hidden" data-role="drive-opt"><input type="checkbox" name="toDrive"> <span>存到我的 Google Drive<small>換裝置最方便，對話也會自動更新</small></span></label>
+        <label class="hidden" data-role="drive-opt"><input type="checkbox" name="toDrive"> <span>存到我的 Google Drive<small>換裝置最方便，對話也會自動更新。存在隱藏空間，硬碟裡看不到檔案</small></span></label>
         <label class="hidden" data-role="email-opt"><input type="checkbox" name="toEmail"> <span>寄到我的 Email<small>寄出後我們不留信箱</small></span></label>
         <input type="email" name="email" class="input hidden" placeholder="name@example.com" autocomplete="email" aria-label="收件 Email">
       </fieldset>
