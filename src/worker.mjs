@@ -1142,7 +1142,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.9.4",
+        version: "0.9.5",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,
@@ -2148,20 +2148,15 @@ export class TcqHub extends DurableObject {
       // 原子預先扣額（在呼叫外部發信 API await 之前同步檢查並寫入 email_rate_log，徹底阻絕併發請求繞過配額！）
       // 僅記錄門牌與網段雜湊，絕不將收件 Email 寫入資料庫
       this.sql.exec(`DELETE FROM email_rate_log WHERE created_at < ?`, now - 24 * 60 * 60 * 1000);
-      const uinHour =
-        this.sql.exec(
-          `SELECT COUNT(*) AS c FROM email_rate_log WHERE uin = ? AND created_at > ?`,
-          uin,
-          now - 60 * 60 * 1000
-        ).toArray()[0]?.c || 0;
-      const uinDay =
-        this.sql.exec(
-          `SELECT COUNT(*) AS c FROM email_rate_log WHERE uin = ? AND created_at > ?`,
-          uin,
-          now - 24 * 60 * 60 * 1000
-        ).toArray()[0]?.c || 0;
-      if (Number(uinHour) >= 2 || Number(uinDay) >= 4) {
-        return jsonResp({ ok: false, error: "此門牌寄送救援包次數已達短時間上限（每小時最多 2 次、每日 4 次）" }, 429);
+      const sentAt = this.sql
+        .exec(`SELECT created_at AS t FROM email_rate_log WHERE uin = ? ORDER BY created_at DESC LIMIT 4`, uin)
+        .toArray()
+        .map((r) => Number(r.t));
+      const retryAt = Math.max((sentAt[1] || 0) + 60 * 60 * 1000, (sentAt[3] || 0) + 24 * 60 * 60 * 1000);
+      if (retryAt > now) {
+        const mins = Math.ceil((retryAt - now) / 60000);
+        const wait = mins > 90 ? `${Math.ceil(mins / 60)} 小時` : `${mins} 分鐘`;
+        return jsonResp({ ok: false, error: `寄太多次了，請 ${wait}後再試（每小時最多 2 封、每天 4 封）` }, 429);
       }
 
       if (!isLocalIp) {
@@ -2172,7 +2167,7 @@ export class TcqHub extends DurableObject {
             now - 60 * 60 * 1000
           ).toArray()[0]?.c || 0;
         if (Number(ipHour) >= 4) {
-          return jsonResp({ ok: false, error: "此網路網段短時間內寄信次數已達上限，請稍後再試" }, 429);
+          return jsonResp({ ok: false, error: "這個網路寄太多次了，請一小時後再試" }, 429);
         }
       }
 

@@ -173,7 +173,8 @@ export async function dispatchEncryptedVaultEmail(env, { toEmail, canonicalVault
     if (!res.ok) {
       const reason = String((await res.json().catch(() => null))?.message || "");
       console.error(`resend rejected: HTTP ${res.status} ${reason}`);
-      if (/api key/i.test(reason)) {
+      // 我們這邊或寄信商的問題，不扣使用者的次數
+      if (/api key/i.test(reason) || res.status === 429 || res.status >= 500) {
         return { ok: false, unconfigured: true, error: "寄信功能暫時有問題，請先用其他方式備份" };
       }
       throw new Error("信件沒有寄出，請檢查 Email 是否正確，或先用其他方式備份");
