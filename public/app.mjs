@@ -1246,6 +1246,16 @@ function clearGatePanelHash() {
   }
 }
 
+/** 登入說明分手機與電腦兩種，預設依目前裝置判斷 */
+function setLoginDevice(device) {
+  for (const btn of dom.gatePanel.querySelectorAll("[data-login-device]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.loginDevice === device));
+  }
+  for (const el of dom.gatePanel.querySelectorAll("[data-device-only]")) {
+    el.classList.toggle("hidden", el.dataset.deviceOnly !== device);
+  }
+}
+
 function switchGatePanelTab(tab) {
   window.history.replaceState({}, "", tab === "restore" ? "#login" : "#get");
   syncGatePanelFromHash();
@@ -5595,7 +5605,7 @@ async function handleSelfSync(inner) {
    ========================================================================== */
 
 const LINK_CLOSE_TEXT = {
-  not_found: "這個 QR code 已失效。請在原本的裝置重新按一次「加到手機」。",
+  not_found: "這個 QR code 已失效。請在原本的裝置重新按一次「加裝置」。",
   in_use: "這個 QR code 已經被另一台裝置用過了。如果不是你，請在原本的裝置關掉畫面，重新產生一個。",
   replaced: "你在另一個視窗產生了新的 QR code，這個已失效。",
   peer_left: "另一台裝置中斷了連線，請重新產生 QR code 再試一次。",
@@ -5781,12 +5791,12 @@ async function openAddDeviceDrawer() {
       const sec = document.createElement("section");
       sec.className = "drawer-section";
       sec.innerHTML = `
-        <p class="field-hint">用手機相機掃這個 QR code。號碼、聯絡人和對話會加密傳過去，我們的伺服器看不到內容。</p>
+        <p class="field-hint">要加手機，用手機相機掃這個 QR code；要加電腦，按下面「複製連結」傳到那台打開。號碼、聯絡人和對話會加密傳過去，我們的伺服器看不到內容。</p>
         <div class="devlink-qr" data-role="qr"></div>
         <p class="field-hint devlink-center" data-role="status">正在產生 QR code...</p>
         <form class="gate-form hidden" data-role="code-form" autocomplete="off" novalidate>
           <div class="field">
-            <label class="field-label" for="devlink-code">輸入手機畫面上的 6 位數字</label>
+            <label class="field-label" for="devlink-code">輸入新裝置畫面上的 6 位數字</label>
             <input id="devlink-code" name="code" class="input mono devlink-code-input" inputmode="numeric" maxlength="7" autocomplete="off" placeholder="000000">
           </div>
           <p class="field-hint">只輸入你自己那台裝置上的數字。別人傳給你的數字不要輸入，否則對方就能用你的號碼。</p>
@@ -5795,7 +5805,7 @@ async function openAddDeviceDrawer() {
         <div class="inline-feedback hidden" data-role="fb"></div>
         ${
           willRotate
-            ? `<p class="field-hint" data-role="rotate-note">這台的私鑰已鎖定，所以會自動換一把新的給兩台用。好友不用重加，但先前下載的救援包會失效，完成後請重新下載。${
+            ? `<p class="field-hint" data-role="rotate-note">這台的私鑰已鎖定，所以會自動換一把新的給兩台用。好友不用重加，但先前的救援包檔案和 Google Drive 裡的鑰匙備份會失效，完成後請重新備份。${
                 ownDeviceCount > 1 ? "其他已登入的裝置請先打開 TCQ，否則那台要重新掃碼。" : ""
               }</p>`
             : ""
@@ -6290,7 +6300,7 @@ function connectWebSocket() {
         }
         dom.wsLamp.setAttribute("data-status", "dnd");
         dom.wsLabel.textContent = "需重新掃碼";
-        showToast("這個號碼已在另一台裝置換了新金鑰。請在那台按「加到手機」，再用這台掃碼；這台的對話都還在。", {
+        showToast("這個號碼已在另一台裝置換了新金鑰。請在那台按「加裝置」，再用這台掃碼；這台的對話都還在。", {
           variant: "error",
           duration: 0
         });
@@ -6305,7 +6315,7 @@ function connectWebSocket() {
         code === 4004
           ? "伺服器查無此門牌號碼，已停止自動重連。請重新入籍或匯入正確的救援包。"
           : code === 4001
-            ? "這台的金鑰已失效，可能是在另一台裝置換過。請在那台按「加到手機」，再用這台掃碼；這台的對話都還在。"
+            ? "這台的金鑰已失效，可能是在另一台裝置換過。請在那台按「加裝置」，再用這台掃碼；這台的對話都還在。"
             : "門牌身分參數無效，已停止自動重連。";
       showToast(reasonMsg, { variant: "error", duration: 7000 });
       return;
@@ -7959,7 +7969,7 @@ function buildGoogleDriveSyncSection(parentEl, activeBackupJwks = null) {
         activeBackupJwks?.signPrivJwk && activeBackupJwks?.encPrivJwk
           ? `<label style="display:flex;align-items:flex-start;gap:8px;font-size:12.5px;color:var(--text-secondary);cursor:pointer;">
                <input type="checkbox" name="alsoIdVault" checked style="margin-top:3px;">
-               <span>一併將加密門牌私鑰（.tcqkey）存入 Google Drive，日後換手機免找檔案即可直接從雲端登入還原</span>
+               <span>號碼鑰匙也一起存進 Google Drive（一樣用密碼鎖住）。勾了之後，換裝置才能直接用 Google Drive 登入</span>
              </label>`
           : ""
       }
@@ -8138,7 +8148,7 @@ async function handleGoogleDriveRestoreSubmit(e) {
     if (idVaultFiles.length === 0) {
       showFeedback(
         dom.gdriveRestoreFeedback,
-        "此 Google 帳號的專屬空間內尚未存入門牌私鑰檔（.tcqkey）；請先於上方選取本機 .tcqkey 救援檔還原門牌，登入後即可在「救援包」拉取雲端對話紀錄。",
+        "此 Google 帳號的專屬空間內沒有號碼鑰匙的備份，沒辦法直接登入。請改用下方的救援包檔案，登入後再到「救援包」把雲端的對話抓回來。",
         "error"
       );
       return;
@@ -8212,7 +8222,7 @@ async function handleGoogleDriveRestoreSubmit(e) {
   } finally {
     if (dom.btnSubmitGdriveRestore) {
       dom.btnSubmitGdriveRestore.disabled = false;
-      dom.btnSubmitGdriveRestore.textContent = "連接 Google Drive 還原門牌與對話";
+      dom.btnSubmitGdriveRestore.textContent = "連接 Google Drive 登入";
     }
   }
 }
@@ -8261,10 +8271,10 @@ function openVaultDrawer() {
       devSec.className = "drawer-section";
       devSec.innerHTML = `
         <h4>加到手機或另一台電腦</h4>
-        <p class="field-hint">用手機掃 QR code 就能登入同一個號碼，不用搬檔案，之後兩台對話會同步。${
+        <p class="field-hint">手機掃 QR code、電腦貼連結，就能登入同一個號碼，不用搬檔案，之後兩台對話會同步。${
           ownDeviceCount > 1 ? `目前有 ${ownDeviceCount} 台裝置。` : ""
         }</p>
-        <button type="button" class="btn btn-primary" data-role="add-device">加到手機</button>
+        <button type="button" class="btn btn-primary" data-role="add-device">加裝置</button>
       `;
       devSec.querySelector("button").addEventListener("click", () => {
         ephemeralBackupJwks = activeBackup;
@@ -9253,6 +9263,10 @@ function bindGlobalEvents() {
   });
   dom.btnGatePanelClose.addEventListener("click", closeGatePanel);
   dom.gatePanelBackdrop.addEventListener("click", closeGatePanel);
+  setLoginDevice(window.matchMedia("(hover: hover) and (pointer: fine)").matches ? "computer" : "phone");
+  for (const btn of dom.gatePanel.querySelectorAll("[data-login-device]")) {
+    btn.addEventListener("click", () => setLoginDevice(btn.dataset.loginDevice));
+  }
   for (const btn of document.querySelectorAll("[data-gate-tab], [data-gate-go]")) {
     btn.addEventListener("click", () => switchGatePanelTab(btn.dataset.gateTab || btn.dataset.gateGo));
   }

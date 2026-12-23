@@ -183,7 +183,7 @@
         <div class="d-txt">
           <h2>領一個號碼</h2>
           <p>號碼是你的，網址貼給誰，誰就能找你。對方不用註冊，也不用裝東西。</p>
-          <p>不用手機號碼，也不用 Email。挑好號碼、設一組密碼備份，就能開始用。</p>
+          <p>不用手機號碼，也不用 Email。挑好號碼、設一組密碼備份，就能開始用。備份可以下載成檔案，也可以存進你自己的 Google Drive。</p>
         </div>
         <div class="d-get-acts">
           <a class="d-btn" href="#get">領號碼</a>
@@ -239,7 +239,7 @@
           <div><dt>要錢嗎？</dt><dd>一直免費。如果有要客製，才會另外報價收費。</dd></div>
           <div><dt>手機怎麼加到主畫面？</dt><dd>不用去商店下載。iPhone 用 Safari 打開後，點底部分享鈕選「加入主畫面」；Android 用 Chrome 點右上角選單選「加到主畫面」，桌面就會出現 TCQ 圖示，點開就是獨立視窗。</dd></div>
           <div><dt>關掉網頁，手機會跳通知嗎？</dt><dd>可以。登入後點右上角「救援包」即可開啟「背景空訊號推播通知」（iPhone 請先用 Safari「加入主畫面」再從桌面圖示開啟）。離線收到正式號碼傳來的留言或敲門時會通知你（臨時訪客敲門預設不打擾，可於推播設定另外勾選開啟）；伺服器僅發送不含寄件人與明文內容的空訊號喚醒你的手機。</dd></div>
-          <div><dt>換手機或清掉瀏覽器怎麼辦？</dt><dd>舊的那台還在，就在「救援包」按「加到手機」，用新手機掃 QR code，再輸入 6 位數字確認。舊的那台不在了，用下載的 .tcqkey 救援包加上密碼還原；登入後也能在「救援包」開啟選用的個人 Google Drive 自動加密同步。密碼弄丟我們救不回來。</dd></div>
+          <div><dt>換手機或清掉瀏覽器怎麼辦？</dt><dd>舊的那台還在，就在「救援包」按「加裝置」：新手機掃 QR code，新電腦貼連結，再輸入 6 位數字確認。舊的那台不在了，有開 Google Drive 備份就連 Google 加密碼登入，不然就用 .tcqkey 救援包加密碼。<a href="#login">看登入方式</a>。密碼弄丟我們救不回來。</dd></div>
           <div><dt>對方不在線怎麼辦？</dt><dd>兩邊都有號碼，訊息會幫你留 24 小時。對方只是訪客的話，要同時在線才收得到。</dd></div>
           <div><dt>沒有號碼可以聊嗎？</dt><dd>可以，點開別人的網址就是訪客。訪客沒有好友名單和通知，關掉分頁對話就沒了。聊到一半想留下來，按上方「領號碼，保留對話」，剛才的對話會保留。</dd></div>
           <div><dt>聊天時有哪些功能？</dt><dd>「傳紙條」不出聲，「敲門」會響。打開「即時逐字」，對方看得到你正在打的字。不想再收到某個號碼的訊息，按「封鎖」就好。</dd></div>
@@ -348,21 +348,30 @@
           </div>
 
           <div class="gp-info">
-            <h3>領號的三個步驟</h3>
+            <h3>領號的四個步驟</h3>
             <ol class="gp-steps">
               <li><b>挑一個號碼</b><p>100 到 999，沒人用的都可以選。不用手機號碼，也不用 Email。</p></li>
               <li><b>設密碼，下載救援包</b><p>領到後會請你設一組至少 12 個字的密碼，下載一個備份檔。換手機、清掉瀏覽器時就靠它登入。</p></li>
+              <li><b>再開 Google Drive 備份（建議）</b><p>同一頁往下就有，用你自己的 Google 帳號。之後換裝置不用找檔案，連上 Google、輸入密碼就回來了。</p></li>
               <li><b>把網址貼給朋友</b><p>你的網址是 tcq.tw/ 加上號碼。對方點開就能跟你聊，不用註冊。</p></li>
             </ol>
+
+            <h3>兩種備份差在哪</h3>
+            <table class="gp-table">
+              <thead><tr><td></td><th scope="col">救援包檔案</th><th scope="col">Google Drive</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">放在哪</th><td>你自己收好的檔案</td><td>你自己的 Google 帳號</td></tr>
+                <tr><th scope="row">對話更新到</th><td>下載那一刻</td><td>最近一次同步</td></tr>
+                <tr><th scope="row">換裝置時</th><td>選檔案、輸入密碼</td><td>連 Google、輸入密碼</td></tr>
+              </tbody>
+            </table>
+            <p>兩種都先用你的密碼鎖好才存，我們和 Google 都打不開。能兩種都做最保險。</p>
 
             <h3>密碼忘了，我們救不回來</h3>
             <p>號碼的鑰匙只在你的裝置上，我們沒有備份，也沒有「忘記密碼」。救援包和密碼請分開收好。</p>
 
             <h3>用 iPhone，或從 LINE 點進來的</h3>
             <p>iPhone 請先用 Safari 把 TCQ「加入主畫面」，再從桌面圖示打開來領號，之後才收得到通知。從 LINE、Facebook、Instagram 點進來的，請改用 Safari 或 Chrome 開啟，不然下次會找不到你的號碼。</p>
-
-            <h3>要給自己的 AI 用</h3>
-            <p>領號步驟一樣。下載救援包時多勾「同步下載自架 AI Bot 身分金鑰檔」，再照<a href="/sdk/">自架 AI 教學</a>放上去。</p>
 
             <h3>不領號碼也能聊</h3>
             <table class="gp-table">
@@ -375,22 +384,41 @@
               </tbody>
             </table>
             <p>先當訪客聊，之後再領號也行，剛才的對話會留著。</p>
+
+            <h3>要給自己的 AI 用</h3>
+            <p>領號步驟一樣。下載救援包時多勾「同步下載自架 AI Bot 身分金鑰檔」，再照<a href="/sdk/">自架 AI 教學</a>放上去。</p>
           </div>
         </div>
 
         <div id="gate-tab-restore" class="gp-login hidden">
-          <p class="gp-lead">TCQ 沒有帳號密碼登入。你的號碼是一把鑰匙，登入就是把鑰匙拿到這台裝置。看你手邊有什麼，選一種：</p>
+          <p class="gp-lead">TCQ 沒有帳號密碼登入。你的號碼是一把鑰匙，登入就是把鑰匙拿到這台裝置。先選這台是什麼：</p>
+          <div class="gp-device" role="group" aria-label="這台裝置是">
+            <button type="button" data-login-device="phone" aria-pressed="true">這台是手機</button>
+            <button type="button" data-login-device="computer" aria-pressed="false">這台是電腦</button>
+          </div>
 
           <section class="gp-way">
             <div>
-              <h3>另一台還登入著</h3>
-              <p>最快，之後兩台的對話會同步。</p>
-              <ol>
-                <li>在那台打開「救援包」，按「加到手機」。</li>
-                <li>用這台的相機掃 QR code。</li>
-                <li>把這台顯示的 6 位數字，輸入到那台。</li>
-              </ol>
-              <p>不能掃的話，在那台按複製連結，貼到這裡。</p>
+              <div data-device-only="phone">
+                <h3>1. 電腦還登入著：用手機掃碼</h3>
+                <p>最快，好友和對話一起過來，之後兩邊會同步。</p>
+                <ol>
+                  <li>電腦打開 TCQ，按右上角「救援包」，再按「加裝置」。</li>
+                  <li>用手機相機掃電腦上的 QR code。</li>
+                  <li>手機會出現 6 位數字，輸入到電腦上。</li>
+                </ol>
+                <p>iPhone 想收通知的話，掃碼後先按「複製連結」，把 TCQ 加入主畫面，再從桌面圖示打開，把連結貼到這裡。</p>
+              </div>
+              <div data-device-only="computer" class="hidden">
+                <h3>1. 手機還登入著：把連結傳到電腦</h3>
+                <p>電腦不用掃碼，改用連結。好友和對話一起過來，之後兩邊會同步。</p>
+                <ol>
+                  <li>手機打開 TCQ，按名單最下面的「備份救援包」，再按「加裝置」。</li>
+                  <li>按「複製連結」，傳到自己的電腦，貼到這裡。</li>
+                  <li>電腦會出現 6 位數字，輸入到手機上。</li>
+                </ol>
+                <p>連結 3 分鐘就失效，手機那頁先別關。</p>
+              </div>
             </div>
             <div class="d-form gp-card">
               <form id="form-link-restore" autocomplete="off" novalidate>
@@ -404,30 +432,13 @@
 
           <section class="gp-way">
             <div>
-              <h3>有救援包檔案</h3>
-              <p>就是領號時下載的 .tcqkey 檔，檔名像 tcq-204.tcqkey。選檔案、輸入當時設的密碼。</p>
-              <p>號碼、好友名單，和下載那時的對話都會回來。密碼只在這台裝置上用，不會送出去。</p>
-            </div>
-            <div class="d-form gp-card">
-              <form id="form-restore" novalidate>
-              <label for="restore-file">救援包檔案（.tcqkey）</label>
-              <input id="restore-file" type="file" accept=".tcqkey,.json,application/json" class="d-input" required>
-
-              <label for="restore-passphrase">救援包密碼</label>
-              <input id="restore-passphrase" type="password" class="d-input" placeholder="於本機解密，密碼不送往伺服器" autocomplete="current-password" required>
-
-              <div id="restore-feedback" class="inline-feedback hidden" role="alert" style="margin-bottom:14px;"></div>
-
-              <button type="submit" class="d-btn d-btn-full" id="btn-submit-restore">用救援包登入</button>
-            </form>
-            </div>
-          </section>
-
-          <section class="gp-way">
-            <div>
-              <h3>開過 Google Drive 同步</h3>
-              <p>輸入開啟同步時設的密碼，再選同一個 Google 帳號，就會把加密的備份抓回來。</p>
-              <p>以前沒在「救援包」裡開過同步的話，這個方式用不了。</p>
+              <h3>2. 備份在 Google Drive：連 Google 登入</h3>
+              <p>原本的裝置不在手邊也可以，手機和電腦做法一樣。</p>
+              <ol>
+                <li>輸入開啟備份時設的密碼。</li>
+                <li>按「連接 Google Drive 登入」，選當時用的 Google 帳號。</li>
+              </ol>
+              <p>要先前把號碼鑰匙也存進 Drive 才行：在「救援包」裡看到「門牌私鑰雲端備份：已備份」就可以。</p>
             </div>
             <div class="d-form gp-card">
               <form id="form-gdrive-restore" autocomplete="off" novalidate>
@@ -443,6 +454,29 @@
 
                 <button type="submit" class="d-btn d-btn-secondary d-btn-full" id="btn-submit-gdrive-restore">連接 Google Drive 登入</button>
               </form>
+            </div>
+          </section>
+
+          <section class="gp-way">
+            <div>
+              <h3>3. 有救援包檔案：選檔案登入</h3>
+              <p>就是領號時下載的 .tcqkey 檔，檔名像 tcq-204.tcqkey。</p>
+              <p data-device-only="phone">檔案在電腦的話，先傳到手機，存進「檔案」或下載資料夾再選。</p>
+              <p data-device-only="computer" class="hidden">通常在「下載」資料夾。檔案在手機的話，先傳到這台電腦。</p>
+              <p>號碼、好友名單，和下載那時的對話都會回來。</p>
+            </div>
+            <div class="d-form gp-card">
+              <form id="form-restore" novalidate>
+              <label for="restore-file">救援包檔案（.tcqkey）</label>
+              <input id="restore-file" type="file" accept=".tcqkey,.json,application/json" class="d-input" required>
+
+              <label for="restore-passphrase">救援包密碼</label>
+              <input id="restore-passphrase" type="password" class="d-input" placeholder="於本機解密，密碼不送往伺服器" autocomplete="current-password" required>
+
+              <div id="restore-feedback" class="inline-feedback hidden" role="alert" style="margin-bottom:14px;"></div>
+
+              <button type="submit" class="d-btn d-btn-full" id="btn-submit-restore">用救援包登入</button>
+            </form>
             </div>
           </section>
 

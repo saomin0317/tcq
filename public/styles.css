@@ -3131,6 +3131,31 @@ body.gate-panel-open {
   max-width: 40em;
 }
 
+.gp-device {
+  display: inline-flex;
+  margin-top: 16px;
+  border: 1px solid var(--d-navy);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.gp-device button {
+  appearance: none;
+  border: 0;
+  padding: 10px 20px;
+  background: none;
+  color: var(--d-navy);
+  font: inherit;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.gp-device button[aria-pressed="true"] {
+  background: var(--d-navy);
+  color: var(--d-navy-ink);
+}
+
 .gp-way {
   display: grid;
   grid-template-columns: minmax(0, 6fr) minmax(0, 5fr);
