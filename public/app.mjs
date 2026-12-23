@@ -51,6 +51,21 @@ import {
   deleteAppDataFile
 } from "./gdrive-sync.mjs";
 
+import {
+  LINK_TTL_MS,
+  parseLinkText,
+  generateLinkKeyPair,
+  linkRoomId,
+  deriveLinkKeys,
+  randomLinkCode,
+  linkMac,
+  verifyLinkMac,
+  encryptLinkPayload,
+  decryptLinkChunk,
+  joinLinkChunks
+} from "./device-link.mjs";
+import { qrSvg } from "./qr.mjs";
+
 /* ==========================================================================
    Constants & Metadata
    ========================================================================== */
@@ -62,6 +77,10 @@ const DB_KEY_GDRIVE_PREFIX = "gdrive_sync_cfg_v1:";
 const LEGACY_LS_FALLBACK_KEY = "tcq_citizen_state_fallback_v1";
 const SS_GUEST_KEY = "tcq_guest_session_v1";
 const LS_THEME_KEY = "tcq_theme";
+const LS_DEVICE_ID_PREFIX = "tcq_device_id_v1:";
+const SYNC_WINDOW_MS = 14 * 24 * 60 * 60 * 1000; // 兩台裝置互補最近 14 天的對話
+const SYNC_MAX_IDS = 3000;
+const SYNC_FILE_B64_LIMIT = 700000;               // 超過單一中繼封包上限的附件只同步檔名
 const LS_ACCENT_KEY = "tcq_custom_accent";
 const SYNC_CHANNEL_NAME = "tcq_state_sync_v1";
 const TAB_ID = randomId(8);
@@ -158,6 +177,11 @@ let wsReconnectAttempt = 0;
 let wsPingTimer = null;
 let wsIntentionalClose = false;
 let hasReceivedInitialPresence = false;
+let ownDeviceCount = 0;            // 伺服器回報此門牌目前登記的裝置數
+let lastCatchUpAt = 0;
+let deviceLinkRotating = false;
+let linkSession = null;            // 進行中的掃碼配對；關閉或切換抽屜時中斷
+const readSyncTimers = new Map();  // peerUin -> timer
 
 const presenceMap = new Map();     // uin -> { status, statusText, vipDirect }
 const unreadMap = new Map();       // uin -> number
@@ -288,6 +312,9 @@ const dom = {
   restorePassphrase: $("restore-passphrase"),
   restoreFeedback: $("restore-feedback"),
   btnSubmitRestore: $("btn-submit-restore"),
+  formLinkRestore: $("form-link-restore"),
+  linkRestoreInput: $("link-restore-input"),
+  linkRestoreFeedback: $("link-restore-feedback"),
   formGdriveRestore: $("form-gdrive-restore"),
   gdriveRestorePass: $("gdrive-restore-pass"),
   gdriveRestoreClientIdWrap: $("gdrive-restore-clientid-wrap"),
@@ -1119,6 +1146,7 @@ function updateAudioButton() {
    ========================================================================== */
 
 function openDrawer(title, renderFn, { keepBackupJwks = false } = {}) {
+  cancelLinkSession();
   if (!keepBackupJwks) {
     ephemeralBackupJwks = null;
   }
@@ -1139,6 +1167,7 @@ function openPrivacyPolicyDrawer() {
       <p class="field-hint">一般門牌互聊採裝置端端對端加密架構（X25519 金鑰協商 + AES-256-GCM 密封加密 + Ed25519 收件綁定簽章），以下資料不會以明文留存於伺服器：</p>
       <div class="kv-line"><span class="kv-key">個人對話與附件</span><span class="kv-val">發送前於瀏覽器端加密，一般門牌互聊伺服器無私鑰可解開</span></div>
       <div class="kv-line"><span class="kv-key">好友名單與分組</span><span class="kv-val">僅儲存於你的本機瀏覽器、.tcqkey 救援包或自選綁定的個人 Google Drive</span></div>
+      <div class="kv-line"><span class="kv-key">你的裝置</span><span class="kv-val">每台一組隨機代號與最後上線時間，用來同步對話；不含機型，14 天沒上線就刪。還沒上線的那台會各留一份加密副本，最多 24 小時</span></div>
       <div class="kv-line"><span class="kv-key">手機與電子郵件</span><span class="kv-val">領號與聊天不收（若日後使用選用的信箱寄送加密救援包，信箱僅當下轉交郵件商寄出，資料庫不存不綁定）</span></div>
     `;
 
@@ -1202,6 +1231,7 @@ function openTermsDisclaimerDrawer() {
 }
 
 function closeDrawer() {
+  cancelLinkSession();
   ephemeralBackupJwks = null;
   dom.drawerBackdrop.classList.remove("open");
   dom.drawerPanel.classList.remove("open");
@@ -1261,13 +1291,22 @@ async function reconcilePendingKeyRotation({ allowClearOnConfirmedOld = false } 
         prevEncKeys: nextPrevEncKeys
       };
       await persistState({ mergeDisk: false });
-      shouldBroadcastKeyRotated = true;
+      shouldBroadcastKeyRotated = !pending.fromOtherDevice;
       closeAllP2P();
-      showToast("已完成金鑰輪換自動對帳，先前下載的 .tcqkey 救援包已正式啟用", { variant: "success" });
+      if (!pending.forDeviceLink) {
+        showToast("已完成金鑰輪換自動對帳，先前下載的 .tcqkey 救援包已正式啟用", { variant: "success" });
+      }
       return "committed";
     }
 
     if (serverSignPub === state.identity.signPub) {
+      if (pending.fromOtherDevice) {
+        // 換鑰由另一台裝置發起；伺服器尚未換鑰就不代為送出，剛收到的先保留等對方完成
+        if (Date.now() - Number(pending.ts || 0) < 60000) return "deferred";
+        delete state.identity.pendingRotation;
+        await persistState({ mergeDisk: false });
+        return "stale";
+      }
       if (allowClearOnConfirmedOld) {
         // Confirmed by /api/lookup that server STILL holds old key after an explicit server 4xx rejection
         delete state.identity.pendingRotation;
@@ -1310,7 +1349,9 @@ async function reconcilePendingKeyRotation({ allowClearOnConfirmedOld = false } 
             await persistState({ mergeDisk: false });
             shouldBroadcastKeyRotated = true;
             closeAllP2P();
-            showToast("已完成金鑰輪換自動對帳，先前下載的 .tcqkey 救援包已正式啟用", { variant: "success" });
+            if (!pending.forDeviceLink) {
+              showToast("已完成金鑰輪換自動對帳，先前下載的 .tcqkey 救援包已正式啟用", { variant: "success" });
+            }
             return "committed";
           }
           if (!rotErr?.transient && checkAgain.account?.signPub === state.identity.signPub) {
@@ -1336,7 +1377,9 @@ async function reconcilePendingKeyRotation({ allowClearOnConfirmedOld = false } 
       await persistState({ mergeDisk: false });
       shouldBroadcastKeyRotated = true;
       closeAllP2P();
-      showToast("已自動補送並完成金鑰輪換對帳，先前下載的救援包已正式啟用", { variant: "success" });
+      if (!pending.forDeviceLink) {
+        showToast("已自動補送並完成金鑰輪換對帳，先前下載的救援包已正式啟用", { variant: "success" });
+      }
       return "committed";
     }
 
@@ -1393,6 +1436,12 @@ async function boot() {
   });
 
   bindGlobalEvents();
+
+  // 掃碼加裝置：公鑰在 # 之後，取出後立刻清掉網址
+  const linkHostPub = /^\/link\/?$/.test(window.location.pathname) ? parseLinkText(window.location.hash) : null;
+  if (/^\/link\/?$/.test(window.location.pathname)) {
+    window.history.replaceState({}, "", "/");
+  }
 
   const uinMatch = window.location.pathname.match(/^\/(\d{1,9})\/?$/);
   const rawRouteUin = uinMatch ? uinMatch[1] : null;
@@ -1455,7 +1504,9 @@ async function boot() {
     connectWebSocket();
     await refreshAllContactsFromDirectory();
 
-    if (hasLegacyUnlockedJwks) {
+    if (linkHostPub) {
+      openJoinDeviceDrawer(linkHostPub);
+    } else if (hasLegacyUnlockedJwks) {
       openLegacyKeyUpgradeDrawer();
     } else if (routeTargetUin && routeTargetUin !== state.identity.id) {
       if (state.blockedUins?.[routeTargetUin]) {
@@ -1475,6 +1526,7 @@ async function boot() {
   }
 
   showGateView();
+  if (linkHostPub) openJoinDeviceDrawer(linkHostPub);
 }
 
 async function openDirectRouteConfirmDrawer(targetUin) {
@@ -2789,6 +2841,7 @@ function selectPeerChat(uin) {
   const hadUnread = clearUnread(uin);
   if (hadUnread) {
     persistState();
+    scheduleReadSync(uin);
   }
   mobileStageOpen = true;
   resetRemoveConfirm();
@@ -3540,6 +3593,7 @@ async function sendChatMessage(rawText, kind = "note") {
       via,
       delivery: via === "p2p" ? "p2p" : "sending"
     });
+    if (via === "p2p") shareMessageWithOwnDevices(targetPeer, packetId);
     await persistState();
     composerDrafts.delete(targetPeer);
 
@@ -3756,6 +3810,7 @@ async function sendFileMessage(file) {
       via,
       delivery: via === "p2p" ? "p2p" : "sending"
     });
+    if (via === "p2p") shareMessageWithOwnDevices(targetPeer, packetId);
     await persistState();
     showFeedback(dom.composerFeedback, "");
     if (wasAutoCompressed) {
@@ -3875,6 +3930,12 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
         const senderId = String(candidate.from || "");
         if (!senderId) throw new Error("empty_sender");
 
+        // 自己的其他裝置：只接受以目前這把簽章鑰簽出、且經中繼送來的同步封包
+        if (senderId === String(state.identity.id)) {
+          if (via !== "relay" || candidate.kind !== "self-sync") throw new Error("unexpected_self_packet");
+          return state.identity.signPub;
+        }
+
         // Drop immediately if blocked (Fix #3 & #17)
         if (state.blockedUins?.[senderId]) {
           throw new Error("blocked_sender");
@@ -3973,6 +4034,13 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
 
   // Replay deduplication LRU for non-streaming packets (Fix #2)
   const packetKey = `${from}:${inner.id}`;
+  if (from === String(state.identity.id)) {
+    if (seenPacketKeys.has(packetKey)) return "duplicate";
+    recordSeenPacket(packetKey);
+    const outcome = await handleSelfSync(inner);
+    if (outcome === "transient_error") seenPacketKeys.delete(packetKey);
+    return outcome;
+  }
   if (NON_STREAMING_KINDS.has(inner.kind)) {
     if (seenPacketKeys.has(packetKey) || (state.chats[from] || []).some((m) => m.id === inner.id)) {
       return "duplicate";
@@ -4596,6 +4664,15 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
     }
   }
 
+  if (ownDeviceCount > 1 && ["note", "knock", "file", "stream-done", "invite-gift"].includes(inner.kind)) {
+    const reading = isViewingPeer && document.visibilityState === "visible" && document.hasFocus();
+    // P2P 直連或以舊公鑰加密的訊息只有這台收得到，由這台轉給其他裝置
+    if (via === "p2p" || inner.usedRetiredEncPub) {
+      shareMessageWithOwnDevices(from, String(body.msgId || inner.id), { read: reading });
+    }
+    if (reading) scheduleReadSync(from);
+  }
+
   if (needsPersist) {
     const saved = await persistState();
     if (!saved) return "transient_error";
@@ -4909,6 +4986,798 @@ function closeAllP2P() {
 }
 
 /* ==========================================================================
+   Multi-Device Sync（同一門牌的多台裝置互相同步，內容一律封給自己的加密公鑰）
+   ========================================================================== */
+
+/** 每個瀏覽器、每個門牌各自一組隨機代號；不寫進 state，避免隨救援包或掃碼搬到另一台 */
+function getDeviceId() {
+  if (!state.identity || state.identity.isGuest) return "";
+  const key = `${LS_DEVICE_ID_PREFIX}${state.identity.id}`;
+  try {
+    let id = localStorage.getItem(key);
+    if (!/^[A-Za-z0-9_-]{16}$/.test(id || "")) {
+      id = randomId(12);
+      localStorage.setItem(key, id);
+    }
+    return id;
+  } catch {
+    return "";
+  }
+}
+
+async function sendToOwnDevices(body, { ephemeral = false, identity = state.identity } = {}) {
+  if (!identity || identity.isGuest || ownDeviceCount < 2) return false;
+  if (!ws || ws.readyState !== WebSocket.OPEN || !wsAuthed) return false;
+  try {
+    const seal = await sealEnvelope({
+      senderIdentity: { ...identity, nick: "" },
+      recipientId: identity.id,
+      recipientEncPubX: identity.encPub,
+      packet: { kind: "self-sync", body }
+    });
+    if (!ws || ws.readyState !== WebSocket.OPEN || !wsAuthed) return false;
+    ws.send(JSON.stringify({ type: "relay", to: identity.id, ephemeral, seal }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function toSyncContact(contact) {
+  if (!contact) return null;
+  const { uin, nick, signPub, encPub, isBot, isGuest, tier, addedAt } = contact;
+  return { uin, nick, signPub, encPub, isBot: Boolean(isBot), isGuest: Boolean(isGuest), tier, addedAt };
+}
+
+function toSyncMessage(msg) {
+  if (msg?.kind === "file" && msg.file?.dataB64 && msg.file.dataB64.length > SYNC_FILE_B64_LIMIT) {
+    return { ...msg, file: { ...msg.file, dataB64: "", dataOmittedFromCloud: true } };
+  }
+  return msg;
+}
+
+/** 把本機的一則訊息送給自己的其他裝置（工作區頻道由 hub 自行同步，不重複送） */
+function shareMessageWithOwnDevices(peerUin, msgId, { read = false } = {}) {
+  if (ownDeviceCount < 2) return;
+  const msg = (state.chats[peerUin] || []).find((m) => m.id === msgId);
+  if (!msg || msg.wsChannel || msg.streaming) return;
+  sendToOwnDevices({
+    op: "msg",
+    peer: peerUin,
+    contact: toSyncContact(state.contacts[peerUin]),
+    msg: toSyncMessage(msg),
+    read
+  });
+}
+
+function scheduleReadSync(peerUin) {
+  if (ownDeviceCount < 2 || readSyncTimers.has(peerUin)) return;
+  readSyncTimers.set(
+    peerUin,
+    setTimeout(() => {
+      readSyncTimers.delete(peerUin);
+      sendToOwnDevices({ op: "read", peer: peerUin });
+    }, 1200)
+  );
+}
+
+function getSyncableMessages(peerUin) {
+  return (state.chats[peerUin] || []).filter((m) => m?.id && !m.wsChannel && !m.streaming);
+}
+
+/** 上線後告訴自己的其他裝置「我有哪些訊息」，由對方補送缺的 */
+function requestOwnDeviceCatchUp() {
+  if (ownDeviceCount < 2 || Date.now() - lastCatchUpAt < 20000) return;
+  lastCatchUpAt = Date.now();
+  let since = Date.now() - SYNC_WINDOW_MS;
+  let all = [];
+  for (const peerUin of Object.keys(state.chats)) {
+    for (const m of getSyncableMessages(peerUin)) {
+      if (Number(m.ts || 0) >= since) all.push({ peerUin, id: m.id, ts: Number(m.ts) });
+    }
+  }
+  if (all.length > SYNC_MAX_IDS) {
+    all = all.sort((a, b) => b.ts - a.ts).slice(0, SYNC_MAX_IDS);
+    since = all[all.length - 1].ts;
+  }
+  const have = {};
+  for (const { peerUin, id } of all) (have[peerUin] ||= []).push(id);
+  const full = {};
+  for (const [peerUin, list] of Object.entries(state.chats)) {
+    if (list.length >= 300) full[peerUin] = Number(list[0]?.ts || 0);
+  }
+  sendToOwnDevices({ op: "sync-req", have, full, since }, { ephemeral: true });
+}
+
+async function answerOwnDeviceCatchUp(body) {
+  const have = body.have && typeof body.have === "object" ? body.have : {};
+  const full = body.full && typeof body.full === "object" ? body.full : {};
+  const since = Math.max(Number(body.since) || 0, Date.now() - SYNC_WINDOW_MS);
+
+  let missingHere = false;
+  const queue = [];
+  for (const [peerUin, ids] of Object.entries(have)) {
+    if (!Array.isArray(ids) || state.blockedUins?.[peerUin]) continue;
+    const mine = new Set((state.chats[peerUin] || []).map((m) => m.id));
+    if (ids.some((id) => !mine.has(id))) missingHere = true;
+  }
+  for (const peerUin of Object.keys(state.chats)) {
+    if (state.blockedUins?.[peerUin] || !state.contacts[peerUin]) continue;
+    const theirs = new Set(Array.isArray(have[peerUin]) ? have[peerUin] : []);
+    const floor = Math.max(since, Number(full[peerUin]) || 0);
+    for (const m of getSyncableMessages(peerUin)) {
+      if (Number(m.ts || 0) >= floor && !theirs.has(m.id)) queue.push({ peerUin, msg: toSyncMessage(m) });
+    }
+  }
+  queue.sort((a, b) => Number(a.msg.ts) - Number(b.msg.ts));
+
+  let batch = {};
+  let size = 0;
+  const flush = async () => {
+    if (!size) return;
+    await sendToOwnDevices({ op: "msgs", chats: batch }, { ephemeral: true });
+    batch = {};
+    size = 0;
+    await new Promise((r) => setTimeout(r, 100));
+  };
+  for (const { peerUin, msg } of queue.slice(-600)) {
+    const len = JSON.stringify(msg).length;
+    if (size && size + len > 300000) await flush();
+    batch[peerUin] ||= {
+      contact: toSyncContact(state.contacts[peerUin]),
+      unread: Number(state.contacts[peerUin]?.unread || 0),
+      msgs: []
+    };
+    batch[peerUin].msgs.push(msg);
+    size += len;
+  }
+  await flush();
+  if (missingHere) requestOwnDeviceCatchUp();
+}
+
+function applySyncedContact(peerUin, contact) {
+  if (state.contacts[peerUin]) return true;
+  const kind = classifyPeerId(peerUin);
+  if (
+    !kind ||
+    !contact ||
+    String(contact.uin) !== peerUin ||
+    !/^[A-Za-z0-9_-]{43}$/.test(String(contact.signPub || "")) ||
+    !/^[A-Za-z0-9_-]{43}$/.test(String(contact.encPub || ""))
+  ) {
+    return false;
+  }
+  removedInThisTab.delete(peerUin);
+  state.contacts[peerUin] = {
+    uin: peerUin,
+    nick: sanitizeNick(contact.nick),
+    signPub: contact.signPub,
+    encPub: contact.encPub,
+    isBot: Boolean(contact.isBot),
+    isGuest: kind === "guest",
+    tier: TIER_ORDER.includes(contact.tier) ? contact.tier : "other",
+    publicProfile: null,
+    addedAt: Number(contact.addedAt) || Date.now(),
+    unread: 0
+  };
+  return true;
+}
+
+function applySyncedMessage(peerUin, msg) {
+  if (!msg?.id || typeof msg.id !== "string" || (msg.dir !== "in" && msg.dir !== "out") || msg.wsChannel) return false;
+  const list = (state.chats[peerUin] ||= []);
+  const existing = list.find((m) => m.id === msg.id);
+  if (existing) {
+    // 這台可能只收到逐字串流的前半段，用另一台的完整版補齊
+    if (existing.streaming && existing.dir === msg.dir) {
+      Object.assign(existing, msg, { streaming: false, locked: true });
+      return true;
+    }
+    return false;
+  }
+  list.push({ ...msg, streaming: false, locked: true });
+  list.sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0));
+  if (list.length > 300) list.splice(0, list.length - 300);
+  return true;
+}
+
+function dropContactLocally(peerUin) {
+  closePeerP2P(peerUin);
+  delete state.contacts[peerUin];
+  removedInThisTab.add(peerUin);
+  unreadMap.delete(peerUin);
+  presenceMap.delete(peerUin);
+  composerDrafts.delete(peerUin);
+  clearPeerTyping(peerUin);
+  if (activePeerUin === peerUin) {
+    activePeerUin = null;
+    mobileStageOpen = false;
+    switchNav("chat");
+  }
+}
+
+async function handleSelfSync(inner) {
+  if (inner.kind !== "self-sync" || state.identity?.isGuest) return "permanent_reject";
+  const body = inner.body || {};
+  const peerUin = String(body.peer || "");
+  let changed = false;
+  let addedContact = false;
+
+  const applyChat = (uin, contact, msgs) => {
+    if (state.blockedUins?.[uin]) return 0;
+    const existed = Boolean(state.contacts[uin]);
+    if (!applySyncedContact(uin, contact)) return 0;
+    if (!existed) addedContact = true;
+    return msgs.filter((m) => applySyncedMessage(uin, m)).length;
+  };
+
+  switch (body.op) {
+    case "msg": {
+      if (applyChat(peerUin, body.contact, [body.msg]) > 0) {
+        changed = true;
+        const viewing = activePeerUin === peerUin && currentNav === "chat";
+        if (body.msg.dir === "in" && !body.read && !viewing) incrementUnread(peerUin);
+      }
+      break;
+    }
+    case "msgs": {
+      for (const [uin, chat] of Object.entries(body.chats || {})) {
+        if (!Array.isArray(chat?.msgs) || applyChat(uin, chat.contact, chat.msgs) === 0) continue;
+        changed = true;
+        const unread = Math.max(0, Number(chat.unread) || 0);
+        if (unread > (unreadMap.get(uin) || 0) && !(activePeerUin === uin && currentNav === "chat")) {
+          unreadMap.set(uin, unread);
+          state.contacts[uin].unread = unread;
+        }
+      }
+      break;
+    }
+    case "read": {
+      changed = clearUnread(peerUin);
+      break;
+    }
+    case "block": {
+      if (!classifyPeerId(peerUin) || state.blockedUins?.[peerUin]) break;
+      (state.blockedUins ||= {})[peerUin] = {
+        uin: peerUin,
+        nick: sanitizeNick(body.nick) || getUinLabel(peerUin),
+        blockedAt: Date.now()
+      };
+      unblockedInThisTab.delete(peerUin);
+      dropContactLocally(peerUin);
+      sendWatchList();
+      changed = true;
+      break;
+    }
+    case "unblock": {
+      if (!state.blockedUins?.[peerUin]) break;
+      delete state.blockedUins[peerUin];
+      unblockedInThisTab.add(peerUin);
+      changed = true;
+      break;
+    }
+    case "sync-req": {
+      const answer = () => answerOwnDeviceCatchUp(body);
+      if (navigator.locks?.request) {
+        // 同一瀏覽器開多個分頁時只由一個分頁回覆
+        navigator.locks.request("tcq-own-device-sync", { ifAvailable: true }, (lock) => (lock ? answer() : null)).catch(() => {});
+      } else {
+        answer().catch(() => {});
+      }
+      break;
+    }
+    case "new-keys": {
+      // 另一台裝置正要換鑰（為了加入新裝置）：先存成待對帳，等伺服器確認換鑰後才啟用
+      if (state.identity.pendingRotation?.signPub && !state.identity.pendingRotation.fromOtherDevice) break;
+      const { signPrivJwk, encPrivJwk } = body;
+      if (!signPrivJwk?.x || !encPrivJwk?.x) return "permanent_reject";
+      const keys = await importNonExtractableIdentity(signPrivJwk, encPrivJwk);
+      state.identity.pendingRotation = {
+        signPub: signPrivJwk.x,
+        encPub: encPrivJwk.x,
+        ...keys,
+        ts: Date.now(),
+        forDeviceLink: true,
+        fromOtherDevice: true
+      };
+      return (await persistState({ mergeDisk: false })) ? "ok" : "transient_error";
+    }
+    default:
+      break;
+  }
+
+  if (!changed) return "ok";
+  if (addedContact) sendWatchList();
+  renderRoster();
+  if (activePeerUin && state.contacts[activePeerUin] && currentNav === "chat") {
+    renderChatHeader();
+    renderChatTimeline();
+  }
+  return (await persistState()) ? "ok" : "transient_error";
+}
+
+/* ==========================================================================
+   Device Link（掃碼加裝置）
+   ========================================================================== */
+
+const LINK_CLOSE_TEXT = {
+  not_found: "這個 QR code 已失效。請在原本的裝置重新按一次「加到手機」。",
+  in_use: "這個 QR code 已經被另一台裝置用過了。如果不是你，請在原本的裝置關掉畫面，重新產生一個。",
+  replaced: "你在另一個視窗產生了新的 QR code，這個已失效。",
+  peer_left: "另一台裝置中斷了連線，請重新產生 QR code 再試一次。",
+  bad_sig: "這台裝置的金鑰已失效，無法加入新裝置。"
+};
+
+function cancelLinkSession() {
+  const session = linkSession;
+  linkSession = null;
+  if (!session) return;
+  clearInterval(session.timer);
+  try {
+    session.sock?.close();
+  } catch {
+    // Ignore
+  }
+}
+
+/** 開一條只用來配對的連線；handlers: { auth(nonce), ready(msg), data(frame), closed(text) } */
+function openLinkSocket(handlers) {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const sock = new WebSocket(`${proto}//${window.location.host}/ws`);
+  let finished = false;
+  let chain = Promise.resolve();
+  const finish = (text) => {
+    if (finished) return;
+    finished = true;
+    handlers.closed(text);
+  };
+  sock.onmessage = (event) => {
+    // 依序處理，避免分塊解密時亂序
+    chain = chain
+      .then(async () => {
+        const msg = JSON.parse(event.data);
+        if (msg.type === "challenge") sock.send(JSON.stringify(await handlers.auth(msg.nonce)));
+        else if (msg.type === "link-ready") await handlers.ready(msg);
+        else if (msg.type === "link" && msg.data) await handlers.data(msg.data);
+        else if (msg.type === "link-closed") finish(LINK_CLOSE_TEXT[msg.reason] || "配對連線已中斷，請重新產生 QR code。");
+      })
+      .catch((err) => {
+        finish(err?.message || "配對失敗，請重新產生 QR code。");
+        sock.close();
+      });
+  };
+  sock.onclose = () => {
+    chain.then(() => finish("配對連線已中斷，請重新產生 QR code。"));
+  };
+  return {
+    sock,
+    send: (data) => sock.send(JSON.stringify({ type: "link", data })),
+    done: () => {
+      finished = true;
+    }
+  };
+}
+
+function getExportableJwks() {
+  const cur = state.identity;
+  for (const cand of [ephemeralBackupJwks, cur]) {
+    if (cand?.id === cur.id && cand.signPrivJwk?.x === cur.signPub && cand.encPrivJwk?.x === cur.encPub) {
+      return { id: cur.id, signPrivJwk: cand.signPrivJwk, encPrivJwk: cand.encPrivJwk };
+    }
+  }
+  return null;
+}
+
+/** 私鑰已鎖定、無法匯出時，換一把新的給兩台共用；好友端以簽章證明鏈自動接受 */
+async function rotateKeysForDeviceLink() {
+  if (state.identity.pendingRotation?.signPub) {
+    await reconcilePendingKeyRotation();
+    if (state.identity.pendingRotation?.signPub) {
+      throw new Error("上一次換鑰還沒完成，請確認網路後再試一次。");
+    }
+  }
+  const bundle = await generateIdentityBundle();
+  const keys = await importNonExtractableIdentity(bundle.signPrivJwk, bundle.encPrivJwk);
+  const old = state.identity;
+  const ts = Date.now();
+  const text = `rotate-keys:${old.id}:${bundle.signPub}:${bundle.encPub}:${ts}`;
+  const oldSig = await signText(text, getSigningKey(old));
+  const newSig = await signText(text, bundle.signPrivJwk);
+
+  old.pendingRotation = { signPub: bundle.signPub, encPub: bundle.encPub, ...keys, ts, forDeviceLink: true };
+  if (!(await persistState({ mergeDisk: false }))) {
+    delete old.pendingRotation;
+    throw new Error("無法把新金鑰存進這個瀏覽器，尚未換鑰。");
+  }
+  // 其他已登入且在線的裝置先拿到新鑰，換鑰後才不會被登出
+  if (await sendToOwnDevices(
+    { op: "new-keys", signPrivJwk: bundle.signPrivJwk, encPrivJwk: bundle.encPrivJwk },
+    { ephemeral: true }
+  )) {
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+
+  try {
+    await apiFetch("/api/rotate-keys", {
+      method: "POST",
+      body: { uin: old.id, newSignPub: bundle.signPub, newEncPub: bundle.encPub, ts, oldSig, newSig }
+    });
+  } catch (err) {
+    const outcome = await reconcilePendingKeyRotation({ allowClearOnConfirmedOld: !err?.transient });
+    if (outcome !== "committed") throw new Error(err?.message || "換鑰沒有完成，請稍後再試。");
+  }
+
+  if (state.identity.signPub !== bundle.signPub) {
+    state.identity = {
+      id: old.id,
+      isGuest: false,
+      signPub: bundle.signPub,
+      encPub: bundle.encPub,
+      ...keys,
+      prevEncKeys: pruneRetiredEncKeys([
+        ...(old.prevEncKeys || []),
+        { encPub: old.encPub, encPrivKey: old.encPrivKey || undefined, encPrivJwk: old.encPrivKey ? undefined : old.encPrivJwk, retiredAt: ts }
+      ])
+    };
+    await persistState({ mergeDisk: false });
+  }
+  if (gdriveCfg?.hasRemoteIdVault) {
+    gdriveCfg.hasRemoteIdVault = false; // 雲端那份是舊鑰，已不能還原
+    await saveGdriveSyncConfig();
+  }
+  ephemeralBackupJwks = { id: old.id, signPrivJwk: bundle.signPrivJwk, encPrivJwk: bundle.encPrivJwk };
+  shouldBroadcastKeyRotated = true;
+  closeAllP2P();
+  disconnectWebSocket();
+  connectWebSocket();
+  return ephemeralBackupJwks;
+}
+
+/** 組出要搬到新裝置的資料；附件從最新的開始放，超過預算的只留檔名 */
+function buildDeviceLinkPayload(jwks) {
+  const snap = buildCurrentCloudSnapshot();
+  const files = Object.values(snap.chats)
+    .flat()
+    .filter((m) => m?.file?.dataB64)
+    .sort((a, b) => Number(b.ts || 0) - Number(a.ts || 0));
+  let budget = 20 * 1024 * 1024;
+  const omit = new Set();
+  for (const m of files) {
+    budget -= m.file.dataB64.length;
+    if (budget < 0) omit.add(m);
+  }
+  const chats = {};
+  for (const [uin, list] of Object.entries(snap.chats)) {
+    chats[uin] = list.map((m) =>
+      omit.has(m) ? { ...m, file: { ...m.file, dataB64: "", dataOmittedFromCloud: true } } : m
+    );
+  }
+  return {
+    v: 1,
+    state: {
+      version: 2,
+      identity: {
+        id: state.identity.id,
+        isGuest: false,
+        signPub: jwks.signPrivJwk.x,
+        encPub: jwks.encPrivJwk.x,
+        signPrivJwk: jwks.signPrivJwk,
+        encPrivJwk: jwks.encPrivJwk
+      },
+      profile: state.profile,
+      presence: state.presence,
+      contacts: state.contacts,
+      collapsedTiers: state.collapsedTiers,
+      archivedGuests: state.archivedGuests,
+      blockedUins: state.blockedUins,
+      invites: state.invites,
+      inviteClaimEligibleAt: state.inviteClaimEligibleAt,
+      workspaces: state.workspaces,
+      chats
+    }
+  };
+}
+
+async function openAddDeviceDrawer() {
+  if (!state.identity || state.identity.isGuest) return;
+  const willRotate = !getExportableJwks();
+  openDrawer(
+    "加到手機或另一台電腦",
+    (body) => {
+      const sec = document.createElement("section");
+      sec.className = "drawer-section";
+      sec.innerHTML = `
+        <p class="field-hint">用手機相機掃這個 QR code。號碼、聯絡人和對話會加密傳過去，我們的伺服器看不到內容。</p>
+        <div class="devlink-qr" data-role="qr"></div>
+        <p class="field-hint devlink-center" data-role="status">正在產生 QR code...</p>
+        <form class="gate-form hidden" data-role="code-form" autocomplete="off" novalidate>
+          <div class="field">
+            <label class="field-label" for="devlink-code">輸入手機畫面上的 6 位數字</label>
+            <input id="devlink-code" name="code" class="input mono devlink-code-input" inputmode="numeric" maxlength="7" autocomplete="off" placeholder="000000">
+          </div>
+          <p class="field-hint">只輸入你自己那台裝置上的數字。別人傳給你的數字不要輸入，否則對方就能用你的號碼。</p>
+          <button type="submit" class="btn btn-primary">確認並傳送</button>
+        </form>
+        <div class="inline-feedback hidden" data-role="fb"></div>
+        ${
+          willRotate
+            ? `<p class="field-hint" data-role="rotate-note">這台的私鑰已鎖定，所以會自動換一把新的給兩台用。好友不用重加，但先前下載的救援包會失效，完成後請重新下載。${
+                ownDeviceCount > 1 ? "其他已登入的裝置請先打開 TCQ，否則那台要重新掃碼。" : ""
+              }</p>`
+            : ""
+        }
+        <div class="devlink-actions">
+          <button type="button" class="btn btn-sm hidden" data-role="copy">複製連結</button>
+          <button type="button" class="btn btn-primary hidden" data-role="retry">重新產生 QR code</button>
+        </div>
+      `;
+      body.appendChild(sec);
+      startAddDeviceSession(sec, willRotate);
+    },
+    { keepBackupJwks: true }
+  );
+}
+
+async function startAddDeviceSession(sec, willRotate) {
+  const $r = (role) => sec.querySelector(`[data-role="${role}"]`);
+  const [qrBox, statusEl, form, fb, copyBtn, retryBtn] = ["qr", "status", "code-form", "fb", "copy", "retry"].map($r);
+  const session = { timer: null, sock: null };
+  linkSession = session;
+  let keys = null;
+  let hello = null;
+  let triesLeft = 3;
+  let resolveAck = null;
+  let sending = false;
+
+  const stop = (text) => {
+    if (linkSession === session) linkSession = null;
+    clearInterval(session.timer);
+    session.link?.done();
+    session.sock?.close();
+    qrBox.classList.add("hidden");
+    form.classList.add("hidden");
+    statusEl.classList.add("hidden");
+    copyBtn.classList.add("hidden");
+    retryBtn.classList.remove("hidden");
+    showFeedback(fb, text, "error");
+    resolveAck?.(false);
+  };
+  retryBtn.addEventListener("click", () => openAddDeviceDrawer());
+
+  try {
+    const host = await generateLinkKeyPair();
+    const room = await linkRoomId(host.pub);
+    const url = `${window.location.origin}/link#${host.pub}`;
+    if (linkSession !== session) return;
+
+    const link = openLinkSocket({
+      auth: async (nonce) => ({
+        type: "auth",
+        mode: "link-host",
+        id: state.identity.id,
+        room,
+        sig: await signText(`ws-auth:link-host:${state.identity.id}:${room}:${nonce}`, getSigningKey(state.identity))
+      }),
+      ready: () => {
+        qrBox.innerHTML = qrSvg(url, "加入新裝置的 QR code");
+        copyBtn.classList.remove("hidden");
+        const until = Date.now() + LINK_TTL_MS;
+        const tick = () => {
+          const left = Math.ceil((until - Date.now()) / 1000);
+          if (left <= 0) {
+            stop("QR code 已過期。");
+            return;
+          }
+          statusEl.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} 後失效`;
+        };
+        tick();
+        session.timer = setInterval(tick, 1000);
+      },
+      data: async (frame) => {
+        if (frame.t === "hello" && !hello) {
+          keys = await deriveLinkKeys({ privateKey: host.privateKey, peerPub: frame.pub, hostPub: host.pub, joinPub: frame.pub });
+          hello = frame;
+          clearInterval(session.timer);
+          qrBox.classList.add("hidden");
+          copyBtn.classList.add("hidden");
+          statusEl.textContent = "新裝置已連上。";
+          form.classList.remove("hidden");
+          form.elements.code.focus();
+        } else if (frame.t === "ack") {
+          resolveAck?.(true);
+        } else if (frame.t === "done" && keys && sending && (await verifyLinkMac(keys.macKey, "done", frame.mac))) {
+          link.done();
+          link.sock.close();
+          if (linkSession === session) linkSession = null;
+          renderAddDeviceSuccess(sec, willRotate);
+        }
+      },
+      closed: (text) => stop(text)
+    });
+    session.link = link;
+    session.sock = link.sock;
+    copyBtn.addEventListener("click", () => copyToClipboard(url, "連結已複製，請在自己的另一台裝置打開"));
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const code = form.elements.code.value.replace(/\D/g, "");
+      const btn = form.querySelector("button");
+      if (code.length !== 6 || sending) {
+        if (!sending) showFeedback(fb, "請輸入 6 位數字。", "error");
+        return;
+      }
+      btn.disabled = true;
+      if (!(await verifyLinkMac(keys.macKey, `code:${code}`, hello.tag))) {
+        triesLeft -= 1;
+        btn.disabled = false;
+        form.elements.code.select();
+        if (triesLeft <= 0) stop("數字錯了 3 次，為了安全已取消，請重新產生 QR code。");
+        else showFeedback(fb, `數字不對，還可以試 ${triesLeft} 次。`, "error");
+        return;
+      }
+      sending = true;
+      showFeedback(fb, "");
+      form.classList.add("hidden");
+      try {
+        let jwks = getExportableJwks();
+        if (!jwks) {
+          statusEl.textContent = "正在換新金鑰...";
+          deviceLinkRotating = true;
+          try {
+            jwks = await rotateKeysForDeviceLink();
+          } finally {
+            deviceLinkRotating = false;
+          }
+        }
+        for await (const chunk of encryptLinkPayload(keys.aesKey, buildDeviceLinkPayload(jwks))) {
+          if (linkSession !== session) return;
+          statusEl.textContent = `正在傳送，請不要關掉這個畫面（${Math.round((chunk.seq / chunk.total) * 100)}%）`;
+          const acked = new Promise((resolve) => {
+            resolveAck = resolve;
+            setTimeout(() => resolve(false), 30000);
+          });
+          link.send(chunk);
+          if (!(await acked)) throw new Error("新裝置沒有回應，請重新產生 QR code 再試一次。");
+        }
+        if (linkSession === session) statusEl.textContent = "已傳完，等新裝置登入...";
+      } catch (err) {
+        if (linkSession === session) stop(err.message || "傳送失敗，請重新產生 QR code。");
+      }
+    });
+  } catch (err) {
+    stop(err?.message || "無法產生 QR code，請稍後再試。");
+  }
+}
+
+function renderAddDeviceSuccess(sec, rotated) {
+  sec.innerHTML = `
+    <div class="inline-feedback success">新裝置已登入 ${escapeHtml(getUinLabel(state.identity.id))}。之後兩台的對話會自動同步。</div>
+    ${
+      rotated
+        ? `<p class="field-hint">金鑰已更新，先前下載的救援包和 Google Drive 裡的私鑰備份都不能用了，請現在重新下載。</p>
+           <button type="button" class="btn btn-primary" data-role="backup">重新下載救援包</button>`
+        : `<button type="button" class="btn btn-primary" data-role="close">完成</button>`
+    }
+  `;
+  sec.querySelector('[data-role="backup"]')?.addEventListener("click", () => openVaultDrawer());
+  sec.querySelector('[data-role="close"]')?.addEventListener("click", () => closeDrawer());
+  showToast("新裝置已加入", { variant: "success" });
+}
+
+/** 新裝置端：開啟 /link#<公鑰> 或在首頁貼上連結 */
+async function openJoinDeviceDrawer(hostPub) {
+  const saved = await dbGet(DB_KEY_CITIZEN);
+  const current = saved?.identity && !saved.identity.isGuest ? saved.identity.id : null;
+  const ua = navigator.userAgent;
+  const inApp = /\bLine\/|FBAN|FBAV|Instagram|MicroMessenger/i.test(ua);
+  const isIosTab =
+    (/iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) &&
+    !window.matchMedia("(display-mode: standalone)").matches &&
+    !navigator.standalone;
+  const url = `${window.location.origin}/link#${hostPub}`;
+
+  openDrawer("登入這台裝置", (body) => {
+    const sec = document.createElement("section");
+    sec.className = "drawer-section";
+    body.appendChild(sec);
+
+    const showStart = (html, buttonText) => {
+      sec.innerHTML = `${html}<div class="devlink-actions">
+        <button type="button" class="btn btn-primary" data-role="go">${buttonText}</button>
+        <button type="button" class="btn" data-role="copy">複製連結</button></div>`;
+      sec.querySelector('[data-role="copy"]').addEventListener("click", () => copyToClipboard(url, "連結已複製"));
+      return sec.querySelector('[data-role="go"]');
+    };
+
+    if (inApp) {
+      showStart(
+        `<p>你正在 App 內建的瀏覽器裡，在這裡登入，下次會找不到。請改用 Safari 或 Chrome 開啟。</p>`,
+        "用瀏覽器開啟"
+      ).addEventListener("click", () => {
+        window.location.href = `${window.location.origin}/link?openExternalBrowser=1#${hostPub}`;
+      });
+      return;
+    }
+    if (current || isIosTab) {
+      const warn = current
+        ? `<div class="inline-feedback error">這台目前登入的是 #${escapeHtml(current)}。如果要加入的是同一個號碼，對話會合併；如果是另一個號碼，#${escapeHtml(current)} 會從這台移除，沒有救援包就救不回來。</div>`
+        : "";
+      const ios = isIosTab
+        ? `<p class="field-hint">想在 iPhone 收到通知的話，請先「複製連結」，把 TCQ 加入主畫面，再從桌面圖示打開並貼上連結。主畫面版和 Safari 的資料是分開的。</p>`
+        : "";
+      showStart(`${warn}${ios}`, current ? "我知道，繼續" : "在這裡登入").addEventListener("click", () =>
+        startJoinSession(sec, hostPub)
+      );
+      return;
+    }
+    startJoinSession(sec, hostPub);
+  });
+}
+
+async function startJoinSession(sec, hostPub) {
+  const session = { timer: null, sock: null };
+  linkSession = session;
+  sec.innerHTML = `
+    <p data-role="status">正在連到原本的裝置...</p>
+    <div class="devlink-code hidden" data-role="code"></div>
+    <div class="inline-feedback hidden" data-role="fb"></div>
+  `;
+  const statusEl = sec.querySelector('[data-role="status"]');
+  const codeEl = sec.querySelector('[data-role="code"]');
+  const fail = (text) => {
+    if (linkSession === session) linkSession = null;
+    codeEl.classList.add("hidden");
+    statusEl.classList.add("hidden");
+    showFeedback(sec.querySelector('[data-role="fb"]'), text, "error");
+  };
+
+  try {
+    const mine = await generateLinkKeyPair();
+    const keys = await deriveLinkKeys({ privateKey: mine.privateKey, peerPub: hostPub, hostPub, joinPub: mine.pub });
+    const room = await linkRoomId(hostPub);
+    const code = randomLinkCode();
+    const chunks = [];
+    if (linkSession !== session) return;
+
+    const link = openLinkSocket({
+      auth: async () => ({ type: "auth", mode: "link-join", room }),
+      ready: async () => {
+        link.send({ t: "hello", pub: mine.pub, tag: await linkMac(keys.macKey, `code:${code}`) });
+        statusEl.textContent = "在原本的裝置輸入這組數字：";
+        codeEl.textContent = `${code.slice(0, 3)} ${code.slice(3)}`;
+        codeEl.classList.remove("hidden");
+      },
+      data: async (frame) => {
+        if (frame.t !== "data") return;
+        if (frame.seq !== chunks.length || !(frame.total > 0 && frame.total <= 400)) throw new Error("收到的資料順序不對，請重新掃碼。");
+        chunks.push(await decryptLinkChunk(keys.aesKey, frame));
+        codeEl.classList.add("hidden");
+        statusEl.textContent = `正在接收對話（${Math.round((chunks.length / frame.total) * 100)}%）`;
+        link.send({ t: "ack", seq: frame.seq });
+        if (chunks.length < frame.total) return;
+
+        const payload = joinLinkChunks(chunks);
+        const targetId = String(payload?.state?.identity?.id || "");
+        const saved = await dbGet(DB_KEY_CITIZEN);
+        const local = saved?.identity?.id === targetId ? saved : null;
+        linkSession = null; // 登入流程會關閉抽屜，不要連帶切斷配對連線
+        await verifyAndCommitRestoredVault(payload.state, { requireConfirmIfExisting: false });
+        link.send({ t: "done", mac: await linkMac(keys.macKey, "done") });
+        link.done();
+        setTimeout(() => link.sock.close(), 1500);
+        if (local) {
+          await mergeCloudSnapshotIntoCurrentState({ ...local, uin: targetId });
+        }
+      },
+      closed: fail
+    });
+    session.sock = link.sock;
+  } catch (err) {
+    fail(err?.message || "無法連線，請重新掃碼。");
+  }
+}
+
+/* ==========================================================================
    WebSocket Protocol (/ws)
    ========================================================================== */
 
@@ -4925,6 +5794,7 @@ function connectWebSocket() {
   const url = `${proto}//${window.location.host}/ws`;
 
   updateWsIndicator(false, false);
+  const sockSignPub = state.identity.signPub; // 這條連線是用哪把鑰匙登入的
   const sock = new WebSocket(url);
   ws = sock;
 
@@ -4958,6 +5828,8 @@ function connectWebSocket() {
         if (msg.type === "auth-ok") {
           updateWsIndicator(true, true);
           startWsKeepalive();
+          ownDeviceCount = Number(msg.devices) || 0;
+          requestOwnDeviceCatchUp();
         }
 
         const watched = msg.watchedPresence || {};
@@ -5049,10 +5921,15 @@ function connectWebSocket() {
             delivery: msg.delivered || "live",
             _allowLocalAckUpdate: true
           });
+          shareMessageWithOwnDevices(pending.peerUin, pending.msgId);
           persistState();
         }
         break;
       }
+
+      case "devices":
+        ownDeviceCount = Number(msg.count) || 0;
+        break;
 
       case "pong":
         break;
@@ -5101,6 +5978,30 @@ function connectWebSocket() {
       return;
     }
 
+    if (code === 4010 || (code === 4001 && state.identity?.pendingRotation?.signPub)) {
+      // 這個門牌剛換鑰：這台若已拿到新鑰就對帳後重連，否則請使用者重新掃碼
+      setTimeout(async () => {
+        if (!state.identity || state.identity.isGuest) return;
+        // 換鑰就是這台發起的：主流程會自己重連，不要插手，否則會搶送下一次換鑰
+        if (state.identity.signPub !== sockSignPub || deviceLinkRotating) {
+          if (!deviceLinkRotating) connectWebSocket();
+          return;
+        }
+        const outcome = await reconcilePendingKeyRotation();
+        if (state.identity.signPub !== sockSignPub || outcome === "deferred") {
+          connectWebSocket();
+          return;
+        }
+        dom.wsLamp.setAttribute("data-status", "dnd");
+        dom.wsLabel.textContent = "需重新掃碼";
+        showToast("這個號碼已在另一台裝置換了新金鑰。請在那台按「加到手機」，再用這台掃碼；這台的對話都還在。", {
+          variant: "error",
+          duration: 0
+        });
+      }, state.identity?.pendingRotation?.fromOtherDevice ? 50 : 1500);
+      return;
+    }
+
     if (code === 4001 || code === 4002 || code === 4004) {
       dom.wsLamp.setAttribute("data-status", "dnd");
       dom.wsLabel.textContent = "驗證失敗";
@@ -5108,7 +6009,7 @@ function connectWebSocket() {
         code === 4004
           ? "伺服器查無此門牌號碼，已停止自動重連。請重新入籍或匯入正確的救援包。"
           : code === 4001
-            ? "連線金鑰簽章驗證失敗，已停止自動重連。"
+            ? "這台的金鑰已失效，可能是在另一台裝置換過。請在那台按「加到手機」，再用這台掃碼；這台的對話都還在。"
             : "門牌身分參數無效，已停止自動重連。";
       showToast(reasonMsg, { variant: "error", duration: 7000 });
       return;
@@ -5162,6 +6063,7 @@ async function handleWsChallenge(nonce, targetSock = ws) {
         mode: "citizen",
         id: state.identity.id,
         sig,
+        device: getDeviceId(),
         status: state.presence.status || "online",
         statusText: state.presence.statusText || "",
         plazaVisible: Boolean(state.presence.plazaVisible && state.presence.status === "chat"),
@@ -5237,6 +6139,8 @@ function disconnectWebSocket() {
   wsConnected = false;
   wsAuthed = false;
   hasReceivedInitialPresence = false;
+  ownDeviceCount = 0;
+  lastCatchUpAt = 0;
 }
 
 /* ==========================================================================
@@ -7057,6 +7961,20 @@ function openVaultDrawer() {
     body.appendChild(infoSec);
 
     if (!state.identity.isGuest) {
+      const devSec = document.createElement("section");
+      devSec.className = "drawer-section";
+      devSec.innerHTML = `
+        <h4>加到手機或另一台電腦</h4>
+        <p class="field-hint">用手機掃 QR code 就能登入同一個號碼，不用搬檔案，之後兩台對話會同步。${
+          ownDeviceCount > 1 ? `目前有 ${ownDeviceCount} 台裝置。` : ""
+        }</p>
+        <button type="button" class="btn btn-primary" data-role="add-device">加到手機</button>
+      `;
+      devSec.querySelector("button").addEventListener("click", () => {
+        ephemeralBackupJwks = activeBackup;
+        openAddDeviceDrawer();
+      });
+      body.prepend(devSec);
       buildWebPushNotificationSection(body);
       buildGoogleDriveSyncSection(body, activeBackup);
 
@@ -7236,6 +8154,7 @@ function openVaultDrawer() {
           `;
           row.querySelector("button").addEventListener("click", async () => {
             delete state.blockedUins[uin];
+            sendToOwnDevices({ op: "unblock", peer: uin });
             unblockedInThisTab.add(uin);
             removedInThisTab.delete(uin);
             await persistState();
@@ -7922,6 +8841,7 @@ async function handleBlockContactClick() {
   resetBlockConfirm();
 
   await persistState();
+  sendToOwnDevices({ op: "block", peer: target, nick: state.blockedUins[target].nick });
   sendWatchList();
   renderRoster();
   switchNav("chat");
@@ -8129,6 +9049,12 @@ function bindGlobalEvents() {
   dom.btnRunBootstrap.addEventListener("click", handleBootstrap);
   dom.formRegister.addEventListener("submit", handleRegisterSubmit);
   dom.formRestore.addEventListener("submit", handleRestoreSubmit);
+  dom.formLinkRestore?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const hostPub = parseLinkText(dom.linkRestoreInput.value);
+    showFeedback(dom.linkRestoreFeedback, hostPub ? "" : "這不是有效的登入連結，請在原本的裝置重新複製。", "error");
+    if (hostPub) openJoinDeviceDrawer(hostPub);
+  });
   if (dom.formGdriveRestore) {
     dom.formGdriveRestore.addEventListener("submit", handleGoogleDriveRestoreSubmit);
   }

@@ -74,7 +74,17 @@ async function stopProc(child) {
   });
 }
 
+// 可用 TCQ_SUITES=e2e,security 只跑指定項目，方便分組同時執行
+const SUITES = ["e2e", "security", "phase2", "browser", "devices", "hibernation"];
+const picked = new Set((process.env.TCQ_SUITES || SUITES.join(",")).split(",").map((x) => x.trim()));
+
 async function main() {
+  const unknown = [...picked].filter((x) => !SUITES.includes(x));
+  if (unknown.length) throw new Error(`未知的測試項目：${unknown.join(", ")}（可用：${SUITES.join(", ")}）`);
+  if (picked.size === 1 && picked.has("hibernation")) {
+    await runScript("tests/hibernation-persistence.mjs");
+    return;
+  }
   const PORT = Number(process.env.TCQ_TEST_PORT) || (await pickFreePort());
   const BASE_URL = `http://127.0.0.1:${PORT}`;
   const adminToken = `test-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -157,6 +167,8 @@ async function main() {
         tmpDir,
         "--ip",
         "127.0.0.1",
+        "--inspector-port",
+        String(await pickFreePort()),
         "--var",
         `EMAIL_WEBHOOK_URL:http://127.0.0.1:${mailPort}/send`,
         "--var",
@@ -175,16 +187,18 @@ async function main() {
     );
     await waitForReady(BASE_URL, server);
 
-    await runScript("tests/e2e-verify.mjs", { TCQ_URL: BASE_URL, TCQ_TEST_ADMIN_TOKEN: adminToken });
+    if (picked.has("e2e")) await runScript("tests/e2e-verify.mjs", { TCQ_URL: BASE_URL, TCQ_TEST_ADMIN_TOKEN: adminToken });
     console.log("");
-    await runScript("tests/security-regression.mjs", { TCQ_URL: BASE_URL });
+    if (picked.has("security")) await runScript("tests/security-regression.mjs", { TCQ_URL: BASE_URL });
     console.log("");
-    await runScript("tests/phase2-features.mjs", {
+    if (picked.has("phase2")) await runScript("tests/phase2-features.mjs", {
       TCQ_URL: BASE_URL,
       MOCK_EMAIL_CAPTURE_URL: `http://127.0.0.1:${mailPort}/last`
     });
     console.log("");
-    await runScript("tests/browser-e2e.mjs", { TCQ_URL: BASE_URL });
+    if (picked.has("browser")) await runScript("tests/browser-e2e.mjs", { TCQ_URL: BASE_URL });
+    console.log("");
+    if (picked.has("devices")) await runScript("tests/device-link-e2e.mjs", { TCQ_URL: BASE_URL });
   } finally {
     mockMailSrv.close();
     await stopProc(server);
@@ -192,7 +206,7 @@ async function main() {
   }
 
   console.log("");
-  await runScript("tests/hibernation-persistence.mjs");
+  if (picked.has("hibernation")) await runScript("tests/hibernation-persistence.mjs");
 }
 
 main().catch((err) => {

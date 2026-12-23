@@ -2967,6 +2967,54 @@ html {
   color: var(--text);
 }
 
+/* 掃碼加裝置 */
+.devlink-qr {
+  width: min(240px, 100%);
+  aspect-ratio: 1;
+  margin: 0 auto;
+}
+
+.devlink-qr svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--radius-ctrl);
+}
+
+.devlink-qr.hidden {
+  display: none;
+}
+
+.devlink-center {
+  text-align: center;
+}
+
+.devlink-code {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 44px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-align: center;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.devlink-code.hidden {
+  display: none;
+}
+
+.devlink-code-input {
+  font-size: 22px;
+  letter-spacing: 0.18em;
+  text-align: center;
+}
+
+.devlink-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .invite-wallet-row {
   display: flex;
   align-items: center;

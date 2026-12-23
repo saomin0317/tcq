@@ -56,6 +56,20 @@ const MAX_GUEST_SESSIONS_PER_IP_PRIVATE_10M = 15;
 const MAX_GUEST_SESSIONS_PER_CITIZEN_1M = 60;
 
 const MAX_SEAL_CHARS = 960000;
+
+// 多裝置同步：同一門牌的每台瀏覽器有自己的隨機代號，對「當下不在線的那台」暫存加密副本（與離線信箱同為 24 小時）
+const DEVICE_ID_RE = /^[A-Za-z0-9_-]{16}$/;
+const DEVICE_STALE_MS = 14 * 24 * 60 * 60 * 1000;
+const MAX_DEVICES_PER_UIN = 5;
+const MAX_COPIES_PER_DEVICE = 200;
+const MAX_COPIES_PER_SENDER = 60;
+const MAX_COPY_CHARS_PER_DEVICE = 8 * 1024 * 1024;
+
+// 掃碼加裝置：中繼只轉送密文，不落地
+const LINK_ROOM_RE = /^[A-Za-z0-9_-]{43}$/;
+const LINK_JOIN_TTL_MS = 3 * 60 * 1000;
+const LINK_SESSION_TTL_MS = 15 * 60 * 1000;
+const MAX_LINK_FRAME_CHARS = 400000;
 const POW_DIFFICULTY_BITS = 18;
 const POW_TTL_MS = 5 * 60 * 1000;
 const UNAUTHED_WS_TIMEOUT_MS = 10 * 1000;
@@ -346,12 +360,23 @@ export class TcqHub extends DurableObject {
       CREATE INDEX IF NOT EXISTS idx_email_rate_uin ON email_rate_log(uin, created_at);
     `);
 
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS devices (
+        uin TEXT NOT NULL,
+        device TEXT NOT NULL,
+        last_seen INTEGER NOT NULL,
+        PRIMARY KEY (uin, device)
+      );
+    `);
+
     // Safe column migrations BEFORE secondary indexes on migrated columns
     for (const stmt of [
       `ALTER TABLE accounts ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0`,
       `ALTER TABLE accounts ADD COLUMN rotation_chain TEXT`,
       `ALTER TABLE accounts ADD COLUMN invites_claimed INTEGER NOT NULL DEFAULT 0`,
       `ALTER TABLE sealed_mailbox ADD COLUMN pair_tag TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE sealed_mailbox ADD COLUMN device TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE sealed_mailbox ADD COLUMN is_copy INTEGER NOT NULL DEFAULT 0`,
       `ALTER TABLE pow_challenges ADD COLUMN ip_hash TEXT NOT NULL DEFAULT ''`,
       `ALTER TABLE ip_reg_log ADD COLUMN ip_hash TEXT NOT NULL DEFAULT ''`,
       `ALTER TABLE ip_reg_log ADD COLUMN used_invite INTEGER NOT NULL DEFAULT 0`,
@@ -404,6 +429,169 @@ export class TcqHub extends DurableObject {
     this.sql.exec(`DELETE FROM guest_conn_log WHERE created_at < ?`, now - 60 * 60 * 1000);
     this.sql.exec(`DELETE FROM used_http_sigs WHERE expires_at < ?`, now);
     this.sql.exec(`DELETE FROM email_rate_log WHERE created_at < ?`, now - 24 * 60 * 60 * 1000);
+    this.sql.exec(`DELETE FROM devices WHERE last_seen < ?`, now - DEVICE_STALE_MS);
+  }
+
+  /** 登記這台裝置並回傳此門牌的有效裝置數；新裝置會補上尚未被任何裝置取走的離線信 */
+  registerDevice(uin, device, now = Date.now()) {
+    const known = this.sql.exec(`SELECT 1 FROM devices WHERE uin = ? AND device = ?`, uin, device).toArray()[0];
+    this.sql.exec(
+      `INSERT INTO devices (uin, device, last_seen) VALUES (?, ?, ?)
+       ON CONFLICT(uin, device) DO UPDATE SET last_seen = excluded.last_seen`,
+      uin,
+      device,
+      now
+    );
+    this.sql.exec(`DELETE FROM devices WHERE uin = ? AND last_seen < ?`, uin, now - DEVICE_STALE_MS);
+    this.sql.exec(
+      `DELETE FROM devices WHERE uin = ? AND device NOT IN
+         (SELECT device FROM devices WHERE uin = ? ORDER BY last_seen DESC LIMIT ${MAX_DEVICES_PER_UIN})`,
+      uin,
+      uin
+    );
+    if (!known) {
+      this.sql.exec(
+        `INSERT INTO sealed_mailbox (to_uin, pair_tag, seal_json, created_at, device, is_copy)
+         SELECT to_uin, pair_tag, seal_json, created_at, ?, 1 FROM sealed_mailbox
+         WHERE to_uin = ? AND is_copy = 0 AND device != '' ORDER BY id ASC`,
+        device,
+        uin
+      );
+    }
+    return this.getDeviceIds(uin).length;
+  }
+
+  getDeviceIds(uin) {
+    return this.sql
+      .exec(`SELECT device FROM devices WHERE uin = ? ORDER BY last_seen DESC`, uin)
+      .toArray()
+      .map((r) => String(r.device));
+  }
+
+  getLiveDeviceIds(uin) {
+    const live = new Set();
+    for (const ws of this.ctx.getWebSockets()) {
+      if (typeof ws.readyState === "number" && ws.readyState !== 1) continue;
+      const att = ws.deserializeAttachment();
+      if (att?.authed && att.mode === "citizen" && att.id === uin && att.device) live.add(att.device);
+    }
+    return live;
+  }
+
+  /** 替不在線的裝置暫存加密副本；上限獨立計算，不佔寄件人的離線信箱配額 */
+  queueCopiesForAbsentDevices(uin, sealStr, pairTag, { skip = [], perSenderCap = MAX_COPIES_PER_SENDER } = {}) {
+    const devices = this.getDeviceIds(uin);
+    if (devices.length < 2) return 0;
+    const live = this.getLiveDeviceIds(uin);
+    const now = Date.now();
+    let queued = 0;
+    for (const device of devices) {
+      if (live.has(device) || skip.includes(device)) continue;
+      const usage = this.sql.exec(
+        `SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(seal_json)), 0) AS n,
+                COALESCE(SUM(CASE WHEN pair_tag = ? THEN 1 ELSE 0 END), 0) AS p
+         FROM sealed_mailbox WHERE to_uin = ? AND device = ? AND is_copy = 1`,
+        pairTag,
+        uin,
+        device
+      ).toArray()[0];
+      if (
+        Number(usage.c) >= MAX_COPIES_PER_DEVICE ||
+        Number(usage.p) >= perSenderCap ||
+        Number(usage.n) + sealStr.length > MAX_COPY_CHARS_PER_DEVICE
+      ) {
+        continue;
+      }
+      this.sql.exec(
+        `INSERT INTO sealed_mailbox (to_uin, pair_tag, seal_json, created_at, device, is_copy) VALUES (?, ?, ?, ?, ?, 1)`,
+        uin,
+        pairTag,
+        sealStr,
+        now,
+        device
+      );
+      queued += 1;
+    }
+    return queued;
+  }
+
+  findLinkSocket(mode, room) {
+    for (const ws of this.ctx.getWebSockets()) {
+      if (typeof ws.readyState === "number" && ws.readyState !== 1) continue;
+      const att = ws.deserializeAttachment();
+      if (att?.authed && att.mode === mode && att.room === room) return ws;
+    }
+    return null;
+  }
+
+  closeLinkSocket(ws, code, reason) {
+    try {
+      ws.send(JSON.stringify({ type: "link-closed", reason }));
+      ws.close(code, reason);
+    } catch {
+      // Already closed
+    }
+  }
+
+  async handleLinkAuth(ws, msg, att) {
+    const room = String(msg.room || "");
+    const now = Date.now();
+    if (!LINK_ROOM_RE.test(room)) {
+      this.closeLinkSocket(ws, 4002, "bad_room");
+      return;
+    }
+    if (msg.mode === "link-host") {
+      const uin = String(msg.id || "").trim();
+      const acc = this.sql.exec(`SELECT sign_pub FROM accounts WHERE uin = ?`, uin).toArray()[0];
+      if (!acc || !(await verifyText(`ws-auth:link-host:${uin}:${room}:${att.nonce}`, String(msg.sig || ""), acc.sign_pub))) {
+        this.closeLinkSocket(ws, 4001, "bad_sig");
+        return;
+      }
+      // 一個門牌同時只能有一組有效的 QR code
+      for (const other of this.ctx.getWebSockets()) {
+        const o = other.deserializeAttachment();
+        if (other !== ws && o?.authed && o.mode === "link-host" && o.linkUin === uin) {
+          this.closeLinkSocket(other, 4041, "replaced");
+        }
+      }
+      ws.serializeAttachment({ authed: true, mode: "link-host", linkUin: uin, room, ipHash: att.ipHash || "local", linkAt: now });
+      ws.send(JSON.stringify({ type: "link-ready", expiresAt: now + LINK_JOIN_TTL_MS }));
+      return;
+    }
+    const host = this.findLinkSocket("link-host", room);
+    if (!host || now - Number(host.deserializeAttachment().linkAt || 0) > LINK_JOIN_TTL_MS) {
+      this.closeLinkSocket(ws, 4040, "not_found");
+      return;
+    }
+    if (host.deserializeAttachment().joined) {
+      this.closeLinkSocket(ws, 4041, "in_use");
+      return;
+    }
+    host.serializeAttachment({ ...host.deserializeAttachment(), joined: true });
+    ws.serializeAttachment({ authed: true, mode: "link-join", room, ipHash: att.ipHash || "local", linkAt: now });
+    ws.send(JSON.stringify({ type: "link-ready", expiresAt: now + LINK_SESSION_TTL_MS }));
+  }
+
+  handleLinkFrame(ws, msg, att, rawLength) {
+    if (msg.type !== "link" || rawLength > MAX_LINK_FRAME_CHARS || Date.now() - Number(att.linkAt || 0) > LINK_SESSION_TTL_MS) {
+      this.closeLinkSocket(ws, 4002, "bad_frame");
+      return;
+    }
+    const peer = this.findLinkSocket(att.mode === "link-host" ? "link-join" : "link-host", att.room);
+    if (!peer) return;
+    try {
+      peer.send(JSON.stringify({ type: "link", data: msg.data }));
+    } catch {
+      // Peer closed
+    }
+  }
+
+  handleLinkDisconnect(ws) {
+    const att = ws.deserializeAttachment();
+    if (!att?.authed || (att.mode !== "link-host" && att.mode !== "link-join")) return;
+    ws.serializeAttachment({ ...att, authed: false });
+    const peer = this.findLinkSocket(att.mode === "link-host" ? "link-join" : "link-host", att.room);
+    if (peer) this.closeLinkSocket(peer, 4042, "peer_left");
   }
 
   async scheduleCleanupAlarm(delayMs = IDLE_ALARM_MS) {
@@ -576,6 +764,7 @@ export class TcqHub extends DurableObject {
         cutoff
       );
       this.sql.exec(`DELETE FROM push_subscriptions WHERE uin NOT IN (SELECT uin FROM accounts)`);
+      this.sql.exec(`DELETE FROM devices WHERE uin NOT IN (SELECT uin FROM accounts)`);
     }
   }
 
@@ -938,7 +1127,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.7.8",
+        version: "0.8.0",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,
@@ -1100,6 +1289,7 @@ export class TcqHub extends DurableObject {
         this.sql.exec(`DELETE FROM accounts WHERE uin = ?`, u);
         this.sql.exec(`DELETE FROM sealed_mailbox WHERE to_uin = ?`, u);
         this.sql.exec(`DELETE FROM push_subscriptions WHERE uin = ?`, u);
+        this.sql.exec(`DELETE FROM devices WHERE uin = ?`, u);
       }
       for (const ws of this.ctx.getWebSockets()) {
         const att = ws.deserializeAttachment();
@@ -1435,6 +1625,17 @@ export class TcqHub extends DurableObject {
         Date.now(),
         uin
       );
+      // 換鑰後立即登出仍持舊鑰的瀏覽器（手機遺失時，在電腦換鑰即可登出那台）。Bot 連線沒有裝置代號，不受影響。
+      for (const s of this.ctx.getWebSockets()) {
+        const a = s.deserializeAttachment();
+        if (a?.authed && a.mode === "citizen" && a.id === uin && a.device && a.signPub !== newSignPub) {
+          try {
+            s.close(4010, "key_rotated");
+          } catch {
+            // Already closed
+          }
+        }
+      }
       return jsonResp({ ok: true, uin, signPub: newSignPub, encPub: newEncPub, rotationChain: chain });
     }
 
@@ -2025,6 +2226,11 @@ export class TcqHub extends DurableObject {
         return;
       }
 
+      if (msg.mode === "link-host" || msg.mode === "link-join") {
+        await this.handleLinkAuth(ws, msg, att);
+        return;
+      }
+
       if (msg.mode === "citizen") {
         const uin = String(msg.id || "").trim();
         if (classifyPeerId(uin) !== "citizen") {
@@ -2055,6 +2261,9 @@ export class TcqHub extends DurableObject {
         const watchCsv = packWatchCsv(msg.watch);
         const watchList = parseWatchCsv(watchCsv);
 
+        const device = DEVICE_ID_RE.test(String(msg.device || "")) ? String(msg.device) : "";
+        const deviceCount = device ? this.registerDevice(uin, device, now) : 0;
+
         const prevPublic = this.computePublicPresenceForUin(uin, { excludeWs: ws });
         const newAtt = {
           authed: true,
@@ -2062,6 +2271,7 @@ export class TcqHub extends DurableObject {
           id: uin,
           signPub: acc.sign_pub,
           isBot: Boolean(acc.is_bot),
+          device,
           ipHash: att.ipHash || "local",
           status,
           statusText: String(msg.statusText || "").slice(0, 60),
@@ -2090,15 +2300,29 @@ export class TcqHub extends DurableObject {
             type: "auth-ok",
             id: uin,
             mode: "citizen",
+            devices: deviceCount,
             watchedPresence
           })
         );
+        if (deviceCount > 1) {
+          for (const s of this.ctx.getWebSockets()) {
+            const a = s.deserializeAttachment();
+            if (s !== ws && a?.authed && a.mode === "citizen" && a.id === uin && a.device && a.device !== device) {
+              try {
+                s.send(JSON.stringify({ type: "devices", count: deviceCount }));
+              } catch {
+                // Ignore
+              }
+            }
+          }
+        }
 
         const cutoff = now - MAILBOX_TTL_MS;
         this.sql.exec(`DELETE FROM sealed_mailbox WHERE created_at < ?`, cutoff);
         const queued = this.sql.exec(
-          `SELECT id, seal_json, created_at FROM sealed_mailbox WHERE to_uin = ? ORDER BY id ASC`,
-          uin
+          `SELECT id, seal_json, created_at FROM sealed_mailbox WHERE to_uin = ? AND (device = '' OR device = ?) ORDER BY id ASC`,
+          uin,
+          device
         ).toArray();
         if (queued.length > 0) {
           for (const row of queued) {
@@ -2237,6 +2461,11 @@ export class TcqHub extends DurableObject {
       return;
     }
 
+    if (att.mode === "link-host" || att.mode === "link-join") {
+      this.handleLinkFrame(ws, msg, att, typeof rawMessage === "string" ? rawMessage.length : rawMessage.byteLength);
+      return;
+    }
+
     // Authenticated operations
     if (msg.type === "mailbox-ack" && att.mode === "citizen") {
       const ids = Array.isArray(msg.ids)
@@ -2316,6 +2545,31 @@ export class TcqHub extends DurableObject {
         return;
       }
 
+      // 同一門牌的裝置互相同步：只送給自己的其他裝置，不在線的那台暫存加密副本
+      if (att.mode === "citizen" && att.device && to === att.id) {
+        const selfFrame = JSON.stringify({ type: "sealed", seal: { eph: seal.eph, iv: seal.iv, ct: seal.ct } });
+        for (const s of this.ctx.getWebSockets()) {
+          if (typeof s.readyState === "number" && s.readyState !== 1) continue;
+          const a = s.deserializeAttachment();
+          if (a?.authed && a.mode === "citizen" && a.id === to && a.device && a.device !== att.device) {
+            try {
+              s.send(selfFrame);
+            } catch {
+              // Ignore
+            }
+          }
+        }
+        if (!msg.ephemeral) {
+          const selfTag = await this.hashSenderRecipientPair(to, to);
+          const n = this.queueCopiesForAbsentDevices(to, sealStr, selfTag, {
+            skip: [att.device],
+            perSenderCap: MAX_COPIES_PER_DEVICE
+          });
+          if (n > 0) await this.scheduleCleanupAlarm(15 * 60 * 1000);
+        }
+        return;
+      }
+
       // Check recipient's PUBLIC visibility BEFORE deciding ACK & quota (prevents invisible-presence oracle Fix R2 High #2 + R3 Low #7 + R4 Medium #2!)
       const pMap = this.getLivePresenceMap();
       const targetLive = pMap.get(to);
@@ -2361,7 +2615,7 @@ export class TcqHub extends DurableObject {
 
         const senderInBox =
           this.sql.exec(
-            `SELECT COUNT(*) AS c FROM sealed_mailbox WHERE to_uin = ? AND pair_tag = ?`,
+            `SELECT COUNT(*) AS c FROM sealed_mailbox WHERE to_uin = ? AND pair_tag = ? AND is_copy = 0`,
             to,
             pairTag
           ).toArray()[0]?.c || 0;
@@ -2424,6 +2678,12 @@ export class TcqHub extends DurableObject {
       // 1. Temporary Guests ALWAYS receive identical `delivered: "accepted"` whether target is online, invisible, or offline!
       // 2. When target is INVISIBLE, Citizens receive the EXACT SAME ack as if target were offline (`"queued"` for non-ephemeral, `"dropped"` for ephemeral) while message still delivers silently in background!
       if (deliveredLive) {
+        if (!msg.ephemeral && att.mode === "citizen" && classifyPeerId(to) === "citizen" && this.getDeviceIds(to).length > 1) {
+          const copyTag = await this.hashSenderRecipientPair(att.id, to);
+          if (this.queueCopiesForAbsentDevices(to, sealStr, copyTag) > 0) {
+            await this.scheduleCleanupAlarm(15 * 60 * 1000);
+          }
+        }
         if (msg.reqId) {
           let ackStatus = "live";
           if (att.mode === "guest") {
@@ -2463,7 +2723,7 @@ export class TcqHub extends DurableObject {
           // 1. Per-sender share cap inside recipient's 50-slot box (max 10 slots per sender so 1 user can NEVER fill all 50 slots!)
           const senderInBox =
             this.sql.exec(
-              `SELECT COUNT(*) AS c FROM sealed_mailbox WHERE to_uin = ? AND pair_tag = ?`,
+              `SELECT COUNT(*) AS c FROM sealed_mailbox WHERE to_uin = ? AND pair_tag = ? AND is_copy = 0`,
               to,
               pairTag
             ).toArray()[0]?.c || 0;
@@ -2491,7 +2751,7 @@ export class TcqHub extends DurableObject {
 
           // 3. Total mailbox capacity check (never evict older messages)
           const currentBoxCount =
-            this.sql.exec(`SELECT COUNT(*) AS c FROM sealed_mailbox WHERE to_uin = ?`, to).toArray()[0]?.c || 0;
+            this.sql.exec(`SELECT COUNT(*) AS c FROM sealed_mailbox WHERE to_uin = ? AND is_copy = 0`, to).toArray()[0]?.c || 0;
           if (Number(currentBoxCount) >= MAX_MAILBOX_PER_UIN) {
             if (msg.reqId) {
               ws.send(JSON.stringify({ type: "relay-ack", reqId: msg.reqId, to, delivered: "mailbox_full" }));
@@ -2505,13 +2765,20 @@ export class TcqHub extends DurableObject {
             pairTag,
             curHour
           );
+          // 多裝置時正本指定給最近上線的那台，其餘裝置各存一份副本；單一裝置維持不指定
+          const toDevices = this.getDeviceIds(to);
+          const primaryDevice = toDevices.length > 1 ? toDevices[0] : "";
           this.sql.exec(
-            `INSERT INTO sealed_mailbox (to_uin, pair_tag, seal_json, created_at) VALUES (?, ?, ?, ?)`,
+            `INSERT INTO sealed_mailbox (to_uin, pair_tag, seal_json, created_at, device, is_copy) VALUES (?, ?, ?, ?, ?, 0)`,
             to,
             pairTag,
             sealStr,
-            now
+            now,
+            primaryDevice
           );
+          if (primaryDevice) {
+            this.queueCopiesForAbsentDevices(to, sealStr, pairTag, { skip: [primaryDevice] });
+          }
           await this.scheduleCleanupAlarm(15 * 60 * 1000);
           this.ctx.waitUntil(
             this.triggerWakePushForUin(to, { source: "citizen", allowLocalLoopback: isLoopbackWs })
@@ -2551,6 +2818,7 @@ export class TcqHub extends DurableObject {
   }
 
   async webSocketClose(ws, code, reason) {
+    this.handleLinkDisconnect(ws);
     this.handleCitizenDisconnect(ws);
     try {
       ws.close(code, reason || "closed");
@@ -2560,6 +2828,7 @@ export class TcqHub extends DurableObject {
   }
 
   async webSocketError(ws) {
+    this.handleLinkDisconnect(ws);
     this.handleCitizenDisconnect(ws);
     try {
       ws.close(1011, "ws_error");

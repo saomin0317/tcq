@@ -26,6 +26,7 @@ All modules (`src/worker.mjs`, `public/*`, `bot/*`, `tests/*`) adhere to this co
   - Temporary guest anti-flood protection (`guest_conn_log`) stores `{ ip_hash, target_uin, guest_id }` for **1 hour** to cap new distinct guest sessions per IP/subnet (`80 / 10 min` for opted-in public nodes/bots, `15 / 10 min` for private Citizens) and per private Citizen target (`60 / min`).
   - Rolling Durable Object `alarm()` schedules continue running even while the server is idle until all expired `ip_reg_log`, `guest_conn_log`, `email_rate_log`, `pow_challenges`, `used_http_sigs`, and `sealed_mailbox` rows are purged.
   - Offline mailbox (`sealed_mailbox`, citizens only, 24h TTL, max 50 total / max 10 per sender in box / max 10 per sender per hour in `mailbox_hourly_quota`) stores a salted `SHA-256` sender-recipient `pair_tag` alongside the outer ciphertext `{ eph, iv, ct }`, and deletes rows only upon authenticated `mailbox-ack` (or 24h expiry).
+  - Multi-device: `devices` stores `{ uin, device, last_seen }`, where `device` is a random per-browser ID (no model or OS), max 5 per UIN, removed after 14 days idle. When a UIN has 2+ devices, a sealed copy of each non-ephemeral message is kept for every device that is not connected (`is_copy = 1`, same 24h TTL; max 200 copies / 8 MB per device and 60 per sender per device). Copies never count against sender quotas.
 
 ---
 
@@ -33,7 +34,7 @@ All modules (`src/worker.mjs`, `public/*`, `bot/*`, `tests/*`) adhere to this co
 
 All endpoints return JSON `{ ok: true, ... }` or `{ ok: false, error: "繁體中文錯誤說明" }` with full security headers (`Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`).
 
-- **`GET /api/info`**: Returns `{ ok, service: "TCQ Encrypted Relay", version: "0.7.8", registeredCount, onlineCount, openRegistration, requireInvite, uinRange, availableUinCount, turnstileSiteKey, googleDriveClientId, vapidPublicKey, emailVaultEnabled, builtinBot100Active, bootstrapAvailable }`.
+- **`GET /api/info`**: Returns `{ ok, service: "TCQ Encrypted Relay", version: "0.8.0", registeredCount, onlineCount, openRegistration, requireInvite, uinRange, availableUinCount, turnstileSiteKey, googleDriveClientId, vapidPublicKey, emailVaultEnabled, builtinBot100Active, bootstrapAvailable }`.
 - **`GET /api/reg-challenge`** (optional `?invite=1`): Returns `{ ok, challenge, difficulty: 18, expiresAt, requireInvite, turnstileSiteKey }`.
 - **`GET /api/suggest-uin`** & **`GET /api/check-uin/:uin`**: Suggests or validates an available `100`–`999` UIN.
 - **`POST /api/bootstrap`**: Requires `X-Admin-Token` matching `env.ADMIN_BOOTSTRAP_TOKEN`.
@@ -77,3 +78,16 @@ All endpoints return JSON `{ ok: true, ... }` or `{ ok: false, error: "繁體中
 - Outer ciphertext: `{ eph, iv, ct }` (`X25519` ephemeral ECDH + `HKDF-SHA256` bound to `tcq-seal-v2:${eph}:${recipientEncPub}` + `AES-256-GCM`).
 - Inner signed payload (`v: 2`, 256-byte bucket padded): `{ v: 2, from, to, toEncPub, fromSignPub, fromEncPub, fromNick, id, ts, kind, body }`.
 - Supported `kind`: `"note"`, `"knock"`, `"typing"`, `"stream-chunk"`, `"stream-done"`, `"invite-gift"`, `"presence-direct"`, `"webrtc-offer"`, `"webrtc-answer"`, `"webrtc-ice"`, `"file"`, `"contact-hello"`, `"contact-ack"`, `"key-rotated"`, `"workspace-state"`, `"workspace-msg"`, `"workspace-cmd"`.
+
+---
+
+## 6. Device Link & Own-Device Sync
+
+**Link (QR)** uses dedicated `/ws` sockets that can only exchange opaque `{ "type": "link", "data": ... }` frames; nothing is stored.
+
+1. Existing device creates an ephemeral X25519 key `H` and shows `https://<host>/link#<H>`. The fragment never reaches the server, which only sees `room = SHA-256("tcq-link-room-v1:" + H)`.
+2. Host socket: `{ type: "auth", mode: "link-host", id, room, sig }`, `sig` over `ws-auth:link-host:${uin}:${room}:${nonce}`. One room per UIN, 3-minute join window. Joiner: `{ type: "auth", mode: "link-join", room }`; exactly one joiner per room.
+3. New device creates ephemeral key `J` and a random 6-digit code, derives `macKey`/`aesKey` by HKDF over ECDH(H, J) with both public keys bound in `info`, and sends `{ t: "hello", pub: J, tag: HMAC(macKey, "code:" + code) }`.
+4. The user types the code shown on the new device into the existing device (3 attempts). Only on a match does the existing device send the account, chunked as AES-256-GCM with `seq/total` as AAD. If its private keys are non-extractable it first performs a normal `/api/rotate-keys`.
+
+**Sync** packets are `kind: "self-sync"`, sealed to the account's own `encPub`, signed by its own `signPub` and relayed with `to === own uin`; the server delivers them only to that UIN's other devices. Ops: `msg`, `msgs`, `read`, `block`, `unblock`, `sync-req` (last 14 days, live devices only), `new-keys` (sent to live devices right before a link-triggered rotation). After any rotation, device sockets still authenticated with the old key are closed with `4010`.

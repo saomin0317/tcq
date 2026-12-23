@@ -166,7 +166,8 @@
             <tr><th scope="row">好友名單</th><td class="d-ans">看不到</td><td>只存在你自己的裝置（或你自選加密綁定的個人 Google Drive）。</td></tr>
             <tr><th scope="row">手機號碼、Email</th><td class="d-ans">領號與聊天不收</td><td>領號沒有這一欄。（若日後使用選用的信箱寄送加密救援包，信箱僅於寄送當下轉交郵件商，資料庫不留存亦不綁定帳號。）</td></tr>
             <tr><th scope="row">哪個號碼傳給哪個號碼</th><td class="d-ans d-warn">轉送時看得到</td><td>不知道要送給誰就送不到。送完不留歷史通聯紀錄。</td></tr>
-            <tr><th scope="row">對方還沒收的訊息</th><td class="d-ans d-warn">暫放 24 小時</td><td>放的是加密後的密文（限正式號碼互傳），對方收到確認就刪。</td></tr>
+            <tr><th scope="row">對方還沒收的訊息</th><td class="d-ans d-warn">暫放 24 小時</td><td>放的是加密後的密文（限正式號碼互傳），對方收到確認就刪。對方有兩台裝置時，會替還沒上線的那台各留一份，一樣最多 24 小時。</td></tr>
+            <tr><th scope="row">你有幾台裝置</th><td class="d-ans d-warn">看得到數量</td><td>每台一組隨機代號，用來同步對話，不含機型。14 天沒上線就刪。</td></tr>
             <tr><th scope="row">背景推播網址（選用）</th><td class="d-ans d-warn">開啟推播時留存</td><td>儲存瀏覽器隨機推播閘道網址以發送零內容喚醒訊號；關閉推播或失效即刪。</td></tr>
             <tr><th scope="row">防灌號與訪客防洗版代碼</th><td class="d-ans d-warn">留 1～24 小時</td><td>不存明文 IP；領號網段打亂代碼留 24 小時、臨時訪客防洗版紀錄留 1 小時，到期排程自動清除。</td></tr>
           </tbody>
@@ -229,6 +230,14 @@
 
           <!-- 匯入救援包 / Google Drive 雲端還原表單 -->
           <div id="gate-tab-restore" class="d-form hidden">
+            <form id="form-link-restore" autocomplete="off" novalidate>
+              <label for="link-restore-input">另一台還登入著？最快的方式是掃碼</label>
+              <p class="d-form-note">在那台打開「救援包」，按「加到手機」，再用這台的相機掃 QR code。不能掃的話，把那邊複製的連結貼在這裡：</p>
+              <input id="link-restore-input" type="text" class="d-input mono" placeholder="https://tcq.tw/link#..." autocomplete="off" data-lpignore="true" data-1p-ignore="true">
+              <div id="link-restore-feedback" class="inline-feedback hidden" role="alert" style="margin-bottom:14px;"></div>
+              <button type="submit" class="d-btn d-btn-full">用連結登入</button>
+            </form>
+            <div class="d-restore-divider"></div>
             <form id="form-restore" novalidate>
               <label for="restore-file">選擇救援包檔案（.tcqkey）</label>
               <input id="restore-file" type="file" accept=".tcqkey,.json,application/json" class="d-input" required>
@@ -312,7 +321,7 @@
           <div><dt>要錢嗎？</dt><dd>一直免費。如果有要客製，才會另外報價收費。</dd></div>
           <div><dt>手機怎麼加到主畫面？</dt><dd>不用去商店下載。iPhone 用 Safari 打開後，點底部分享鈕選「加入主畫面」；Android 用 Chrome 點右上角選單選「加到主畫面」，桌面就會出現 TCQ 圖示，點開就是獨立視窗。</dd></div>
           <div><dt>關掉網頁，手機會跳通知嗎？</dt><dd>可以。登入後點右上角「救援包」即可開啟「背景空訊號推播通知」（iPhone 請先用 Safari「加入主畫面」再從桌面圖示開啟）。離線收到正式號碼傳來的留言或敲門時會通知你（臨時訪客敲門預設不打擾，可於推播設定另外勾選開啟）；伺服器僅發送不含寄件人與明文內容的空訊號喚醒你的手機。</dd></div>
-          <div><dt>換手機或清掉瀏覽器怎麼辦？</dt><dd>用下載的 .tcqkey 救援包加上密碼就能還原；登入後也能在「救援包」開啟選用的個人 Google Drive 自動加密同步。密碼弄丟我們救不回來。</dd></div>
+          <div><dt>換手機或清掉瀏覽器怎麼辦？</dt><dd>舊的那台還在，就在「救援包」按「加到手機」，用新手機掃 QR code，再輸入 6 位數字確認。舊的那台不在了，用下載的 .tcqkey 救援包加上密碼還原；登入後也能在「救援包」開啟選用的個人 Google Drive 自動加密同步。密碼弄丟我們救不回來。</dd></div>
           <div><dt>對方不在線怎麼辦？</dt><dd>兩邊都有號碼，訊息會幫你留 24 小時。對方只是訪客的話，要同時在線才收得到。</dd></div>
           <div><dt>可以傳照片或檔案嗎？</dt><dd>可以。一般加密轉送與多頻道工作區單檔上限 512 KB，iPhone 拍的幾 MB 大張照片會先在手機上自動壓縮成清晰畫質再加密送出；一對一互加熟人、建立直接連線之後單檔上限是 25 MB，原圖與一般檔案都能直接傳。</dd></div>
           <div><dt>號碼會被收回嗎？</dt><dd>空號剩不到 100 個時，超過 90 天沒上線的才可能收回，偶爾開一下就好。如果人增加，會視情況開放 4 位數號碼。</dd></div>

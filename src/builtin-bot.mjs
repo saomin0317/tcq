@@ -446,6 +446,11 @@ export class BuiltinConciergeBot {
         }
       }
     }
+    // 收件人有第二台裝置不在線時，替它留一份完整回覆（逐字串流片段不留）
+    if (sent && packet.kind !== "stream-chunk" && /^\d+$/.test(String(recipientId))) {
+      const pairTag = await this.hub.hashSenderRecipientPair(BUILTIN_BOT_UIN, String(recipientId));
+      this.hub.queueCopiesForAbsentDevices(String(recipientId), JSON.stringify(seal), pairTag);
+    }
     return sent;
   }
 
