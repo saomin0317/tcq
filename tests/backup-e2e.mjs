@@ -164,6 +164,8 @@ async function main() {
       await backup(phone);
       const second = await readFile(await (await dl).path());
       await phone.getByText("備份好了").waitFor();
+      const doneBox = await phone.getByText("備份好了").boundingBox();
+      assert.ok(doneBox.y >= 60 && doneBox.y < 600, `完成訊息應在畫面內，實際 y=${doneBox.y}`);
       await shot(phone, "5-done-all");
       await connected(phone, uin);
 

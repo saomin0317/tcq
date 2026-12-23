@@ -7321,6 +7321,7 @@ function renderBackupDone(sec, results, onDone) {
   `;
   sec.querySelector('[data-role="share"]').addEventListener("click", () => copyToClipboard(url, "網址已複製，貼給朋友就能聊"));
   sec.querySelector("h4").focus({ preventScroll: true });
+  sec.scrollIntoView({ block: "start" });
   onDone?.();
 }
 
