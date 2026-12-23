@@ -55,8 +55,7 @@ const connected = (page, uin) =>
   );
 
 async function login(page, acc) {
-  await page.goto(BASE);
-  await page.locator('[data-gate-tab="restore"]').first().click();
+  await page.goto(`${BASE}/#login`);
   await page.locator("#restore-file").setInputFiles({ name: "a.tcqkey", mimeType: "application/json", buffer: acc.vault });
   await page.locator("#restore-passphrase").fill(PASS);
   await page.locator("#btn-submit-restore").click();
@@ -373,7 +372,7 @@ async function main() {
 
       url = await showQr(pc.page);
       await other.page.goto(BASE);
-      await other.page.locator('[data-gate-tab="restore"]').first().click();
+      await other.page.locator('a[href="#login"]').first().click();
       await shot(other.page, "9-phone-gate");
       await other.page.locator("#link-restore-input").fill(url);
       await other.page.locator("#form-link-restore button").click();

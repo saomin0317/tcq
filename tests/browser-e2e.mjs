@@ -157,8 +157,7 @@ async function registerCitizenWithVault(baseUrl, nick, passphrase) {
 }
 
 async function restoreVaultInPage(page, baseUrl, citizen, passphrase) {
-  await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
-  await page.locator('[data-gate-tab="restore"]').click();
+  await page.goto(`${baseUrl}/#login`, { waitUntil: "domcontentloaded" });
   await page.locator("#restore-file").setInputFiles({
     name: `tcq-rescue-${citizen.uin}.tcqkey`,
     mimeType: "application/json",

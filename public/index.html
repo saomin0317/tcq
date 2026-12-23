@@ -90,7 +90,7 @@
       <span id="guest-banner-text">臨時訪客模式</span>
     </div>
     <div class="guest-banner-actions">
-      <button type="button" class="btn btn-primary btn-sm" id="btn-guest-upgrade">自由領號升級正式門牌</button>
+      <button type="button" class="btn btn-primary btn-sm" id="btn-guest-upgrade">領號碼，保留對話</button>
       <button type="button" class="btn btn-sm" id="btn-guest-exit">返回首頁</button>
     </div>
   </div>
@@ -111,7 +111,8 @@
         <a href="#nodes">AI 與團隊自架</a>
         <a href="#faq">常見問題</a>
         <a href="#tech">技術與開源</a>
-        <a href="#get">領號碼</a>
+        <a href="#login" class="d-nav-keep">登入</a>
+        <a href="#get" class="d-nav-keep">領號碼</a>
       </nav>
     </header>
 
@@ -133,6 +134,9 @@
             <button type="button" class="d-inline-act" id="btn-hero-reroll">或換一個你喜歡的號碼</button>
           </div>
           <p class="d-acts-next">
+            已經有號碼？<a href="#login">登入</a>
+          </p>
+          <p class="d-acts-next">
             <a href="/100" id="btn-hero-chat-100">先跟 #100 TCQ 客服聊聊看</a>
           </p>
         </div>
@@ -152,7 +156,7 @@
         <h2>我不想讓通訊軟體知道，<br>我跟別人聊了什麼。</h2>
         <div class="d-txt">
           <p>所以做了 TCQ。訊息在你的瀏覽器裡就先鎖好，到我們這裡已經是一串看不懂的東西，只有對方打得開。</p>
-          <p>跟人聊個天，也不應該先交出手機號碼。你有哪些朋友，我們不用知道。</p>
+          <p>跟人聊個天，也不應該先交出手機號碼。你有哪些朋友，我們也不留紀錄。</p>
           <p>訊息來了，想回再回，這裡沒有已讀。不急的事留張紙條，急了再敲門。</p>
           <p>名單把摯友、工作和 AI 分開收好；切隱身時對外跟離線一樣，只有摯友看得到你亮燈。加到手機主畫面並打開通知後，就算關掉網頁，有人找你也會收到不含內容的空訊號提醒。</p>
         </div>
@@ -163,7 +167,7 @@
         <table class="d-table">
           <tbody>
             <tr><th scope="row">你們聊的內容</th><td class="d-ans">看不到</td><td>一般門牌互聊送出前就在你的裝置上加密，鑰匙不在我們這裡。</td></tr>
-            <tr><th scope="row">好友名單</th><td class="d-ans">看不到</td><td>只存在你自己的裝置（或你自選加密綁定的個人 Google Drive）。</td></tr>
+            <tr><th scope="row">好友名單</th><td class="d-ans d-warn">上線時看得到號碼</td><td>你上線時，伺服器要知道名單上有哪些號碼，才能告訴你誰亮燈；看不到暱稱和分組，離線就清掉，不寫進資料庫。完整名單只存在你自己的裝置（或你自選加密綁定的個人 Google Drive）。</td></tr>
             <tr><th scope="row">手機號碼、Email</th><td class="d-ans">領號與聊天不收</td><td>領號沒有這一欄。（若日後使用選用的信箱寄送加密救援包，信箱僅於寄送當下轉交郵件商，資料庫不留存亦不綁定帳號。）</td></tr>
             <tr><th scope="row">哪個號碼傳給哪個號碼</th><td class="d-ans d-warn">轉送時看得到</td><td>不知道要送給誰就送不到。送完不留歷史通聯紀錄。</td></tr>
             <tr><th scope="row">對方還沒收的訊息</th><td class="d-ans d-warn">暫放 24 小時</td><td>放的是加密後的密文（限正式號碼互傳），對方收到確認就刪。對方有兩台裝置時，會替還沒上線的那台各留一份，一樣最多 24 小時。</td></tr>
@@ -175,101 +179,15 @@
         <p class="d-after">例外誠實說明：與官方客服 <strong>#100（TCQ 客服）</strong>對話時，因 #100 由我們直接託管於同台雲端伺服器（私鑰存於官方資料庫）並串接 Google Gemini 模型（已關閉對話存檔且不拿來訓練模型；Google 仍會依防濫用政策短期暫存），因此傳給 #100 的提問我們與模型商看得到；若對方是他人自架的 AI Bot，則是架設該 Bot 的主人與其選用的模型公司看得到。</p>
       </section>
 
-      <section class="d-wrap d-sec d-get" id="get">
+      <section class="d-wrap d-sec d-get" id="join">
         <div class="d-txt">
           <h2>領一個號碼</h2>
           <p>號碼是你的，網址貼給誰，誰就能找你。對方不用註冊，也不用裝東西。</p>
-          <p>領完會下載一個用你密碼鎖住的救援包檔案；登入後也能打開個人 Google Drive 自動加密同步，換手機輸入密碼就能拉回來。這組密碼我們沒有備份，請務必記好。</p>
+          <p>不用手機號碼，也不用 Email。挑好號碼、設一組密碼備份，就能開始用。</p>
         </div>
-
-        <div class="d-win">
-          <div class="d-bar">
-            <span id="claim-win-title">領號</span>
-          </div>
-
-          <!-- 領新號碼表單 -->
-          <div id="gate-tab-redeem" class="d-form">
-            <div id="bootstrap-box" class="bootstrap-box hidden" style="margin-bottom:14px;">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                <strong>首次啟用偵測</strong>
-                <button type="button" class="btn btn-primary btn-sm" id="btn-run-bootstrap">初始化創世邀請碼</button>
-              </div>
-              <div id="genesis-list" class="genesis-list hidden"></div>
-            </div>
-
-            <form id="form-register" novalidate>
-              <div class="d-label-row">
-                <label for="reg-uin">號碼（100 到 999）</label>
-                <button type="button" class="d-inline-btn" id="btn-random-uin">隨機換一個</button>
-              </div>
-              <input class="d-input d-num" id="reg-uin" name="desiredUin" inputmode="numeric" maxlength="3" autocomplete="off" required>
-              <span class="field-hint hidden" id="reg-uin-hint"></span>
-
-              <label for="reg-nick">暱稱，可以不填</label>
-              <input class="d-input" id="reg-nick" name="nick" maxlength="24" autocomplete="off">
-
-              <div class="d-invite-block">
-                <button type="button" class="d-inline-btn" id="btn-toggle-invite-field" aria-expanded="false">我有保留號邀請碼</button>
-                <div id="reg-invite-fold" class="hidden" style="margin-top:8px;">
-                  <label class="sr-only" id="reg-invite-label" for="reg-invite">邀請碼（選填，目前開放自由加入）</label>
-                  <input id="reg-invite" name="inviteCode" class="d-input mono" type="text" placeholder="例如 TCQ-XXXX-YYYY" autocomplete="off" style="margin-bottom:0;">
-                </div>
-              </div>
-
-              <div id="turnstile-container" class="turnstile-slot hidden" style="margin-bottom:14px;"></div>
-
-              <div id="reg-feedback" class="inline-feedback hidden" role="alert" style="margin-bottom:14px;"></div>
-
-              <button type="submit" class="d-btn d-btn-full" id="btn-submit-register">領號碼</button>
-            </form>
-
-            <p class="d-form-note">
-              已經有號碼了？<button type="button" class="d-inline-btn" data-gate-tab="restore">匯入救援包或從雲端還原</button>
-            </p>
-          </div>
-
-          <!-- 匯入救援包 / Google Drive 雲端還原表單 -->
-          <div id="gate-tab-restore" class="d-form hidden">
-            <form id="form-link-restore" autocomplete="off" novalidate>
-              <label for="link-restore-input">另一台還登入著？最快的方式是掃碼</label>
-              <p class="d-form-note">在那台打開「救援包」，按「加到手機」，再用這台的相機掃 QR code。不能掃的話，把那邊複製的連結貼在這裡：</p>
-              <input id="link-restore-input" type="text" class="d-input mono" placeholder="https://tcq.tw/link#..." autocomplete="off" data-lpignore="true" data-1p-ignore="true">
-              <div id="link-restore-feedback" class="inline-feedback hidden" role="alert" style="margin-bottom:14px;"></div>
-              <button type="submit" class="d-btn d-btn-full">用連結登入</button>
-            </form>
-            <div class="d-restore-divider"></div>
-            <form id="form-restore" novalidate>
-              <label for="restore-file">選擇救援包檔案（.tcqkey）</label>
-              <input id="restore-file" type="file" accept=".tcqkey,.json,application/json" class="d-input" required>
-
-              <label for="restore-passphrase">救援包密碼</label>
-              <input id="restore-passphrase" type="password" class="d-input" placeholder="於本機解密，密碼不送往伺服器" autocomplete="current-password" required>
-
-              <div id="restore-feedback" class="inline-feedback hidden" role="alert" style="margin-bottom:14px;"></div>
-
-              <button type="submit" class="d-btn d-btn-full" id="btn-submit-restore">解密並還原號碼</button>
-            </form>
-
-            <div class="d-restore-divider">
-              <form id="form-gdrive-restore" autocomplete="off" novalidate>
-                <label for="gdrive-restore-pass">或從個人 Google Drive 雲端還原</label>
-                <input id="gdrive-restore-pass" type="password" class="d-input" placeholder="輸入雲端備份密碼（至少 12 字元）" autocomplete="new-password">
-
-                <div class="hidden" id="gdrive-restore-clientid-wrap">
-                  <label for="gdrive-restore-clientid">自訂 Google OAuth Client ID</label>
-                  <input id="gdrive-restore-clientid" type="text" class="d-input mono" placeholder="xxxx.apps.googleusercontent.com" autocomplete="off" data-lpignore="true" data-1p-ignore="true">
-                </div>
-
-                <div id="gdrive-restore-feedback" class="inline-feedback hidden" role="alert" style="margin-bottom:14px;"></div>
-
-                <button type="submit" class="d-btn d-btn-secondary d-btn-full" id="btn-submit-gdrive-restore">連接 Google Drive 還原</button>
-              </form>
-            </div>
-
-            <p class="d-form-note">
-              還沒有號碼？<button type="button" class="d-inline-btn" data-gate-tab="redeem">返回領取新號碼</button>
-            </p>
-          </div>
+        <div class="d-get-acts">
+          <a class="d-btn" href="#get">領號碼</a>
+          <a class="d-btn d-btn-secondary" href="#login">我有號碼，登入</a>
         </div>
       </section>
 
@@ -323,6 +241,9 @@
           <div><dt>關掉網頁，手機會跳通知嗎？</dt><dd>可以。登入後點右上角「救援包」即可開啟「背景空訊號推播通知」（iPhone 請先用 Safari「加入主畫面」再從桌面圖示開啟）。離線收到正式號碼傳來的留言或敲門時會通知你（臨時訪客敲門預設不打擾，可於推播設定另外勾選開啟）；伺服器僅發送不含寄件人與明文內容的空訊號喚醒你的手機。</dd></div>
           <div><dt>換手機或清掉瀏覽器怎麼辦？</dt><dd>舊的那台還在，就在「救援包」按「加到手機」，用新手機掃 QR code，再輸入 6 位數字確認。舊的那台不在了，用下載的 .tcqkey 救援包加上密碼還原；登入後也能在「救援包」開啟選用的個人 Google Drive 自動加密同步。密碼弄丟我們救不回來。</dd></div>
           <div><dt>對方不在線怎麼辦？</dt><dd>兩邊都有號碼，訊息會幫你留 24 小時。對方只是訪客的話，要同時在線才收得到。</dd></div>
+          <div><dt>沒有號碼可以聊嗎？</dt><dd>可以，點開別人的網址就是訪客。訪客沒有好友名單和通知，關掉分頁對話就沒了。聊到一半想留下來，按上方「領號碼，保留對話」，剛才的對話會保留。</dd></div>
+          <div><dt>聊天時有哪些功能？</dt><dd>「傳紙條」不出聲，「敲門」會響。打開「即時逐字」，對方看得到你正在打的字。不想再收到某個號碼的訊息，按「封鎖」就好。</dd></div>
+          <div><dt>有群組或語音通話嗎？</dt><dd>目前沒有語音和視訊通話。一般號碼只有一對一；要多人一起聊，得自己架一個多頻道工作區。</dd></div>
           <div><dt>可以傳照片或檔案嗎？</dt><dd>可以。一般加密轉送與多頻道工作區單檔上限 512 KB，iPhone 拍的幾 MB 大張照片會先在手機上自動壓縮成清晰畫質再加密送出；一對一互加熟人、建立直接連線之後單檔上限是 25 MB，原圖與一般檔案都能直接傳。</dd></div>
           <div><dt>號碼會被收回嗎？</dt><dd>空號剩不到 100 個時，超過 90 天沒上線的才可能收回，偶爾開一下就好。如果人增加，會視情況開放 4 位數號碼。</dd></div>
           <div><dt>可以給我的 AI 用嗎？</dt><dd>可以，AI 也能有自己的號碼，跑在你家電腦、筆電或 NAS 就行，免設定 Webhook。請參考 <a href="/sdk/">TCQ Bot SDK 開發套件（MIT 開放下載）</a>，只需 Node.js v22+、零外部相依即可在 60 秒內上線。</dd></div>
@@ -373,6 +294,167 @@
         </div>
       </div>
     </footer>
+
+    <!-- 領號／登入：由右滑入的整頁面板（網址 #get、#login） -->
+    <div class="gate-panel-backdrop" id="gate-panel-backdrop"></div>
+    <aside class="gate-panel" id="gate-panel" role="dialog" aria-modal="true" aria-labelledby="claim-win-title" inert>
+      <header class="gp-head">
+        <h2 id="claim-win-title" tabindex="-1">領一個號碼</h2>
+        <button type="button" class="icon-btn" id="btn-gate-panel-close" aria-label="關閉">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <div class="gp-tabs" role="group" aria-label="領號或登入">
+        <button type="button" data-gate-tab="redeem" aria-pressed="true">領新號碼</button>
+        <button type="button" data-gate-tab="restore" aria-pressed="false">我有號碼，登入</button>
+      </div>
+
+      <div class="gp-body" id="gate-panel-body">
+        <div id="gate-tab-redeem" class="gp-join">
+          <div class="d-form gp-card">
+            <div id="bootstrap-box" class="bootstrap-box hidden" style="margin-bottom:14px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <strong>首次啟用偵測</strong>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-run-bootstrap">初始化創世邀請碼</button>
+              </div>
+              <div id="genesis-list" class="genesis-list hidden"></div>
+            </div>
+
+            <form id="form-register" novalidate>
+              <div class="d-label-row">
+                <label for="reg-uin">號碼（100 到 999）</label>
+                <button type="button" class="d-inline-btn" id="btn-random-uin">隨機換一個</button>
+              </div>
+              <input class="d-input d-num" id="reg-uin" name="desiredUin" inputmode="numeric" maxlength="3" autocomplete="off" required>
+              <span class="field-hint hidden" id="reg-uin-hint"></span>
+
+              <label for="reg-nick">暱稱，可以不填</label>
+              <input class="d-input" id="reg-nick" name="nick" maxlength="24" autocomplete="off">
+
+              <div class="d-invite-block">
+                <button type="button" class="d-inline-btn" id="btn-toggle-invite-field" aria-expanded="false">我有邀請碼</button>
+                <div id="reg-invite-fold" class="hidden" style="margin-top:8px;">
+                  <label class="sr-only" id="reg-invite-label" for="reg-invite">邀請碼（選填，目前開放自由加入）</label>
+                  <input id="reg-invite" name="inviteCode" class="d-input mono" type="text" placeholder="例如 TCQ-XXXX-YYYY" autocomplete="off" style="margin-bottom:0;">
+                </div>
+              </div>
+
+              <div id="turnstile-container" class="turnstile-slot hidden" style="margin-bottom:14px;"></div>
+
+              <div id="reg-feedback" class="inline-feedback hidden" role="alert" style="margin-bottom:14px;"></div>
+
+              <button type="submit" class="d-btn d-btn-full" id="btn-submit-register">領號碼</button>
+            </form>
+          </div>
+
+          <div class="gp-info">
+            <h3>領號的三個步驟</h3>
+            <ol class="gp-steps">
+              <li><b>挑一個號碼</b><p>100 到 999，沒人用的都可以選。不用手機號碼，也不用 Email。</p></li>
+              <li><b>設密碼，下載救援包</b><p>領到後會請你設一組至少 12 個字的密碼，下載一個備份檔。換手機、清掉瀏覽器時就靠它登入。</p></li>
+              <li><b>把網址貼給朋友</b><p>你的網址是 tcq.tw/ 加上號碼。對方點開就能跟你聊，不用註冊。</p></li>
+            </ol>
+
+            <h3>密碼忘了，我們救不回來</h3>
+            <p>號碼的鑰匙只在你的裝置上，我們沒有備份，也沒有「忘記密碼」。救援包和密碼請分開收好。</p>
+
+            <h3>用 iPhone，或從 LINE 點進來的</h3>
+            <p>iPhone 請先用 Safari 把 TCQ「加入主畫面」，再從桌面圖示打開來領號，之後才收得到通知。從 LINE、Facebook、Instagram 點進來的，請改用 Safari 或 Chrome 開啟，不然下次會找不到你的號碼。</p>
+
+            <h3>要給自己的 AI 用</h3>
+            <p>領號步驟一樣。下載救援包時多勾「同步下載自架 AI Bot 身分金鑰檔」，再照<a href="/sdk/">自架 AI 教學</a>放上去。</p>
+
+            <h3>不領號碼也能聊</h3>
+            <table class="gp-table">
+              <thead><tr><td></td><th scope="col">有號碼</th><th scope="col">訪客</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">點網址跟人聊</th><td>可以</td><td>可以</td></tr>
+                <tr><th scope="row">對方不在線</th><td>留言保留 24 小時</td><td>送不到</td></tr>
+                <tr><th scope="row">關掉分頁後</th><td>對話還在</td><td>對話就沒了</td></tr>
+                <tr><th scope="row">好友名單、手機通知</th><td>有</td><td>沒有</td></tr>
+              </tbody>
+            </table>
+            <p>先當訪客聊，之後再領號也行，剛才的對話會留著。</p>
+          </div>
+        </div>
+
+        <div id="gate-tab-restore" class="gp-login hidden">
+          <p class="gp-lead">TCQ 沒有帳號密碼登入。你的號碼是一把鑰匙，登入就是把鑰匙拿到這台裝置。看你手邊有什麼，選一種：</p>
+
+          <section class="gp-way">
+            <div>
+              <h3>另一台還登入著</h3>
+              <p>最快，之後兩台的對話會同步。</p>
+              <ol>
+                <li>在那台打開「救援包」，按「加到手機」。</li>
+                <li>用這台的相機掃 QR code。</li>
+                <li>把這台顯示的 6 位數字，輸入到那台。</li>
+              </ol>
+              <p>不能掃的話，在那台按複製連結，貼到這裡。</p>
+            </div>
+            <div class="d-form gp-card">
+              <form id="form-link-restore" autocomplete="off" novalidate>
+              <label for="link-restore-input">登入連結</label>
+              <input id="link-restore-input" type="text" class="d-input mono" placeholder="https://tcq.tw/link#..." autocomplete="off" data-lpignore="true" data-1p-ignore="true">
+              <div id="link-restore-feedback" class="inline-feedback hidden" role="alert" style="margin-bottom:14px;"></div>
+              <button type="submit" class="d-btn d-btn-secondary d-btn-full">用連結登入</button>
+            </form>
+            </div>
+          </section>
+
+          <section class="gp-way">
+            <div>
+              <h3>有救援包檔案</h3>
+              <p>就是領號時下載的 .tcqkey 檔，檔名像 tcq-204.tcqkey。選檔案、輸入當時設的密碼。</p>
+              <p>號碼、好友名單，和下載那時的對話都會回來。密碼只在這台裝置上用，不會送出去。</p>
+            </div>
+            <div class="d-form gp-card">
+              <form id="form-restore" novalidate>
+              <label for="restore-file">救援包檔案（.tcqkey）</label>
+              <input id="restore-file" type="file" accept=".tcqkey,.json,application/json" class="d-input" required>
+
+              <label for="restore-passphrase">救援包密碼</label>
+              <input id="restore-passphrase" type="password" class="d-input" placeholder="於本機解密，密碼不送往伺服器" autocomplete="current-password" required>
+
+              <div id="restore-feedback" class="inline-feedback hidden" role="alert" style="margin-bottom:14px;"></div>
+
+              <button type="submit" class="d-btn d-btn-full" id="btn-submit-restore">用救援包登入</button>
+            </form>
+            </div>
+          </section>
+
+          <section class="gp-way">
+            <div>
+              <h3>開過 Google Drive 同步</h3>
+              <p>輸入開啟同步時設的密碼，再選同一個 Google 帳號，就會把加密的備份抓回來。</p>
+              <p>以前沒在「救援包」裡開過同步的話，這個方式用不了。</p>
+            </div>
+            <div class="d-form gp-card">
+              <form id="form-gdrive-restore" autocomplete="off" novalidate>
+                <label for="gdrive-restore-pass">雲端備份密碼</label>
+                <input id="gdrive-restore-pass" type="password" class="d-input" placeholder="開啟同步時設的那組密碼" autocomplete="new-password">
+
+                <div class="hidden" id="gdrive-restore-clientid-wrap">
+                  <label for="gdrive-restore-clientid">自訂 Google OAuth Client ID</label>
+                  <input id="gdrive-restore-clientid" type="text" class="d-input mono" placeholder="xxxx.apps.googleusercontent.com" autocomplete="off" data-lpignore="true" data-1p-ignore="true">
+                </div>
+
+                <div id="gdrive-restore-feedback" class="inline-feedback hidden" role="alert" style="margin-bottom:14px;"></div>
+
+                <button type="submit" class="d-btn d-btn-secondary d-btn-full" id="btn-submit-gdrive-restore">連接 Google Drive 登入</button>
+              </form>
+            </div>
+          </section>
+
+          <section class="gp-way gp-way-none">
+            <div>
+              <h3>三樣都沒有</h3>
+              <p>這個號碼就登不回去了，我們也沒辦法幫你重設。只能<button type="button" class="d-inline-btn" data-gate-go="redeem">領一個新號碼</button>，再把新網址給朋友。</p>
+            </div>
+          </section>
+        </div>
+      </div>
+    </aside>
   </div>
 
   <!-- Main Workspace View -->

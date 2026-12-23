@@ -330,6 +330,9 @@ const dom = {
   btnHeroReroll: $("btn-hero-reroll"),
   btnHeroChat100: $("btn-hero-chat-100"),
   claimWinTitle: $("claim-win-title"),
+  gatePanel: $("gate-panel"),
+  gatePanelBackdrop: $("gate-panel-backdrop"),
+  btnGatePanelClose: $("btn-gate-panel-close"),
   btnToggleInviteField: $("btn-toggle-invite-field"),
   regInviteFold: $("reg-invite-fold"),
   btnFooterPrivacy: $("btn-footer-privacy"),
@@ -1200,6 +1203,63 @@ function openDrawer(title, renderFn, { keepBackupJwks = false } = {}) {
   dom.drawerPanel.setAttribute("aria-hidden", "false");
 }
 
+/* 首頁的領號／登入面板：網址 #get、#login 決定開關，手機的返回鍵也能關掉 */
+const GATE_PANEL_TABS = { "#get": "redeem", "#login": "restore" };
+let gatePanelPushed = false;
+let gatePanelOpener = null;
+
+function setGatePanelOpen(open) {
+  if (!dom.gatePanel) return;
+  const wasOpen = dom.gatePanel.classList.contains("open");
+  dom.gatePanel.classList.toggle("open", open);
+  dom.gatePanelBackdrop.classList.toggle("open", open);
+  dom.gatePanel.inert = !open;
+  document.body.classList.toggle("gate-panel-open", open);
+  if (open && !wasOpen) {
+    gatePanelOpener = document.activeElement;
+    dom.claimWinTitle.focus({ preventScroll: true });
+  } else if (!open && wasOpen) {
+    gatePanelPushed = false;
+    gatePanelOpener?.focus?.({ preventScroll: true });
+    gatePanelOpener = null;
+  }
+}
+
+function syncGatePanelFromHash() {
+  const tab = GATE_PANEL_TABS[window.location.hash];
+  const show = Boolean(tab) && !dom.gateView.classList.contains("hidden");
+  if (show) {
+    $("gate-tab-redeem").classList.toggle("hidden", tab !== "redeem");
+    $("gate-tab-restore").classList.toggle("hidden", tab !== "restore");
+    dom.claimWinTitle.textContent = tab === "restore" ? "登入你的號碼" : "領一個號碼";
+    for (const btn of dom.gatePanel.querySelectorAll("[data-gate-tab]")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.gateTab === tab));
+    }
+    $("gate-panel-body").scrollTop = 0;
+  }
+  setGatePanelOpen(show);
+}
+
+function clearGatePanelHash() {
+  if (GATE_PANEL_TABS[window.location.hash]) {
+    window.history.replaceState({}, "", window.location.pathname + window.location.search);
+  }
+}
+
+function switchGatePanelTab(tab) {
+  window.history.replaceState({}, "", tab === "restore" ? "#login" : "#get");
+  syncGatePanelFromHash();
+}
+
+function closeGatePanel() {
+  if (gatePanelPushed) {
+    window.history.back();
+    return;
+  }
+  clearGatePanelHash();
+  setGatePanelOpen(false);
+}
+
 function openPrivacyPolicyDrawer() {
   openDrawer("隱私與可見資料邊界", (body) => {
     const sec1 = document.createElement("section");
@@ -1208,7 +1268,7 @@ function openPrivacyPolicyDrawer() {
       <h4>1. 我們看不到、也不預設收集的資料</h4>
       <p class="field-hint">一般門牌互聊採裝置端端對端加密架構（X25519 金鑰協商 + AES-256-GCM 密封加密 + Ed25519 收件綁定簽章），以下資料不會以明文留存於伺服器：</p>
       <div class="kv-line"><span class="kv-key">個人對話與附件</span><span class="kv-val">發送前於瀏覽器端加密，一般門牌互聊伺服器無私鑰可解開</span></div>
-      <div class="kv-line"><span class="kv-key">好友名單與分組</span><span class="kv-val">僅儲存於你的本機瀏覽器、.tcqkey 救援包或自選綁定的個人 Google Drive</span></div>
+      <div class="kv-line"><span class="kv-key">好友名單與分組</span><span class="kv-val">完整名單只存在你的瀏覽器、.tcqkey 救援包或自選綁定的個人 Google Drive。上線時伺服器會拿到名單上的號碼（不含暱稱與分組）以回報誰在線，離線就清掉，不寫進資料庫</span></div>
       <div class="kv-line"><span class="kv-key">你的裝置</span><span class="kv-val">每台一組隨機代號與最後上線時間，用來同步對話；不含機型，14 天沒上線就刪。還沒上線的那台會各留一份加密副本，最多 24 小時</span></div>
       <div class="kv-line"><span class="kv-key">手機與電子郵件</span><span class="kv-val">領號與聊天不收（若日後使用選用的信箱寄送加密救援包，信箱僅當下轉交郵件商寄出，資料庫不存不綁定）</span></div>
     `;
@@ -1763,6 +1823,7 @@ function showGateView(initialError = "") {
 
   showFeedback(dom.gateGlobalFeedback, initialError, initialError ? "error" : "");
   loadGateInfoAndPlaza();
+  syncGatePanelFromHash();
 }
 
 function ensureTurnstileLoaded() {
@@ -2291,7 +2352,7 @@ async function handleRestoreSubmit(e) {
     showFeedback(dom.restoreFeedback, err.message || "救援包解密失敗。", "error");
   } finally {
     dom.btnSubmitRestore.disabled = false;
-    dom.btnSubmitRestore.textContent = "解密並還原門牌與對話";
+    dom.btnSubmitRestore.textContent = "用救援包登入";
   }
 }
 
@@ -2666,6 +2727,8 @@ function enterWorkspaceView() {
   const isGuest = Boolean(state.identity?.isGuest);
 
   dom.gateView.classList.add("hidden");
+  setGatePanelOpen(false);
+  clearGatePanelHash();
   if (dom.topbar) dom.topbar.classList.remove("hidden");
   dom.workspace.classList.remove("hidden");
   dom.wsPill.classList.remove("hidden");
@@ -6883,7 +6946,7 @@ function buildVaultBackupSection(
     sec.className = "drawer-section";
     sec.innerHTML = `
       <h4>${escapeHtml(headingText)}</h4>
-      <p class="field-hint">救援包包含你的 Ed25519 / X25519 私鑰、聯絡人分層、邀請碼錢包與全部對話紀錄，以 PBKDF2-HMAC-SHA256（600,000 次）與 AES-256-GCM 加密。下載完成後系統將立即把此瀏覽器內的私鑰鎖定為不可匯出（CryptoKey）防竊狀態。</p>
+      <p class="field-hint">救援包裡有你的號碼鑰匙、好友名單、邀請碼和全部對話，用你設的密碼鎖住。下載完成後，這個瀏覽器裡的鑰匙就會鎖起來，不能再匯出。</p>
       <form class="gate-form" novalidate>
         <div class="field">
           <label class="field-label">設定救援密碼（至少 12 字元）</label>
@@ -8020,7 +8083,7 @@ function buildGoogleDriveSyncSection(parentEl, activeBackupJwks = null) {
       await pushSnapshotToGoogleDriveNow({ interactive: false });
 
       showToast("已啟用 Google Drive 自動加密同步", { variant: "success" });
-      if (dom.drawerTitle?.textContent?.startsWith("歡迎入籍")) {
+      if (dom.drawerTitle?.textContent?.startsWith("領到了")) {
         openPostRegisterDrawer(state.identity.id, (state.invites || []).map((i) => i.code), activeBackupJwks);
       } else {
         openVaultDrawer();
@@ -8548,14 +8611,14 @@ function openArchivedGuestsDrawer() {
 }
 
 function openPostRegisterDrawer(uin, newInvites, backupJwks = null) {
-  openDrawer(`歡迎入籍 · 門牌 #${uin}`, (body) => {
+  openDrawer(`領到了 · #${uin}`, (body) => {
     const welcome = document.createElement("section");
     welcome.className = "drawer-section";
     welcome.innerHTML = `
       <div class="inline-feedback success">
-        你的永久門牌 <strong>#${escapeHtml(uin)}</strong> 已完成 Ed25519 簽章註冊，直連網址為 <span class="mono">${escapeHtml(window.location.origin)}/${escapeHtml(uin)}</span>。
+        <strong>#${escapeHtml(uin)}</strong> 是你的了。你的網址是 <span class="mono">${escapeHtml(window.location.origin)}/${escapeHtml(uin)}</span>，貼給朋友就能聊。
       </div>
-      <p class="field-hint">請務必現在就設定至少 12 字元密碼並下載 .tcqkey 救援包！關閉此面板後，瀏覽器中的私鑰將完全鎖定為不可匯出狀態以防範 XSS 竊取。</p>
+      <p class="field-hint">先別關掉這一頁：請現在設一組至少 12 個字的密碼，下載救援包。換手機或清掉瀏覽器時，要靠這個檔案加密碼才能登入，弄丟了我們救不回來。</p>
     `;
     body.appendChild(welcome);
 
@@ -8929,11 +8992,11 @@ function openGiftInviteDrawer() {
 
 function openGuestUpgradeDrawer(prefillInvite = "") {
   if (!state.identity?.isGuest) return;
-  openDrawer("自由領號升級正式門牌", (body) => {
+  openDrawer("領號碼，保留對話", (body) => {
     const sec = document.createElement("section");
     sec.className = "drawer-section";
     sec.innerHTML = `
-      <p class="field-hint" data-role="up-lead">系統將沿用你目前的加密金鑰領取 3 位數（100–999）永久門牌，並完整保留剛才的對話紀錄。</p>
+      <p class="field-hint" data-role="up-lead">挑一個 100 到 999 的號碼，就有自己的網址、好友名單和 24 小時離線留言。剛才的對話會留著。領到後請馬上設密碼、下載救援包，換手機時要靠它登入。</p>
       <form class="gate-form" novalidate>
         <div class="field">
           <label class="field-label">自選門牌號碼（限定 100–999，0–99 為保留號段）</label>
@@ -9183,17 +9246,15 @@ function bindGlobalEvents() {
     showGateView();
   });
 
-  // Gate Tabs & Editorial Homepage Interactive Controls
-  const activateGateTab = (target) => {
-    $("gate-tab-redeem")?.classList.toggle("hidden", target !== "redeem");
-    $("gate-tab-restore")?.classList.toggle("hidden", target !== "restore");
-    if (dom.claimWinTitle) {
-      dom.claimWinTitle.textContent = target === "restore" ? "還原既有號碼" : "領號";
-    }
-  };
-
-  for (const tabBtn of document.querySelectorAll("[data-gate-tab]")) {
-    tabBtn.addEventListener("click", () => activateGateTab(tabBtn.dataset.gateTab));
+  // 領號／登入面板與首頁互動
+  window.addEventListener("hashchange", () => {
+    if (GATE_PANEL_TABS[window.location.hash] && !dom.gatePanel.classList.contains("open")) gatePanelPushed = true;
+    syncGatePanelFromHash();
+  });
+  dom.btnGatePanelClose.addEventListener("click", closeGatePanel);
+  dom.gatePanelBackdrop.addEventListener("click", closeGatePanel);
+  for (const btn of document.querySelectorAll("[data-gate-tab], [data-gate-go]")) {
+    btn.addEventListener("click", () => switchGatePanelTab(btn.dataset.gateTab || btn.dataset.gateGo));
   }
 
   if (dom.btnHeroGo) {
@@ -9204,12 +9265,7 @@ function bindGlobalEvents() {
         e.preventDefault();
         window.history.pushState({}, "", `/${takenUin}`);
         enterInstantGuestMode(takenUin);
-        return;
       }
-      e.preventDefault();
-      activateGateTab("redeem");
-      $("get")?.scrollIntoView({ behavior: "smooth", block: "start" });
-      setTimeout(() => dom.regNick?.focus(), 320);
     });
   }
 
@@ -9525,9 +9581,9 @@ function bindGlobalEvents() {
   dom.btnDrawerClose.addEventListener("click", closeDrawer);
   dom.drawerBackdrop.addEventListener("click", closeDrawer);
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && dom.drawerPanel.classList.contains("open")) {
-      closeDrawer();
-    }
+    if (e.key !== "Escape") return;
+    if (dom.drawerPanel.classList.contains("open")) closeDrawer();
+    else if (dom.gatePanel.classList.contains("open")) closeGatePanel();
   });
 
   // Auto-reconcile any deferred pending key rotation when browser regains network connectivity
