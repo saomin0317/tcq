@@ -2,19 +2,21 @@
  * TCQ — Optional Client-Side E2EE Google Drive Auto-Sync (BYOC)
  *
  * Security & Privacy Guarantees:
- * 1. Uses ONLY `https://www.googleapis.com/auth/drive.appdata` (isolated hidden app folder;
- *    TCQ cannot view or touch any other files/photos in the user's Google Drive).
+ * 1. Uses `drive.file`: TCQ can only see files it created itself, inside a visible
+ *    "TCQ 備份" folder. Backups made before v0.10 live in the hidden app folder
+ *    (`drive.appdata`) and are moved over when that older permission is still granted.
  * 2. Zero server involvement: encrypted snapshots go directly from the user's browser
  *    to `www.googleapis.com` using 600,000-iteration PBKDF2-HMAC-SHA256 + AES-256-GCM.
  * 3. Plaintext passphrase is NEVER stored; IndexedDB stores only a non-extractable
  *    Web Crypto `CryptoKey` (`extractable: false`) plus the KDF salt.
- * 4. File names in `appDataFolder` use domain-separated SHA-256 hashes so plaintext UINs
- *    do not appear in Google Drive file metadata.
+ * 4. File names contain the TCQ number so people can recognise their own backup;
+ *    the content stays encrypted with the user's password.
  */
 
 import { toBase64Url, fromBase64Url, randomId } from "./crypto.mjs";
 
-export const GDRIVE_SCOPE = "https://www.googleapis.com/auth/drive.appdata";
+export const GDRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+export const GDRIVE_HIDDEN_SCOPE = "https://www.googleapis.com/auth/drive.appdata";
 export const GDRIVE_VAULT_FORMAT = "tcq-gdrive-vault-v1";
 export const GDRIVE_KDF_ITERATIONS = 600000;
 export const MIN_GDRIVE_KDF_ITERATIONS = 600000;
@@ -29,7 +31,7 @@ export const OAUTH_BROADCAST_CHANNEL = "tcq_gdrive_oauth_v1";
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-let memoryToken = null; // { accessToken, expiresAt }
+let memoryToken = null; // { accessToken, expiresAt, scope }
 
 /* ==========================================================================
    1. Client-Side Key Derivation & Authenticated Encryption
@@ -201,10 +203,11 @@ export function getCachedDriveAccessToken() {
     const raw = sessionStorage.getItem(SS_OAUTH_TOKEN_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (parsed?.accessToken && Number(parsed.expiresAt) - now > 30000) {
+      if (parsed?.accessToken && String(parsed.scope).includes(GDRIVE_SCOPE) && Number(parsed.expiresAt) - now > 30000) {
         memoryToken = {
           accessToken: String(parsed.accessToken),
-          expiresAt: Number(parsed.expiresAt)
+          expiresAt: Number(parsed.expiresAt),
+          scope: String(parsed.scope)
         };
         return memoryToken.accessToken;
       }
@@ -217,6 +220,11 @@ export function getCachedDriveAccessToken() {
   return "";
 }
 
+/** 目前的授權能不能讀舊版放在隱藏空間的備份 */
+export function canReadHiddenDriveFiles() {
+  return Boolean(getCachedDriveAccessToken() && memoryToken?.scope?.includes(GDRIVE_HIDDEN_SCOPE));
+}
+
 export function clearCachedDriveAccessToken() {
   memoryToken = null;
   try {
@@ -226,11 +234,12 @@ export function clearCachedDriveAccessToken() {
   }
 }
 
-function saveDriveAccessToken(accessToken, expiresInSec) {
+function saveDriveAccessToken(accessToken, expiresInSec, scope) {
   const ttlMs = Math.max(60, Number(expiresInSec) || 3599) * 1000;
   const record = {
     accessToken: String(accessToken),
-    expiresAt: Date.now() + ttlMs
+    expiresAt: Date.now() + ttlMs,
+    scope: String(scope || "")
   };
   memoryToken = record;
   try {
@@ -263,7 +272,7 @@ export function setStoredCustomClientId(clientId) {
   return clean;
 }
 
-export function authorizeGoogleDrivePopup({ clientId, prompt = "select_account" } = {}) {
+export function authorizeGoogleDrivePopup({ clientId, prompt = "select_account", includeHidden = false } = {}) {
   const cleanClientId = String(clientId || "").trim();
   if (!cleanClientId) {
     return Promise.reject(
@@ -289,7 +298,8 @@ export function authorizeGoogleDrivePopup({ clientId, prompt = "select_account" 
   authUrl.searchParams.set("client_id", cleanClientId);
   authUrl.searchParams.set("redirect_uri", redirectUri);
   authUrl.searchParams.set("response_type", "token");
-  authUrl.searchParams.set("scope", GDRIVE_SCOPE);
+  authUrl.searchParams.set("scope", includeHidden ? `${GDRIVE_SCOPE} ${GDRIVE_HIDDEN_SCOPE}` : GDRIVE_SCOPE);
+  // 以前授權過隱藏空間的人，這次拿到的權限會一併包含，才搬得動舊備份
   authUrl.searchParams.set("include_granted_scopes", "true");
   authUrl.searchParams.set("state", stateNonce);
   if (prompt) {
@@ -336,7 +346,11 @@ export function authorizeGoogleDrivePopup({ clientId, prompt = "select_account" 
         reject(new Error(data.error || "Google Drive 授權未完成"));
         return;
       }
-      const token = saveDriveAccessToken(data.accessToken, data.expiresIn);
+      if (!String(data.scope).includes(GDRIVE_SCOPE)) {
+        reject(new Error("Google 沒有給存檔權限。請再試一次，並勾選允許 TCQ 存取它自己建立的檔案"));
+        return;
+      }
+      const token = saveDriveAccessToken(data.accessToken, data.expiresIn, data.scope);
       resolve(token);
     };
 
@@ -380,7 +394,7 @@ export function authorizeGoogleDrivePopup({ clientId, prompt = "select_account" 
 }
 
 /* ==========================================================================
-   3. Direct Google Drive REST API v3 (`spaces=appDataFolder` Only)
+   3. Direct Google Drive REST API v3
    ========================================================================== */
 
 async function driveFetch(accessToken, url, init = {}) {
@@ -406,19 +420,32 @@ async function driveFetch(accessToken, url, init = {}) {
       err.authExpired = true;
       throw err;
     }
-    throw new Error(`Google Drive 拒絕存取（請確認已勾選專屬應用程式資料權限）：${detail || "HTTP 403"}`);
+    throw new Error(`Google Drive 拒絕存取（請確認已勾選存檔權限）：${detail || "HTTP 403"}`);
   }
 
   return res;
 }
 
-export async function listAppDataFiles(accessToken) {
-  const url = new URL("https://www.googleapis.com/drive/v3/files");
-  url.searchParams.set("spaces", "appDataFolder");
+const DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files";
+const DRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files";
+const FOLDER_NAME = "TCQ 備份";
+const FOLDER_MIME = "application/vnd.google-apps.folder";
+const FILE_KINDS = {
+  vault: { tcqType: "idvault-v1", name: (uin) => `TCQ ${uin} 號碼備份.tcqkey` },
+  data: { tcqType: "datasync-v1", name: (uin) => `TCQ ${uin} 對話同步.json` }
+};
+
+export function driveFolderUrl(folderId) {
+  return folderId ? `https://drive.google.com/drive/folders/${encodeURIComponent(folderId)}` : "";
+}
+
+async function listFiles(accessToken, space) {
+  const url = new URL(DRIVE_FILES_URL);
+  url.searchParams.set("spaces", space);
+  url.searchParams.set("q", "trashed = false");
   url.searchParams.set("pageSize", "100");
   url.searchParams.set("orderBy", "modifiedTime desc");
-  url.searchParams.set("fields", "files(id,name,modifiedTime,size,appProperties)");
-
+  url.searchParams.set("fields", "files(id,name,mimeType,modifiedTime,parents,appProperties)");
   const res = await driveFetch(accessToken, url.toString());
   if (!res.ok) {
     throw new Error(`讀取 Google Drive 備份清單失敗（HTTP ${res.status}）`);
@@ -427,115 +454,117 @@ export async function listAppDataFiles(accessToken) {
   return Array.isArray(data.files) ? data.files : [];
 }
 
-export async function findAppDataFileByName(accessToken, fileName) {
-  const files = await listAppDataFiles(accessToken);
-  return files.find((f) => f.name === fileName) || null;
+/** 找這個號碼的備份。看檔案標記而不看檔名，使用者改名或搬走都找得到；丟進垃圾桶就當作沒有 */
+export async function findDriveBackup(accessToken, uin) {
+  const files = await listFiles(accessToken, "drive");
+  const pick = (kind) =>
+    files.find((f) => f.appProperties?.tcqType === FILE_KINDS[kind].tcqType && f.appProperties?.tcqUin === String(uin)) || null;
+  const vault = pick("vault");
+  const data = pick("data");
+  const folder = files.find((f) => f.appProperties?.tcqType === "folder-v1");
+  return { vault, data, folderId: vault?.parents?.[0] || data?.parents?.[0] || folder?.id || "" };
 }
 
-export async function listAppDataIdentityVaultFiles(accessToken) {
-  const files = await listAppDataFiles(accessToken);
-  return files.filter(
-    (f) =>
-      f.appProperties?.tcqType === "idvault-v1" ||
-      (typeof f.name === "string" && f.name.startsWith("tcq-idvault-"))
+/** 登入時還不知道號碼，所以列出全部的號碼備份（新的排前面） */
+export async function listDriveVaults(accessToken) {
+  const visible = (await listFiles(accessToken, "drive")).filter((f) => f.appProperties?.tcqType === FILE_KINDS.vault.tcqType);
+  if (!canReadHiddenDriveFiles()) return visible;
+  const hidden = (await listFiles(accessToken, "appDataFolder")).filter(
+    (f) => f.appProperties?.tcqType === FILE_KINDS.vault.tcqType || f.name?.startsWith("tcq-idvault-")
   );
+  return [...visible, ...hidden];
 }
 
-export async function downloadAppDataJson(accessToken, fileId) {
-  const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
-  const res = await driveFetch(accessToken, url);
-  if (res.status === 404) {
-    const err = new Error("找不到指定的雲端備份檔");
-    err.notFound = true;
-    throw err;
-  }
+/** 清單偶爾會慢半拍，說「不見了」之前直接問這個檔案 */
+export async function isDriveFileGone(accessToken, fileId) {
+  if (!fileId) return true;
+  const res = await driveFetch(accessToken, `${DRIVE_FILES_URL}/${encodeURIComponent(fileId)}?fields=id,trashed`);
+  if (res.status === 404) return true;
+  return res.ok && (await res.json()).trashed === true;
+}
+
+export async function downloadDriveJson(accessToken, fileId) {
+  const res = await driveFetch(accessToken, `${DRIVE_FILES_URL}/${encodeURIComponent(fileId)}?alt=media`);
   if (!res.ok) {
     throw new Error(`下載雲端備份檔失敗（HTTP ${res.status}）`);
   }
-  const text = await res.text();
   try {
-    return JSON.parse(text);
+    return JSON.parse(await res.text());
   } catch {
     throw new Error("雲端備份檔 JSON 解析失敗");
   }
 }
 
-export async function upsertAppDataJson(
-  accessToken,
-  { existingFileId = "", fileName, jsonObj, appProperties = {} }
-) {
-  const bodyStr = JSON.stringify(jsonObj);
-
-  // Fast path: update existing file by fileId via media PATCH
-  if (existingFileId) {
-    const patchUrl =
-      `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingFileId)}` +
-      `?uploadType=media&fields=id,name,modifiedTime`;
-    const patchRes = await driveFetch(accessToken, patchUrl, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json; charset=UTF-8" },
-      body: bodyStr
-    });
-    if (patchRes.ok) {
-      return patchRes.json();
-    }
-    if (patchRes.status !== 404) {
-      throw new Error(`更新 Google Drive 備份檔失敗（HTTP ${patchRes.status}）`);
-    }
-  }
-
-  // Check if file already exists by name (avoid duplicate files in appDataFolder)
-  const found = await findAppDataFileByName(accessToken, fileName);
-  if (found?.id) {
-    const patchUrl =
-      `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(found.id)}` +
-      `?uploadType=media&fields=id,name,modifiedTime`;
-    const patchRes = await driveFetch(accessToken, patchUrl, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json; charset=UTF-8" },
-      body: bodyStr
-    });
-    if (!patchRes.ok) {
-      throw new Error(`覆寫 Google Drive 備份檔失敗（HTTP ${patchRes.status}）`);
-    }
-    return patchRes.json();
-  }
-
-  // Create new file inside hidden `appDataFolder` via multipart/related
-  const boundary = `tcq_mp_${randomId(16)}`;
-  const metadata = {
-    name: fileName,
-    parents: ["appDataFolder"],
-    mimeType: "application/json",
-    appProperties
-  };
-  const multipartBody =
-    `--${boundary}\r\n` +
-    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-    `${JSON.stringify(metadata)}\r\n` +
-    `--${boundary}\r\n` +
-    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-    `${bodyStr}\r\n` +
-    `--${boundary}--`;
-
-  const createUrl =
-    "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,modifiedTime";
-  const createRes = await driveFetch(accessToken, createUrl, {
+async function createFolder(accessToken) {
+  const res = await driveFetch(accessToken, `${DRIVE_FILES_URL}?fields=id`, {
     method: "POST",
-    headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
-    body: multipartBody
+    headers: { "Content-Type": "application/json; charset=UTF-8" },
+    body: JSON.stringify({ name: FOLDER_NAME, mimeType: FOLDER_MIME, appProperties: { tcqType: "folder-v1" } })
   });
-  if (!createRes.ok) {
-    throw new Error(`建立 Google Drive 備份檔失敗（HTTP ${createRes.status}）`);
-  }
-  return createRes.json();
+  if (!res.ok) throw new Error(`建立 Google Drive 資料夾失敗（HTTP ${res.status}）`);
+  return (await res.json()).id;
 }
 
-export async function deleteAppDataFile(accessToken, fileId) {
+/** 寫入一份備份。found 是剛查到的 findDriveBackup 結果，寫完會一起更新 */
+export async function saveDriveFile(accessToken, uin, kind, jsonObj, found) {
+  const body = JSON.stringify(jsonObj);
+  if (found[kind]?.id) {
+    const res = await driveFetch(
+      accessToken,
+      `${DRIVE_UPLOAD_URL}/${encodeURIComponent(found[kind].id)}?uploadType=media&fields=id`,
+      { method: "PATCH", headers: { "Content-Type": "application/json; charset=UTF-8" }, body }
+    );
+    if (!res.ok) throw new Error(`更新 Google Drive 備份檔失敗（HTTP ${res.status}）`);
+    return found[kind].id;
+  }
+
+  if (!found.folderId) found.folderId = await createFolder(accessToken);
+  const boundary = `tcq_mp_${randomId(16)}`;
+  const metadata = {
+    name: FILE_KINDS[kind].name(uin),
+    parents: [found.folderId],
+    mimeType: "application/json",
+    appProperties: { tcqType: FILE_KINDS[kind].tcqType, tcqUin: String(uin) }
+  };
+  const res = await driveFetch(accessToken, `${DRIVE_UPLOAD_URL}?uploadType=multipart&fields=id`, {
+    method: "POST",
+    headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+    body:
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n` +
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${body}\r\n--${boundary}--`
+  });
+  if (!res.ok) throw new Error(`建立 Google Drive 備份檔失敗（HTTP ${res.status}）`);
+  found[kind] = { id: (await res.json()).id };
+  return found[kind].id;
+}
+
+export async function deleteDriveFile(accessToken, fileId) {
   if (!fileId) return;
-  const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`;
-  const res = await driveFetch(accessToken, url, { method: "DELETE" });
+  const res = await driveFetch(accessToken, `${DRIVE_FILES_URL}/${encodeURIComponent(fileId)}`, { method: "DELETE" });
   if (!res.ok && res.status !== 404) {
     throw new Error(`刪除雲端備份檔失敗（HTTP ${res.status}）`);
   }
+}
+
+/* v0.10 以前的備份放在硬碟裡看不到的隱藏空間 */
+
+async function findHiddenBackup(accessToken, uin) {
+  if (!canReadHiddenDriveFiles()) return {};
+  const [vaultName, dataName] = await Promise.all([computeDriveIdVaultFileName(uin), computeDriveDataFileName(uin)]);
+  const files = await listFiles(accessToken, "appDataFolder");
+  return { vault: files.find((f) => f.name === vaultName), data: files.find((f) => f.name === dataName) };
+}
+
+/** 把隱藏空間的舊備份複製到看得到的資料夾；內容本來就鎖著，不用密碼。舊檔先留著 */
+export async function copyHiddenBackup(accessToken, uin, found) {
+  const hidden = await findHiddenBackup(accessToken, uin);
+  for (const kind of ["vault", "data"]) {
+    if (!hidden[kind] || found[kind]) continue;
+    await saveDriveFile(accessToken, uin, kind, await downloadDriveJson(accessToken, hidden[kind].id), found);
+  }
+}
+
+export async function deleteHiddenBackup(accessToken, uin) {
+  const hidden = await findHiddenBackup(accessToken, uin);
+  for (const f of [hidden.vault, hidden.data]) await deleteDriveFile(accessToken, f?.id);
 }

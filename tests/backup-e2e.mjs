@@ -11,6 +11,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { chromium } from "playwright-core";
 import { checkBackupPassword, decryptRescueVault } from "../public/crypto.mjs";
+import { computeDriveDataFileName, computeDriveIdVaultFileName } from "../public/gdrive-sync.mjs";
 
 const BASE = process.env.TCQ_URL;
 const MAIL = process.env.MOCK_EMAIL_CAPTURE_URL;
@@ -25,38 +26,58 @@ async function step(name, fn) {
   console.log(`[PASS] ${name} (${Date.now() - t}ms)`);
 }
 
-/** 一個假的 Google 帳號：授權頁直接放行，檔案存在記憶體 */
+const FILE = "https://www.googleapis.com/auth/drive.file";
+const HIDDEN = "https://www.googleapis.com/auth/drive.appdata";
+
+/** 一個假的 Google 帳號：授權頁直接放行，檔案存在記憶體；granted 記得以前給過的權限 */
 function fakeGoogle() {
   const files = new Map();
+  const granted = new Set();
   let seq = 0;
+  let clock = Date.now();
   const cors = { "access-control-allow-origin": "*", "access-control-allow-headers": "*", "access-control-allow-methods": "*" };
   const attach = async (ctx) => {
     await ctx.addInitScript(() => localStorage.setItem("tcq_gdrive_client_id_v1", "test.apps.googleusercontent.com"));
     await ctx.route("https://accounts.google.com/**", (route) => {
       const u = new URL(route.request().url());
-      const back = `${u.searchParams.get("redirect_uri")}#access_token=fake&expires_in=3599&scope=${encodeURIComponent(u.searchParams.get("scope"))}&state=${encodeURIComponent(u.searchParams.get("state"))}`;
+      u.searchParams.get("scope").split(" ").forEach((x) => granted.add(x));
+      const back = `${u.searchParams.get("redirect_uri")}#access_token=fake&expires_in=3599&scope=${encodeURIComponent([...granted].join(" "))}&state=${encodeURIComponent(u.searchParams.get("state"))}`;
       return route.fulfill({ contentType: "text/html", body: `<script>location.replace(${JSON.stringify(back)})</script>` });
     });
     await ctx.route("https://www.googleapis.com/**", (route) => {
       const req = route.request();
       const u = new URL(req.url());
-      const json = (data) => route.fulfill({ status: 200, headers: cors, contentType: "application/json", body: JSON.stringify(data) });
+      const json = (data, status = 200) => route.fulfill({ status, headers: cors, contentType: "application/json", body: JSON.stringify(data) });
       if (req.method() === "OPTIONS") return route.fulfill({ status: 204, headers: cors });
       const id = u.pathname.split("/files/")[1];
-      if (req.method() === "GET" && !id) return json({ files: [...files.values()].map(({ body, ...f }) => ({ ...f, size: body.length })) });
-      if (req.method() === "GET") return route.fulfill({ status: 200, headers: cors, body: files.get(id).body });
+      if (id && !files.has(id)) return json({}, 404);
+      const add = (meta, body) => {
+        const f = { id: `f${++seq}`, space: "drive", trashed: false, modifiedTime: new Date(++clock).toISOString(), ...meta, body };
+        files.set(f.id, f);
+        return json({ id: f.id });
+      };
+      if (req.method() === "GET" && !id) {
+        const space = u.searchParams.get("spaces");
+        if (!granted.has(space === "drive" ? FILE : HIDDEN)) return json({ error: { message: "insufficient scope" } }, 403);
+        const list = [...files.values()].filter((f) => f.space === space && !f.trashed);
+        return json({ files: list.sort((x, y) => y.modifiedTime.localeCompare(x.modifiedTime)).map(({ body: _body, ...f }) => f) });
+      }
+      if (req.method() === "GET") return u.searchParams.get("alt") ? route.fulfill({ status: 200, headers: cors, body: files.get(id).body }) : json({ id, trashed: files.get(id).trashed });
+      if (req.method() === "DELETE") {
+        files.delete(id);
+        return route.fulfill({ status: 204, headers: cors });
+      }
       if (req.method() === "PATCH") {
-        files.get(id).body = req.postData();
+        Object.assign(files.get(id), { body: req.postData(), modifiedTime: new Date(++clock).toISOString() });
         return json({ id });
       }
-      const parts = req.postData().split(/\r\n--[^\r]+\r\n|--tcq_mp_[^\r]+\r\n/).filter(Boolean).map((p) => p.split("\r\n\r\n")[1]);
-      const meta = JSON.parse(parts[0]);
-      const newId = `f${++seq}`;
-      files.set(newId, { id: newId, name: meta.name, appProperties: meta.appProperties, body: parts[1].split("\r\n--")[0] });
-      return json({ id: newId });
+      if (!u.pathname.startsWith("/upload")) return add(JSON.parse(req.postData()), "");
+      const parts = req.postData().split(/--tcq_mp_[^\r]+(?:\r\n|$)/).filter(Boolean).map((x) => x.split("\r\n\r\n")[1].replace(/\r\n$/, ""));
+      return add(JSON.parse(parts[0]), parts[1]);
     });
   };
-  return { files, attach };
+  const named = () => [...files.values()].filter((f) => f.space === "drive" && !f.trashed).map((f) => f.name).sort();
+  return { files, granted, named, attach };
 }
 
 async function shot(page, name) {
@@ -185,7 +206,14 @@ async function main() {
         await connected(page, uin);
         await page.context().close();
       }
-      assert.equal(google.files.size, 2, "雲端應有號碼鑰匙與對話各一份");
+      assert.deepEqual(google.named(), ["TCQ 備份", `TCQ ${uin} 號碼備份.tcqkey`, `TCQ ${uin} 對話同步.json`].sort(), "硬碟裡應看得到資料夾與兩個檔案");
+      const folder = [...google.files.values()].find((f) => f.name === "TCQ 備份");
+      for (const f of google.files.values()) if (f !== folder) assert.deepEqual(f.parents, [folder.id], "檔案應在資料夾裡");
+      assert.equal(await phone.locator(".backup-drive-link").first().getAttribute("href"), `https://drive.google.com/drive/folders/${folder.id}`);
+      const fromDrive = await device("硬碟下載的檔案");
+      await loginWithFile(fromDrive, Buffer.from([...google.files.values()].find((f) => f.name.endsWith(".tcqkey")).body));
+      await connected(fromDrive, uin);
+      await fromDrive.context().close();
       const viaDrive = await device("Drive 登入", mobile);
       await viaDrive.goto(`${BASE}/#login`);
       await viaDrive.locator("#gdrive-restore-pass").fill(PASS);
@@ -213,6 +241,58 @@ async function main() {
       await viaDrive.locator("#btn-submit-gdrive-restore").click();
       await connected(viaDrive, uin);
       await viaDrive.context().close();
+    });
+
+    await step("K-3b. 號碼備份被使用者丟進垃圾桶：下次同步會提醒，重新備份就好", async () => {
+      await phone.locator("#btn-drawer-close").click();
+      [...google.files.values()].find((f) => f.name.endsWith(".tcqkey")).trashed = true;
+      await phone.locator("#btn-roster-vault").click();
+      await phone.locator('[data-role="gd-push"]').click();
+      await phone.locator("#backup-banner-text", { hasText: "Google Drive 裡的備份不見了" }).waitFor();
+      await shot(phone, "11-drive-missing");
+      await phone.locator("#backup-pass").fill("other482x");
+      await phone.locator('input[name="toFile"]').uncheck();
+      await backup(phone);
+      await phone.getByText("備份好了").waitFor();
+      assert.ok(await phone.locator("#backup-banner").isHidden());
+      assert.equal(google.named().length, 3, "應沿用同一個資料夾");
+    });
+
+    await step("K-3c. 舊版隱藏空間的備份：新裝置照樣能登入並複製到資料夾，重新備份後清掉隱藏那份", async () => {
+      const [vaultName, dataName] = [await computeDriveIdVaultFileName(uin), await computeDriveDataFileName(uin)];
+      const toHidden = () => {
+        for (const f of [...google.files.values()]) {
+          if (f.trashed || f.name === "TCQ 備份") google.files.delete(f.id);
+          else Object.assign(f, { space: "appDataFolder", parents: [], name: f.name.endsWith(".tcqkey") ? vaultName : dataName });
+        }
+      };
+      toHidden();
+      google.granted.clear(); // 從沒給過隱藏空間權限的瀏覽器：第一次找不到，再按一次才問
+      const page = await device("舊備份登入", mobile);
+      await page.goto(`${BASE}/#login`);
+      await page.locator("#gdrive-restore-pass").fill("other482x");
+      await page.locator("#btn-submit-gdrive-restore").click();
+      await page.locator("#gdrive-restore-feedback", { hasText: "請再按一次" }).waitFor();
+      await page.locator("#btn-submit-gdrive-restore").click();
+      await connected(page, uin);
+      for (let i = 0; i < 40 && google.named().length < 3; i++) await new Promise((r) => setTimeout(r, 100));
+      assert.equal(google.named().length, 3, "應複製到看得到的資料夾");
+      const hidden = () => [...google.files.values()].filter((f) => f.space === "appDataFolder").length;
+      assert.equal(hidden(), 2, "重新備份前隱藏那份要留著");
+      await page.locator("#btn-roster-vault").click();
+      await page.locator("#backup-pass").fill("other482x");
+      await page.locator('input[name="toFile"]').uncheck();
+      await backup(page);
+      await page.getByText("備份好了").waitFor();
+      assert.equal(hidden(), 0, "存好後應清掉隱藏那份");
+      assert.equal(google.named().length, 3);
+      const again = await device("搬完後登入");
+      await again.goto(`${BASE}/#login`);
+      await again.locator("#gdrive-restore-pass").fill("other482x");
+      await again.locator("#btn-submit-gdrive-restore").click();
+      await connected(again, uin);
+      await again.context().close();
+      await page.context().close();
     });
 
     await step("K-4. 選「先聊」會留提醒，重新整理還在，事後備份完就消失", async () => {

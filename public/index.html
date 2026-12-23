@@ -291,7 +291,7 @@
           </div>
           <div>
             <dt>本機加鎖備份（PBKDF2 60 萬次迭代）</dt>
-            <dd>下載的 <code>.tcqkey</code> 備份檔與個人 Google Drive 隱藏應用程式空間（<code>drive.appdata</code>）備份，都先在瀏覽器內用你的密碼衍生 <code>AES-256-GCM</code> 金鑰鎖好才寫入。</dd>
+            <dd>下載的 <code>.tcqkey</code> 備份檔與存在你 Google Drive「TCQ 備份」資料夾的備份，都先在瀏覽器內用你的密碼衍生 <code>AES-256-GCM</code> 金鑰鎖好才寫入。</dd>
           </div>
           <div>
             <dt>極薄密文中繼與 WebRTC 點對點直傳</dt>
@@ -444,7 +444,7 @@
                 <li>輸入當時設的備份密碼。</li>
                 <li>按「連接 Google Drive 登入」，選當時用的 Google 帳號。</li>
               </ol>
-              <p>如果說找不到號碼鑰匙，代表當時只備份了對話，請改用方法 3。</p>
+              <p>連不上的話，也可以自己打開 Google Drive 的「TCQ 備份」資料夾，下載檔名有「號碼備份」的檔案，用方法 3 登入。</p>
             </div>
             <div class="d-form gp-card">
               <form id="form-gdrive-restore" autocomplete="off" novalidate>
@@ -466,7 +466,7 @@
           <section class="gp-way">
             <div>
               <h3>3. 有備份檔：選檔案登入</h3>
-              <p>檔名像 tcq-204.tcqkey，是備份時下載的那個。寄到 Email 的，先從信裡把附件存下來。</p>
+              <p>檔名像 tcq-204.tcqkey，是備份時下載的那個。在 Email 或 Google Drive 裡的，先下載下來。</p>
               <p data-device-only="phone">檔案在電腦的話，先傳到手機，存進「檔案」或下載資料夾再選。</p>
               <p data-device-only="computer" class="hidden">通常在「下載」資料夾。檔案在手機的話，先傳到這台電腦。</p>
               <p>號碼、好友名單，和備份那時的對話都會回來。</p>

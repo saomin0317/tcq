@@ -110,16 +110,16 @@ function finish(payload, titleText, descText) {
     return;
   }
 
-  if (!grantedScope.includes("drive.appdata")) {
+  if (!grantedScope.includes("/auth/drive.")) {
     finish(
       {
         type: "tcq-gdrive-oauth-result",
         ok: false,
         state: returnedState,
-        error: "請勾選允許存取應用程式專屬資料夾（drive.appdata）權限"
+        error: "Google 沒有給存檔權限。請再試一次，並勾選允許 TCQ 存取它自己建立的檔案"
       },
-      "缺少專屬備份空間權限",
-      "未勾選應用程式專屬隱藏資料夾權限，無法寫入加密備份。請回到 TCQ 重新授權並勾選該項目。"
+      "沒有拿到存檔權限",
+      "請回到 TCQ 再試一次，並勾選允許 TCQ 存取它自己建立的檔案。"
     );
     return;
   }
@@ -130,7 +130,8 @@ function finish(payload, titleText, descText) {
       ok: true,
       state: returnedState,
       accessToken,
-      expiresIn
+      expiresIn,
+      scope: grantedScope
     },
     "Google Drive 已連接",
     "已完成授權，此視窗將自動關閉（若在手機瀏覽器未自動關閉，請直接切回原 TCQ 分頁）。"

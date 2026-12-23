@@ -1,6 +1,6 @@
 # TCQ — 端對端加密陪伴通訊與開放 AI 節點平台
 
-2026-12-23 · 安全加固與開放原始碼版（v0.9.5）
+2026-12-23 · 安全加固與開放原始碼版（v0.10.0）
 
 ---
 
@@ -89,7 +89,7 @@
 - [x] 自架加密 AI Bot 極簡 Node.js SDK（公開下載頁 `/sdk/`）與 `#100` 雲端 7×24 常駐示範節點
 
 ### Phase 2：進階陪伴與企業自架擴充
-- [x] 個人 Google Drive 自動加密同步備份（`drive.appdata` 專屬隱藏空間 + 本機 `PBKDF2-SHA256` / `AES-256-GCM` 直傳，官方零經手）
+- [x] 個人 Google Drive 自動加密同步備份（看得到的「TCQ 備份」資料夾，權限只限 TCQ 自己建立的檔案 `drive.file` + 本機 `PBKDF2-SHA256` / `AES-256-GCM` 直傳，官方零經手）
 - [x] Email 自動寄送前端加密救援包（`POST /api/email-vault` 強制檢驗 `tcq-rescue-vault-v2` 密文結構，支援 Resend / Brevo / SendGrid / Webhook，即寄即忘、伺服器不留存信箱亦不綁定帳號）
 - [x] Web Push 手機背景空訊號推播通知（原生 Web Crypto RFC 8292 VAPID `ES256` 簽章 ＋ `Content-Length: 0` 零明文空訊號喚醒推播，防 SSRF 白名單與 `410` 自動清理）
 - [x] 公司自架 Slack 式多頻道工作區節點套件（`workspace/company-workspace-hub.mjs`，採用 Node.js v22.5+ 內建 `node:sqlite` 零外部相依 ＋ 前端原生多頻道頁籤切換、頻道照片／檔案共享與歷史回補）

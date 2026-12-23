@@ -38,18 +38,21 @@ import {
   encryptDriveSyncSnapshot,
   decryptDriveSyncSnapshotWithKey,
   unlockDriveSyncSnapshotWithPassphrase,
-  computeDriveDataFileName,
-  computeDriveIdVaultFileName,
   getCachedDriveAccessToken,
   clearCachedDriveAccessToken,
   getStoredCustomClientId,
   setStoredCustomClientId,
   authorizeGoogleDrivePopup,
-  findAppDataFileByName,
-  listAppDataIdentityVaultFiles,
-  downloadAppDataJson,
-  upsertAppDataJson,
-  deleteAppDataFile
+  canReadHiddenDriveFiles,
+  driveFolderUrl,
+  findDriveBackup,
+  listDriveVaults,
+  downloadDriveJson,
+  isDriveFileGone,
+  saveDriveFile,
+  deleteDriveFile,
+  copyHiddenBackup,
+  deleteHiddenBackup
 } from "./gdrive-sync.mjs";
 
 import {
@@ -1219,7 +1222,9 @@ function renderBackupBanner() {
   const show = needsBackup();
   dom.backupBanner.classList.toggle("hidden", !show);
   if (show) {
-    dom.backupBannerText.textContent = `還沒備份。換手機或清掉瀏覽器，${getUinLabel(state.identity.id)} 就回不來了。`;
+    dom.backupBannerText.textContent = gdriveCfg?.vaultMissing
+      ? "Google Drive 裡的備份不見了，請重新備份一次。"
+      : `還沒備份。換手機或清掉瀏覽器，${getUinLabel(state.identity.id)} 就回不來了。`;
   }
   dom.workspace.classList.toggle("has-guest-banner", show || Boolean(state.identity?.isGuest));
 }
@@ -7037,9 +7042,11 @@ class DrivePasswordMismatch extends Error {}
 
 /** 換鑰前先確認 Google Drive 這邊沒問題，並備妥同步用的金鑰 */
 async function prepareDriveBackup(token, password, replaceRemote) {
-  const existing = await findAppDataFileByName(token, await computeDriveDataFileName(state.identity.id));
-  if (existing?.id && !replaceRemote) {
-    const env = await downloadAppDataJson(token, existing.id);
+  const uin = state.identity.id;
+  const found = await findDriveBackup(token, uin);
+  await copyHiddenBackup(token, uin, found);
+  if (found.data && !replaceRemote) {
+    const env = await downloadDriveJson(token, found.data.id);
     let unlocked;
     try {
       unlocked = await unlockDriveSyncSnapshotWithPassphrase(env, password);
@@ -7047,35 +7054,32 @@ async function prepareDriveBackup(token, password, replaceRemote) {
       throw new DrivePasswordMismatch("你的 Google Drive 裡已經有備份，用的是另一組密碼。");
     }
     await mergeCloudSnapshotIntoCurrentState(unlocked.snapshot);
-    return { ...unlocked, remoteDataFileId: existing.id };
+    return { ...unlocked, found };
   }
-  return { ...(await deriveNonExtractableSyncKey(password)), remoteDataFileId: existing?.id || "" };
+  return { ...(await deriveNonExtractableSyncKey(password)), found };
 }
 
 async function saveBackupToDrive(token, drive, vault) {
   // 自動同步若正在寫，等它寫完，免得舊密碼的內容蓋回來
   for (let i = 0; gdriveSyncInFlight && i < 100; i++) await new Promise((r) => setTimeout(r, 100));
-  const fileName = await computeDriveIdVaultFileName(state.identity.id);
-  const existing = await findAppDataFileByName(token, fileName);
-  const saved = await upsertAppDataJson(token, {
-    existingFileId: existing?.id || "",
-    fileName,
-    jsonObj: vault,
-    appProperties: { tcqType: "idvault-v1" }
-  });
+  const uin = state.identity.id;
+  const vaultId = await saveDriveFile(token, uin, "vault", vault, drive.found);
   gdriveCfg = {
     enabled: true,
-    uin: state.identity.id,
+    uin,
     saltB64: drive.saltB64,
     iterations: drive.iterations,
     syncKey: drive.syncKey,
-    remoteDataFileId: drive.remoteDataFileId,
     hasRemoteIdVault: true,
-    remoteIdVaultFileId: saved?.id || existing?.id || "",
+    visible: true,
+    folderId: drive.found.folderId,
     lastSyncedAt: 0
   };
   await saveGdriveSyncConfig();
-  if (!(await pushSnapshotToGoogleDriveNow({ interactive: false }))) throw new Error("對話沒有上傳，請再試一次");
+  if (!(await pushSnapshotToGoogleDriveNow({ found: drive.found }))) throw new Error("對話沒有上傳，請再試一次");
+  // 讀回來確認真的存好了，才清掉以前放在隱藏空間的那份
+  if ((await downloadDriveJson(token, vaultId)).ct !== vault.ct) throw new Error("存進去的內容不對，請再試一次");
+  await deleteHiddenBackup(token, uin).catch(() => {});
 }
 
 /** 信件附件上限 240 KB：先拿掉照片與檔案，還是太大就只留號碼和好友 */
@@ -7159,7 +7163,9 @@ async function performBackup({ password, toFile, toDrive, email, botJson, replac
     );
   }
   if (drive) {
-    await attempt("已存到你的 Google Drive（隱藏空間，硬碟裡看不到檔案），之後會自動更新", "Google Drive 沒有存成功", () => saveBackupToDrive(token, drive, vault));
+    await attempt("已存到你的 Google Drive，在「TCQ 備份」資料夾，之後會自動更新", "Google Drive 沒有存成功", () =>
+      saveBackupToDrive(token, drive, vault)
+    );
   }
   if (email) {
     await attempt(`已寄到 ${email}，請去信箱確認有收到（也看一下垃圾信）`, "Email 沒有寄成功", async () =>
@@ -7197,7 +7203,7 @@ function buildBackupForm(parentEl, { showBotKey = false, onDone = null } = {}) {
       <fieldset class="backup-places">
         <legend class="field-label">備份放哪裡（可以多選）</legend>
         <label><input type="checkbox" name="toFile" checked> <span>下載成檔案</span></label>
-        <label class="hidden" data-role="drive-opt"><input type="checkbox" name="toDrive"> <span>存到我的 Google Drive<small>換裝置最方便，對話也會自動更新。存在隱藏空間，硬碟裡看不到檔案</small></span></label>
+        <label class="hidden" data-role="drive-opt"><input type="checkbox" name="toDrive"> <span>存到我的 Google Drive<small>換裝置最方便，對話也會自動更新。放在「TCQ 備份」資料夾，請不要刪掉</small></span></label>
         <label class="hidden" data-role="email-opt"><input type="checkbox" name="toEmail"> <span>寄到我的 Email<small>寄出後我們不留信箱</small></span></label>
         <input type="email" name="email" class="input hidden" placeholder="name@example.com" autocomplete="email" aria-label="收件 Email">
       </fieldset>
@@ -7311,11 +7317,17 @@ function buildBackupForm(parentEl, { showBotKey = false, onDone = null } = {}) {
   return sec;
 }
 
+function driveFolderLink() {
+  const href = driveFolderUrl(gdriveCfg?.folderId);
+  return href ? `<a class="btn backup-drive-link" href="${escapeHtml(href)}" target="_blank" rel="noopener">在 Google Drive 打開看看</a>` : "";
+}
+
 function renderBackupDone(sec, results, onDone) {
   const url = `${window.location.origin}/${state.identity.id}`;
   sec.innerHTML = `
     <h4 tabindex="-1">備份好了</h4>
     <ul class="backup-done">${results.map((r) => `<li>${escapeHtml(r.text)}</li>`).join("")}</ul>
+    ${results.some((r) => r.text.startsWith("已存到")) ? driveFolderLink() : ""}
     <button type="button" class="btn btn-primary btn-lg" data-role="share">複製我的網址，傳給朋友</button>
     <p class="mono backup-url">${escapeHtml(url)}</p>
   `;
@@ -7684,7 +7696,8 @@ async function ensureDriveAccessToken({ interactive = false } = {}) {
   return authorizeGoogleDrivePopup({ clientId, prompt: "select_account" });
 }
 
-async function pushSnapshotToGoogleDriveNow({ interactive = false } = {}) {
+/** 剛寫過檔案的話把 found 傳進來，不必再查一次清單 */
+async function pushSnapshotToGoogleDriveNow({ interactive = false, found = null } = {}) {
   if (!state.identity || state.identity.isGuest) return false;
   if (!gdriveCfg?.enabled || !isCryptoKey(gdriveCfg.syncKey)) return false;
   if (gdriveSyncInFlight) return false;
@@ -7694,21 +7707,29 @@ async function pushSnapshotToGoogleDriveNow({ interactive = false } = {}) {
 
   gdriveSyncInFlight = true;
   try {
-    const fileName = await computeDriveDataFileName(state.identity.id);
-    const snapshot = buildCurrentCloudSnapshot();
+    const uin = state.identity.id;
+    const cfg = gdriveCfg;
+    found ||= await findDriveBackup(token, uin);
+    if (!cfg.visible) await copyHiddenBackup(token, uin, found);
     const envelope = await encryptDriveSyncSnapshot(
-      snapshot,
-      gdriveCfg.syncKey,
-      gdriveCfg.saltB64,
-      gdriveCfg.iterations
+      buildCurrentCloudSnapshot(),
+      cfg.syncKey,
+      cfg.saltB64,
+      cfg.iterations
     );
-    const savedMeta = await upsertAppDataJson(token, {
-      existingFileId: gdriveCfg.remoteDataFileId || "",
-      fileName,
-      jsonObj: envelope,
-      appProperties: { tcqType: "datasync-v1" }
-    });
-    gdriveCfg.remoteDataFileId = savedMeta?.id || gdriveCfg.remoteDataFileId || "";
+    await saveDriveFile(token, uin, "data", envelope, found);
+    cfg.folderId = found.folderId;
+    if (found.vault) {
+      cfg.visible = true;
+      cfg.vaultId = found.vault.id;
+    } else if (cfg.visible && cfg.hasRemoteIdVault && (await isDriveFileGone(token, cfg.vaultId))) {
+      // 使用者把號碼備份刪掉了
+      cfg.hasRemoteIdVault = false;
+      cfg.vaultMissing = true;
+      markBackupNeeded();
+      await persistState({ mergeDisk: false, skipCloudPush: true });
+      renderBackupBanner();
+    }
     gdriveCfg.lastSyncedAt = Date.now();
     await saveGdriveSyncConfig();
     return true;
@@ -7731,15 +7752,14 @@ async function pullAndMergeFromGoogleDriveNow({ interactive = false } = {}) {
 
   gdriveSyncInFlight = true;
   try {
-    const fileName = await computeDriveDataFileName(state.identity.id);
-    const found = await findAppDataFileByName(token, fileName);
-    if (!found?.id) {
+    const found = await findDriveBackup(token, state.identity.id);
+    if (!gdriveCfg.visible) await copyHiddenBackup(token, state.identity.id, found);
+    if (!found.data) {
       return { found: false, addedContacts: 0, addedMsgs: 0 };
     }
-    const envelope = await downloadAppDataJson(token, found.id);
+    const envelope = await downloadDriveJson(token, found.data.id);
     const snap = await decryptDriveSyncSnapshotWithKey(envelope, gdriveCfg.syncKey);
     const stats = await mergeCloudSnapshotIntoCurrentState(snap);
-    gdriveCfg.remoteDataFileId = found.id;
     gdriveCfg.lastSyncedAt = Date.now();
     await saveGdriveSyncConfig();
     return { found: true, ...stats };
@@ -7758,32 +7778,6 @@ function scheduleAutoGoogleDrivePush(delayMs = 8000) {
     gdrivePushDebounceTimer = null;
     pushSnapshotToGoogleDriveNow({ interactive: false }).catch(() => {});
   }, delayMs);
-}
-
-async function syncRotatedVaultToGoogleDriveIfActive(encryptedVaultJson) {
-  if (!state.identity || state.identity.isGuest || !gdriveCfg?.enabled) return;
-  if (!gdriveCfg.hasRemoteIdVault) return;
-  const token = getCachedDriveAccessToken();
-  if (!token) {
-    gdriveCfg.hasRemoteIdVault = false;
-    await saveGdriveSyncConfig();
-    return;
-  }
-  try {
-    const idFileName = await computeDriveIdVaultFileName(state.identity.id);
-    const res = await upsertAppDataJson(token, {
-      existingFileId: gdriveCfg.remoteIdVaultFileId || "",
-      fileName: idFileName,
-      jsonObj: encryptedVaultJson,
-      appProperties: { tcqType: "idvault-v1" }
-    });
-    gdriveCfg.remoteIdVaultFileId = res?.id || gdriveCfg.remoteIdVaultFileId || "";
-    gdriveCfg.hasRemoteIdVault = true;
-    await saveGdriveSyncConfig();
-  } catch {
-    gdriveCfg.hasRemoteIdVault = false;
-    await saveGdriveSyncConfig();
-  }
 }
 
 document.addEventListener("visibilitychange", () => {
@@ -7808,8 +7802,9 @@ function buildGoogleDriveSyncSection(parentEl, activeBackupJwks = null) {
 
   if (isEnabled) {
     sec.innerHTML = `
-      <h4>Google Drive 自動加密同步</h4>
-      <p class="field-hint">僅讀寫應用程式專屬隱藏資料夾（drive.appdata），無法存取你雲端硬碟內的其他檔案。對話與好友名單先於本機以 AES-256-GCM 加密後直傳 Google。</p>
+      <h4>Google Drive 自動同步</h4>
+      <p class="field-hint">存在你硬碟的「TCQ 備份」資料夾，用你的備份密碼鎖住。TCQ 只碰得到自己建立的檔案，看不到你的其他檔案。</p>
+      ${driveFolderLink()}
       <div class="kv-line"><span class="kv-key">同步狀態</span><span class="kv-val">${hasActiveToken ? "自動同步連線中" : "已啟用（點選立即同步以續約連線）"}</span></div>
       <div class="kv-line"><span class="kv-key">上次同步</span><span class="kv-val mono">${escapeHtml(formatDateTimeShort(gdriveCfg.lastSyncedAt))}</span></div>
       <div class="kv-line"><span class="kv-key">門牌私鑰雲端備份</span><span class="kv-val">${gdriveCfg.hasRemoteIdVault ? "已備份（新手機可直接雲端還原）" : "僅同步好友與對話"}</span></div>
@@ -7821,7 +7816,7 @@ function buildGoogleDriveSyncSection(parentEl, activeBackupJwks = null) {
       </div>
 
       <div class="hidden" data-role="gd-upload-key-box" style="margin-top:8px;padding:10px;border-radius:var(--radius-ctrl);border:1px solid var(--border-strong);background:var(--bg-panel);">
-        <p class="field-hint" style="margin-top:0;">選擇你已下載的 <span class="mono">.tcqkey</span> 加密救援檔並輸入該檔密碼驗證無誤後，即可原封不動存入你的 Google Drive 隱藏資料夾，方便日後在新手機免找檔案直接還原門牌：</p>
+        <p class="field-hint" style="margin-top:0;">選擇你已下載的 <span class="mono">.tcqkey</span> 加密救援檔並輸入該檔密碼驗證無誤後，即可原封不動存入你的 Google Drive，方便日後在新手機免找檔案直接還原門牌：</p>
         <div class="gate-form">
           <input type="file" data-role="gd-keyfile" accept=".tcqkey,.json,application/json" class="input input-sm">
           <input type="password" data-role="gd-keypass" class="input input-sm" placeholder="輸入該 .tcqkey 的密碼以驗證門牌歸屬">
@@ -7914,15 +7909,9 @@ function buildGoogleDriveSyncSection(parentEl, activeBackupJwks = null) {
           throw new Error("此 .tcqkey 檔案的門牌或金鑰與目前登入中的門牌不符，已拒絕上傳");
         }
         const token = await ensureDriveAccessToken({ interactive: true });
-        const idFileName = await computeDriveIdVaultFileName(state.identity.id);
-        const saved = await upsertAppDataJson(token, {
-          existingFileId: gdriveCfg.remoteIdVaultFileId || "",
-          fileName: idFileName,
-          jsonObj: rawJson,
-          appProperties: { tcqType: "idvault-v1" }
-        });
-        gdriveCfg.hasRemoteIdVault = true;
-        gdriveCfg.remoteIdVaultFileId = saved?.id || "";
+        const found = await findDriveBackup(token, state.identity.id);
+        await saveDriveFile(token, state.identity.id, "vault", rawJson, found);
+        Object.assign(gdriveCfg, { hasRemoteIdVault: true, visible: true, vaultMissing: false, vaultId: found.vault.id, folderId: found.folderId });
         await saveGdriveSyncConfig();
         showToast("加密門牌金鑰已存入你的 Google Drive", { variant: "success" });
         openVaultDrawer();
@@ -7959,16 +7948,10 @@ function buildGoogleDriveSyncSection(parentEl, activeBackupJwks = null) {
       confirmBtn.textContent = "刪除中...";
       try {
         const token = await ensureDriveAccessToken({ interactive: true });
-        const dataName = await computeDriveDataFileName(state.identity.id);
-        const idName = await computeDriveIdVaultFileName(state.identity.id);
-        const dataFound = gdriveCfg.remoteDataFileId
-          ? { id: gdriveCfg.remoteDataFileId }
-          : await findAppDataFileByName(token, dataName);
-        const idFound = gdriveCfg.remoteIdVaultFileId
-          ? { id: gdriveCfg.remoteIdVaultFileId }
-          : await findAppDataFileByName(token, idName);
-        if (dataFound?.id) await deleteAppDataFile(token, dataFound.id);
-        if (idFound?.id) await deleteAppDataFile(token, idFound.id);
+        const found = await findDriveBackup(token, state.identity.id);
+        await deleteDriveFile(token, found.data?.id);
+        await deleteDriveFile(token, found.vault?.id);
+        await deleteHiddenBackup(token, state.identity.id);
         await dbDelete(DB_KEY_GDRIVE_PREFIX + state.identity.id);
         gdriveCfg = null;
         clearCachedDriveAccessToken();
@@ -7990,7 +7973,7 @@ function buildGoogleDriveSyncSection(parentEl, activeBackupJwks = null) {
   const storedCustomCid = getStoredCustomClientId();
   sec.innerHTML = `
     <h4>Google Drive 自動加密同步（選用）</h4>
-    <p class="field-hint">開啟後，好友名單與對話紀錄會先在瀏覽器端以你的密碼（PBKDF2 60 萬次 + AES-256-GCM）鎖好，再直接存進你個人 Google Drive 的專屬隱藏空間（drive.appdata）。TCQ 伺服器不經手備份流量，也無法讀取你雲端硬碟裡的其他檔案。</p>
+    <p class="field-hint">開啟後，好友名單與對話紀錄會先在瀏覽器端以你的密碼（PBKDF2 60 萬次 + AES-256-GCM）鎖好，再直接存進你個人 Google Drive 的「TCQ 備份」資料夾。TCQ 伺服器不經手備份流量，也無法讀取你雲端硬碟裡的其他檔案。</p>
     <form class="gate-form" data-role="gd-setup-form" autocomplete="off" novalidate>
       <div class="field">
         <label class="field-label">雲端備份加密密碼（至少 ${MIN_SYNC_PASSPHRASE_LEN} 個字元；若先前已備份過請輸入原密碼）</label>
@@ -8066,17 +8049,16 @@ function buildGoogleDriveSyncSection(parentEl, activeBackupJwks = null) {
       const token = await authorizeGoogleDrivePopup({ clientId: effectiveCid, prompt: "select_account" });
       setupBtn.textContent = "正在檢查既有雲端備份與本機加密...";
 
-      const dataFileName = await computeDriveDataFileName(state.identity.id);
-      const existingRemote = await findAppDataFileByName(token, dataFileName);
+      const found = await findDriveBackup(token, state.identity.id);
+      await copyHiddenBackup(token, state.identity.id, found);
 
       let syncKey = null;
       let saltB64 = "";
       let iterations = 600000;
-      let remoteDataFileId = existingRemote?.id || "";
 
-      if (existingRemote?.id) {
+      if (found.data) {
         // Existing encrypted snapshot found for this UIN — unlock with entered passphrase & merge first!
-        const remoteEnv = await downloadAppDataJson(token, existingRemote.id);
+        const remoteEnv = await downloadDriveJson(token, found.data.id);
         const unlocked = await unlockDriveSyncSnapshotWithPassphrase(remoteEnv, p1);
         syncKey = unlocked.syncKey;
         saltB64 = unlocked.saltB64;
@@ -8087,15 +8069,6 @@ function buildGoogleDriveSyncSection(parentEl, activeBackupJwks = null) {
         syncKey = derived.syncKey;
         saltB64 = derived.saltB64;
         iterations = derived.iterations;
-      }
-
-      let hasRemoteIdVault = false;
-      let remoteIdVaultFileId = "";
-      const idFileName = await computeDriveIdVaultFileName(state.identity.id);
-      const existingIdVault = await findAppDataFileByName(token, idFileName);
-      if (existingIdVault?.id) {
-        hasRemoteIdVault = true;
-        remoteIdVaultFileId = existingIdVault.id;
       }
 
       if (setupForm.elements.alsoIdVault?.checked && activeBackupJwks?.signPrivJwk && activeBackupJwks?.encPrivJwk) {
@@ -8111,14 +8084,7 @@ function buildGoogleDriveSyncSection(parentEl, activeBackupJwks = null) {
           }
         };
         const encryptedVault = await encryptRescueVault(vaultPayload, p1);
-        const savedId = await upsertAppDataJson(token, {
-          existingFileId: remoteIdVaultFileId,
-          fileName: idFileName,
-          jsonObj: encryptedVault,
-          appProperties: { tcqType: "idvault-v1" }
-        });
-        hasRemoteIdVault = true;
-        remoteIdVaultFileId = savedId?.id || remoteIdVaultFileId;
+        await saveDriveFile(token, state.identity.id, "vault", encryptedVault, found);
       }
 
       gdriveCfg = {
@@ -8127,13 +8093,14 @@ function buildGoogleDriveSyncSection(parentEl, activeBackupJwks = null) {
         saltB64,
         iterations,
         syncKey,
-        remoteDataFileId,
-        hasRemoteIdVault,
-        remoteIdVaultFileId,
+        hasRemoteIdVault: Boolean(found.vault),
+        visible: Boolean(found.vault),
+        vaultId: found.vault?.id,
+        folderId: found.folderId,
         lastSyncedAt: 0
       };
       await saveGdriveSyncConfig();
-      await pushSnapshotToGoogleDriveNow({ interactive: false });
+      await pushSnapshotToGoogleDriveNow({ found });
 
       showToast("已啟用 Google Drive 自動加密同步", { variant: "success" });
       openVaultDrawer();
@@ -8147,6 +8114,8 @@ function buildGoogleDriveSyncSection(parentEl, activeBackupJwks = null) {
 
   parentEl.appendChild(sec);
 }
+
+let driveRestoreIncludeHidden = false;
 
 async function handleGoogleDriveRestoreSubmit(e) {
   e.preventDefault();
@@ -8182,26 +8151,32 @@ async function handleGoogleDriveRestoreSubmit(e) {
   showFeedback(dom.gdriveRestoreFeedback, "");
 
   try {
-    const token = await authorizeGoogleDrivePopup({ clientId, prompt: "select_account" });
-    const idVaultFiles = await listAppDataIdentityVaultFiles(token);
+    const token = await authorizeGoogleDrivePopup({
+      clientId,
+      prompt: "select_account",
+      includeHidden: driveRestoreIncludeHidden
+    });
+    const idVaultFiles = await listDriveVaults(token);
     if (idVaultFiles.length === 0) {
+      const tryHidden = !canReadHiddenDriveFiles();
+      driveRestoreIncludeHidden = tryHidden;
       showFeedback(
         dom.gdriveRestoreFeedback,
-        "此 Google 帳號的專屬空間內沒有號碼鑰匙的備份，沒辦法直接登入。請改用下方的備份檔，登入後再到「備份與裝置」把雲端的對話抓回來。",
+        tryHidden
+          ? "這個 Google 帳號裡找不到號碼備份。如果是 2026 年 12 月 24 日以前備份的，請再按一次，並把 Google 問的權限都勾選；不然請換個 Google 帳號，或改用下方的備份檔。"
+          : "這個 Google 帳號裡沒有號碼鑰匙的備份，沒辦法直接登入。請改用下方的備份檔，登入後再到「備份與裝置」把雲端的對話抓回來。",
         "error"
       );
       return;
     }
 
     let matchedVault = null;
-    let matchedFileId = "";
     for (const f of idVaultFiles) {
       try {
-        const rawVault = await downloadAppDataJson(token, f.id);
+        const rawVault = await downloadDriveJson(token, f.id);
         const dec = await decryptRescueVault(rawVault, pwd);
         if (dec?.identity?.id && dec?.identity?.signPrivJwk && dec?.identity?.encPrivJwk) {
           matchedVault = dec;
-          matchedFileId = f.id;
           break;
         }
       } catch {
@@ -8217,20 +8192,18 @@ async function handleGoogleDriveRestoreSubmit(e) {
 
     // Also unlock & merge the latest cloud data snapshot (`tcq-sync-<hash>.json`) if present!
     try {
-      const dataName = await computeDriveDataFileName(state.identity.id);
-      const dataFound = await findAppDataFileByName(token, dataName);
-      if (dataFound?.id) {
-        const env = await downloadAppDataJson(token, dataFound.id);
+      const uin = state.identity.id;
+      const found = await findDriveBackup(token, uin);
+      await copyHiddenBackup(token, uin, found);
+      const base = { enabled: true, uin, hasRemoteIdVault: true, visible: Boolean(found.vault), vaultId: found.vault?.id, folderId: found.folderId };
+      if (found.data) {
+        const env = await downloadDriveJson(token, found.data.id);
         const unlocked = await unlockDriveSyncSnapshotWithPassphrase(env, pwd);
         gdriveCfg = {
-          enabled: true,
-          uin: state.identity.id,
+          ...base,
           saltB64: unlocked.saltB64,
           iterations: unlocked.iterations,
           syncKey: unlocked.syncKey,
-          remoteDataFileId: dataFound.id,
-          hasRemoteIdVault: true,
-          remoteIdVaultFileId: matchedFileId,
           lastSyncedAt: Date.now()
         };
         await saveGdriveSyncConfig();
@@ -8238,18 +8211,14 @@ async function handleGoogleDriveRestoreSubmit(e) {
       } else {
         const derived = await deriveNonExtractableSyncKey(pwd);
         gdriveCfg = {
-          enabled: true,
-          uin: state.identity.id,
+          ...base,
           saltB64: derived.saltB64,
           iterations: derived.iterations,
           syncKey: derived.syncKey,
-          remoteDataFileId: "",
-          hasRemoteIdVault: true,
-          remoteIdVaultFileId: matchedFileId,
           lastSyncedAt: 0
         };
         await saveGdriveSyncConfig();
-        await pushSnapshotToGoogleDriveNow({ interactive: false });
+        await pushSnapshotToGoogleDriveNow({ found });
       }
     } catch {
       // Identity restored even if data snapshot used a different passphrase

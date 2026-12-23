@@ -3424,6 +3424,14 @@ body.gate-panel-open {
   font-size: 16px;
 }
 
+.backup-drive-link {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  text-decoration: none;
+}
+
 .backup-done {
   margin: 0;
   padding-left: 1.2em;
