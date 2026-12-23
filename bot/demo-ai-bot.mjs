@@ -600,7 +600,7 @@ async function main() {
         `每日外部 AI 額度：今日已用 ${llmBudgetUsedToday} / ${DAILY_LLM_BUDGET} 次（UTC 每日重置，持久化於 ${LLM_USAGE_FILE}）`
       );
     }
-    console.log(`邀請碼庫存：${bot.unusedInvites.length} 張${uin === "101" ? "（管理門牌支援自動補發）" : "（僅限自身庫存贈送）"}`);
+    console.log(`邀請碼庫存：${bot.unusedInvites.length} 張${uin === "404" ? "（管理門牌支援自動補發）" : "（僅限自身庫存贈送）"}`);
     console.log("==================================================");
   });
 

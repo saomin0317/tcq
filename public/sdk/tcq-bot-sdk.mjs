@@ -38,7 +38,7 @@ import {
 } from "./crypto.mjs";
 
 const FATAL_WS_CLOSE_CODES = new Set([4001, 4002, 4004]);
-const ADMIN_MINT_UIN = "101";
+const ADMIN_MINT_UIN = "404";
 
 const MAX_PEERS_CACHE = 500;
 const MAX_NEGATIVE_LOOKUP_CACHE = 500;
@@ -211,7 +211,7 @@ export class TcqBot extends EventEmitter {
   /**
    * 檢查目前是否可贈送邀請碼：
    * - 一般節點（含公開示範機器人 #100）僅能使用自身 unusedInvites 庫存
-   * - 僅創始管理門牌 #101 可呼叫 /api/mint-invites 補發
+   * - 僅創始管理門牌 #404 可呼叫 /api/mint-invites 補發
    */
   canGiftInvite() {
     return this.unusedInvites.length > 0 || this.uin === ADMIN_MINT_UIN;
@@ -471,7 +471,7 @@ export class TcqBot extends EventEmitter {
   }
 
   /**
-   * 批次簽發新邀請碼（僅創始管理門牌 #101 具權限）
+   * 批次簽發新邀請碼（僅創始管理門牌 #404 具權限）
    */
   async mintInvites(count = 5, reservedUin = null) {
     await this.ensureIdentity();
@@ -1190,7 +1190,7 @@ export class TcqBot extends EventEmitter {
   /**
    * 贈送一張正式公民邀請碼（kind: "invite-gift"）：
    * - 自動從 unusedInvites 取用一張並原子寫回 keyFile
-   * - 僅創始管理門牌 #101 在庫存為空時可自動呼叫 POST /api/mint-invites 補發
+   * - 僅創始管理門牌 #404 在庫存為空時可自動呼叫 POST /api/mint-invites 補發
    */
   async giftInviteTo(to, note = "感謝體驗，送你一張正式公民門牌邀請碼", options = {}) {
     await this.ensureIdentity();

@@ -32,7 +32,10 @@ import {
 const enc = new TextEncoder();
 
 const VALID_STATUSES = new Set(["online", "away", "dnd", "chat", "invisible"]);
-const ADMIN_UINS = new Set(["101"]);
+const ADMIN_UIN = "404";
+const ADMIN_UINS = new Set([ADMIN_UIN]);
+// 官方保留門牌：#100 官方客服、#101 薩摩創意、#404 管理者。只能憑綁定該號的保留邀請碼領取，且不參與閒置回收。
+const OFFICIAL_UINS = new Set(["100", "101", ADMIN_UIN]);
 
 const RESERVED_MIN_UIN = 0;
 const RESERVED_MAX_UIN = 99;
@@ -569,7 +572,7 @@ export class TcqHub extends DurableObject {
       ).toArray()[0]?.c || 0;
     if (Number(count3) > 800) {
       this.sql.exec(
-        `DELETE FROM accounts WHERE CAST(uin AS INTEGER) BETWEEN 100 AND 999 AND is_bot = 0 AND uin NOT IN ('100','101') AND last_seen > 0 AND last_seen < ?`,
+        `DELETE FROM accounts WHERE CAST(uin AS INTEGER) BETWEEN 100 AND 999 AND is_bot = 0 AND uin NOT IN ('100','101','404') AND last_seen > 0 AND last_seen < ?`,
         cutoff
       );
       this.sql.exec(`DELETE FROM push_subscriptions WHERE uin NOT IN (SELECT uin FROM accounts)`);
@@ -624,7 +627,7 @@ export class TcqHub extends DurableObject {
   pickRandomAvailableUin() {
     this.reclaimStaleAccountsIfLow();
     const rows = this.sql.exec(`SELECT uin FROM accounts`).toArray();
-    const taken = new Set(rows.map((r) => String(r.uin)));
+    const taken = new Set([...OFFICIAL_UINS, ...rows.map((r) => String(r.uin))]);
     const available = [];
     for (let n = MIN_THREE_DIGIT_UIN; n <= MAX_THREE_DIGIT_UIN; n++) {
       const s = String(n);
@@ -935,7 +938,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.7.7",
+        version: "0.7.8",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,
@@ -1026,6 +1029,16 @@ export class TcqHub extends DurableObject {
         });
       }
       const taken = this.sql.exec(`SELECT 1 FROM accounts WHERE uin = ?`, raw).toArray()[0];
+      if (!taken && OFFICIAL_UINS.has(raw)) {
+        return jsonResp({
+          ok: true,
+          uin: raw,
+          valid: false,
+          reserved: true,
+          available: false,
+          reason: `門牌 #${raw} 為官方保留號，請換一組號碼`
+        });
+      }
       return jsonResp({
         ok: true,
         uin: raw,
@@ -1043,7 +1056,8 @@ export class TcqHub extends DurableObject {
       }
 
       const specs = [
-        { reservedUin: "101", label: "創始管理門牌" },
+        { reservedUin: ADMIN_UIN, label: "創始管理門牌" },
+        { reservedUin: "101", label: "薩摩創意門牌" },
         { reservedUin: "100", label: "示範 AI 店長號" },
         { reservedUin: null, label: "一般公民邀請碼" }
       ];
@@ -1057,6 +1071,47 @@ export class TcqHub extends DurableObject {
         genesisInvites.push({ code, reservedUin: sp.reservedUin, label: sp.label });
       }
       return jsonResp({ ok: true, genesisInvites });
+    }
+
+    // 站長維運：釋出指定門牌（刪除帳號、離線信箱與推播訂閱並中斷連線）。未設定 ADMIN_BOOTSTRAP_TOKEN 時一律 403。
+    if (path === "/api/admin/release-uins" && request.method === "POST") {
+      const adminToken = String(this.env.ADMIN_BOOTSTRAP_TOKEN || "").trim();
+      const reqToken = String(request.headers.get("x-admin-token") || "").trim();
+      if (!adminToken || reqToken !== adminToken) {
+        return jsonResp({ ok: false, error: "此端點需管理員啟動權杖（ADMIN_BOOTSTRAP_TOKEN）授權" }, 403);
+      }
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResp({ ok: false, error: "無效的 JSON 格式" }, 400);
+      }
+      const uins = Array.isArray(body?.uins) ? [...new Set(body.uins.map((u) => String(u)))] : [];
+      if (!uins.length || uins.length > 20 || uins.some((u) => !/^(0|[1-9]\d{0,8})$/.test(u))) {
+        return jsonResp({ ok: false, error: "uins 須為 1 至 20 組門牌號碼" }, 400);
+      }
+      if (uins.some((u) => u === "100" || u === ADMIN_UIN)) {
+        return jsonResp({ ok: false, error: `#100 與管理門牌 #${ADMIN_UIN} 不可釋出` }, 400);
+      }
+      const released = uins.filter(
+        (u) => this.sql.exec(`SELECT 1 FROM accounts WHERE uin = ?`, u).toArray()[0]
+      );
+      for (const u of released) {
+        this.sql.exec(`DELETE FROM accounts WHERE uin = ?`, u);
+        this.sql.exec(`DELETE FROM sealed_mailbox WHERE to_uin = ?`, u);
+        this.sql.exec(`DELETE FROM push_subscriptions WHERE uin = ?`, u);
+      }
+      for (const ws of this.ctx.getWebSockets()) {
+        const att = ws.deserializeAttachment();
+        if (att?.mode === "citizen" && released.includes(String(att.id))) {
+          try {
+            ws.close(4004, "unknown_uin");
+          } catch {
+            // Already closed
+          }
+        }
+      }
+      return jsonResp({ ok: true, released });
     }
 
     if (path === "/api/register" && request.method === "POST") {
@@ -1178,6 +1233,9 @@ export class TcqHub extends DurableObject {
             403
           );
         }
+        if (OFFICIAL_UINS.has(normDesired)) {
+          return jsonResp({ ok: false, error: `門牌 #${normDesired} 為官方保留號，請換一組號碼` }, 403);
+        }
         if (!isValidThreeDigitUin(desiredUin)) {
           return jsonResp({ ok: false, error: "自由選號限定在 100 至 999 之間（0–99 為保留號段）" }, 400);
         }
@@ -1219,7 +1277,7 @@ export class TcqHub extends DurableObject {
       await this.scheduleCleanupAlarm(15 * 60 * 1000);
 
       // Fix R3 High #3: Never mint self-multiplying day-0 invite codes on registration (stops 1->3->9 pool drain)!
-      // Citizens can claim 3 invites via POST /api/claim-invites after 7 days + cross-day activity (founder #101 uses /api/mint-invites).
+      // Citizens can claim 3 invites via POST /api/claim-invites after 7 days + cross-day activity (founder #404 uses /api/mint-invites).
       return jsonResp({
         ok: true,
         uin: assignedUin,
@@ -1464,7 +1522,7 @@ export class TcqHub extends DurableObject {
       const sig = String(body.sig || "").trim();
 
       if (!ADMIN_UINS.has(uin) || Math.abs(Date.now() - ts) > 5 * 60 * 1000) {
-        return jsonResp({ ok: false, error: "僅創始管理門牌 #101 可簽發邀請碼" }, 403);
+        return jsonResp({ ok: false, error: "僅創始管理門牌 #404 可簽發邀請碼" }, 403);
       }
       const normReserved = reservedUin && /^\d+$/.test(reservedUin) ? String(Number(reservedUin)) : reservedUin;
       if (normReserved !== null && !/^(0|[1-9]\d{0,2})$/.test(normReserved)) {
@@ -1501,7 +1559,7 @@ export class TcqHub extends DurableObject {
       const sig = String(body.sig || "").trim();
 
       if (!ADMIN_UINS.has(uin) || Math.abs(Date.now() - ts) > 5 * 60 * 1000) {
-        return jsonResp({ ok: false, error: "僅創始管理門牌 #101 可調整全站設定" }, 403);
+        return jsonResp({ ok: false, error: "僅創始管理門牌 #404 可調整全站設定" }, 403);
       }
       const acc = this.sql.exec(`SELECT sign_pub FROM accounts WHERE uin = ?`, uin).toArray()[0];
       if (!acc) return jsonResp({ ok: false, error: "查無管理門牌" }, 404);

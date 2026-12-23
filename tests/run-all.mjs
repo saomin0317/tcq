@@ -77,6 +77,7 @@ async function stopProc(child) {
 async function main() {
   const PORT = Number(process.env.TCQ_TEST_PORT) || (await pickFreePort());
   const BASE_URL = `http://127.0.0.1:${PORT}`;
+  const adminToken = `test-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "tcq-all-tests-"));
   const wranglerBin = path.resolve(
     "node_modules",
@@ -157,7 +158,9 @@ async function main() {
         "--ip",
         "127.0.0.1",
         "--var",
-        `EMAIL_WEBHOOK_URL:http://127.0.0.1:${mailPort}/send`
+        `EMAIL_WEBHOOK_URL:http://127.0.0.1:${mailPort}/send`,
+        "--var",
+        `ADMIN_BOOTSTRAP_TOKEN:${adminToken}`
       ],
       {
         stdio: "ignore",
@@ -172,7 +175,7 @@ async function main() {
     );
     await waitForReady(BASE_URL, server);
 
-    await runScript("tests/e2e-verify.mjs", { TCQ_URL: BASE_URL });
+    await runScript("tests/e2e-verify.mjs", { TCQ_URL: BASE_URL, TCQ_TEST_ADMIN_TOKEN: adminToken });
     console.log("");
     await runScript("tests/security-regression.mjs", { TCQ_URL: BASE_URL });
     console.log("");

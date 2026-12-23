@@ -307,20 +307,49 @@ async function main() {
       citizen = await registerCitizenDirect(citizenInvite, null, suggestedUin);
       assert.equal(citizen.uin, suggestedUin, "應成功領取指定的自選號碼");
 
-      // 在全新測試實例上註冊創始管理門牌 #101（若 #101 尚未被預先建立），簽發測試用邀請碼供 Bot 贈送
+      // 官方保留號（#101、#404）不可自由領取，只能用啟動權杖核發的保留邀請碼入籍
       let mintedForBot = [];
-      const check101 = await fetchJson("/api/check-uin/101");
-      if (check101.data?.available) {
-        const admin101 = await registerCitizenDirect("", null, "101");
-        const mintTs = Date.now();
-        const mintSig = await signText(`mint:101:2::${mintTs}`, admin101.signPrivJwk);
-        const mintRes = await fetchJson("/api/mint-invites", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ uin: "101", count: 2, reservedUin: null, ts: mintTs, sig: mintSig })
-        });
-        assert.equal(mintRes.status, 200, "創始管理門牌 #101 簽發邀請碼應成功");
+      const adminToken = process.env.TCQ_TEST_ADMIN_TOKEN || "";
+      if (adminToken) {
+        const adminPost = (p, body, token) =>
+          fetchJson(p, {
+            method: "POST",
+            headers: { "content-type": "application/json", ...(token ? { "x-admin-token": token } : {}) },
+            body: JSON.stringify(body)
+          });
+        for (const n of ["101", "404"]) {
+          const chk = await fetchJson(`/api/check-uin/${n}`);
+          assert.equal(chk.data.available, false, `官方保留號 #${n} 不應顯示可領取`);
+          await assert.rejects(registerCitizenDirect("", null, n), /官方保留號/, `#${n} 不得自由領取`);
+        }
+        const boot = await adminPost("/api/bootstrap", {}, adminToken);
+        assert.equal(boot.status, 200, "啟動權杖應可核發創世邀請碼");
+        const codeFor = (n) => boot.data.genesisInvites.find((g) => g.reservedUin === n)?.code;
+        const admin404 = await registerCitizenDirect(codeFor("404"));
+        assert.equal(admin404.uin, "404");
+        const satsuma = await registerCitizenDirect(codeFor("101"));
+        assert.equal(satsuma.uin, "101");
+
+        const mintAs = async (acc) => {
+          const ts = Date.now();
+          const sig = await signText(`mint:${acc.uin}:2::${ts}`, acc.signPrivJwk);
+          return adminPost("/api/mint-invites", { uin: acc.uin, count: 2, reservedUin: null, ts, sig });
+        };
+        assert.equal((await mintAs(satsuma)).status, 403, "#101 不再具管理權限");
+        const mintRes = await mintAs(admin404);
+        assert.equal(mintRes.status, 200, "創始管理門牌 #404 簽發邀請碼應成功");
         mintedForBot = mintRes.data.invites || [];
+
+        // 釋出門牌：權杖錯誤 403、#100/#404 拒絕、釋出後 #101 仍為保留號
+        const rel = "/api/admin/release-uins";
+        assert.equal((await adminPost(rel, { uins: ["101"] })).status, 403);
+        assert.equal((await adminPost(rel, { uins: ["101"] }, "wrong")).status, 403);
+        assert.equal((await adminPost(rel, { uins: ["101", "404"] }, adminToken)).status, 400);
+        assert.equal((await adminPost(rel, { uins: ["100"] }, adminToken)).status, 400);
+        const done = await adminPost(rel, { uins: ["101", "998"] }, adminToken);
+        assert.deepEqual(done.data.released, ["101"]);
+        assert.equal((await fetchJson("/api/lookup/101")).status, 404);
+        await assert.rejects(registerCitizenDirect("", null, "101"), /官方保留號/);
       }
 
       // 驗證重覆搶同一個號碼必須回傳 409

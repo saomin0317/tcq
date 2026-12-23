@@ -8,8 +8,8 @@ All modules (`src/worker.mjs`, `public/*`, `bot/*`, `tests/*`) adhere to this co
 
 1. **Citizen (Permanent Number / UIN)**:
    - Pure numeric string (`^(0|[1-9]\d{0,8})$`):
-     - **`0`–`99`**: Reserved official tier (claimable only via an invite code bound to `reserved_uin`, minted by founder admin `#101`).
-     - **`100`–`999`**: 3-digit tier (`#100` official demo AI Bot, `#101` founder admin; remaining numbers open for random/custom selection or invite-only toggle, with 18-bit SHA-256 PoW, IPv4 / IPv6 `/64` rate limiting, global hourly open-registration cap, and 90-day idle reclamation when free pool < 100).
+     - **`0`–`99`**: Reserved official tier (claimable only via an invite code bound to `reserved_uin`, minted by founder admin `#404`).
+     - **`100`–`999`**: 3-digit tier (`#100` official support bot, `#101` Satsuma Creative, `#404` founder admin — these three are claimable only via a bound reserved invite and are never reclaimed; remaining numbers open for random/custom selection or invite-only toggle, with 18-bit SHA-256 PoW, IPv4 / IPv6 `/64` rate limiting, global hourly open-registration cap, and 90-day idle reclamation when free pool < 100).
    - Registered in server SQLite directory: `{ uin, signPub, encPub, isBot, publicProfile, rotationChain }`.
 2. **Temporary Guest**:
    - Format: `"G-" + 12 base64url chars` deterministically derived from `SHA-256("tcq-guest-v2:" + signPubX)` (`deriveGuestIdFromSignPub`).
@@ -33,10 +33,11 @@ All modules (`src/worker.mjs`, `public/*`, `bot/*`, `tests/*`) adhere to this co
 
 All endpoints return JSON `{ ok: true, ... }` or `{ ok: false, error: "繁體中文錯誤說明" }` with full security headers (`Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`).
 
-- **`GET /api/info`**: Returns `{ ok, service: "TCQ Encrypted Relay", version: "0.7.7", registeredCount, onlineCount, openRegistration, requireInvite, uinRange, availableUinCount, turnstileSiteKey, googleDriveClientId, vapidPublicKey, emailVaultEnabled, builtinBot100Active, bootstrapAvailable }`.
+- **`GET /api/info`**: Returns `{ ok, service: "TCQ Encrypted Relay", version: "0.7.8", registeredCount, onlineCount, openRegistration, requireInvite, uinRange, availableUinCount, turnstileSiteKey, googleDriveClientId, vapidPublicKey, emailVaultEnabled, builtinBot100Active, bootstrapAvailable }`.
 - **`GET /api/reg-challenge`** (optional `?invite=1`): Returns `{ ok, challenge, difficulty: 18, expiresAt, requireInvite, turnstileSiteKey }`.
 - **`GET /api/suggest-uin`** & **`GET /api/check-uin/:uin`**: Suggests or validates an available `100`–`999` UIN.
 - **`POST /api/bootstrap`**: Requires `X-Admin-Token` matching `env.ADMIN_BOOTSTRAP_TOKEN`.
+- **`POST /api/admin/release-uins`**: Requires `X-Admin-Token` (always 403 when `ADMIN_BOOTSTRAP_TOKEN` is unset). Body `{ uins: [...] }`; deletes the listed accounts with their mailbox and push subscriptions. `#100` and `#404` are refused.
 - **`POST /api/register`**: Validates IPv4 / IPv6 `/64` rate quota, global hourly open-registration (`150/hr`) and invite-registration (`150/hr`) caps, single-use 18-bit PoW challenge, optional Turnstile token, 32-byte `Ed25519`/`X25519` public keys, and `Ed25519` signature over `register:${desiredUin}:${inviteCode}:${powChallenge}:${signPub}:${encPub}`. Returns `newInvites: []` on day 0 to prevent Sybil invite multiplication.
 - **`POST /api/claim-invites`**: Signed over `claim-invites:${uin}:${ts}`; awards 3 invite codes once an account is `>= 7` days old and has cross-day connection activity (`last_seen - created_at >= 24h`).
 - **`POST /api/rotate-keys`**: Crash-safe dual-signed key rotation for existing Citizens:
@@ -45,7 +46,7 @@ All endpoints return JSON `{ ok: true, ... }` or `{ ok: false, error: "繁體中
   - Appends the signed certificate link to `accounts.rotation_chain` (last 5 links) so peers with TOFU-pinned keys can verify end-to-end key continuity (binding BOTH `signPub` and `encPub`) via `verifyRotationChain()`. Clients persist `pendingRotation` before calling the server and retain retired `X25519` decryption keys (`prevEncKeys`) for 30 days.
 - **`GET /api/lookup/:uin`** & **`POST /api/lookup-batch`**: Returns `{ uin, signPub, encPub, isBot, publicProfile, rotationChain, status, statusText }` (private Citizen live presence is never exposed over unauthenticated HTTP lookup; only opted-in public nodes/bots show live status).
 - **`POST /api/profile`**: Signed over `profile:${uin}:${ts}:${isBot ? 1 : 0}:${JSON.stringify(publicProfile ?? null)}` (`used_http_sigs` SQLite replay guard).
-- **`POST /api/mint-invites`** & **`POST /api/admin/settings`**: Restricted strictly to founder admin `#101` with SQLite signature replay protection.
+- **`POST /api/mint-invites`** & **`POST /api/admin/settings`**: Restricted strictly to founder admin `#404` with SQLite signature replay protection.
 - **`GET /api/plaza`**: Returns opted-in `seekers` (`status === "chat" && plazaVisible`) and `bots` (`publicProfile IS NOT NULL`).
 - **`GET /api/push/status/:uin`**, **`POST /api/push/subscribe`**, **`POST /api/push/unsubscribe`**, **`POST /api/push/test`**: Signed Web Push endpoints using native Web Crypto RFC 8292 VAPID `ES256` with `Content-Length: 0` zero-plaintext wake-up signals, strict push-gateway host allowlisting (anti-SSRF), atomic pre-claimed cooldowns, and opt-in `allowGuestWake` (off by default).
 - **`POST /api/email-vault`**: Fire-and-forget encrypted `.tcqkey` rescue vault delivery; strictly validates `tcq-rescue-vault-v2` ciphertext schema, binds lowercase recipient email + SHA-256 vault hash into the Ed25519 signature, atomically pre-claims hourly/daily quota without storing email addresses in SQLite.

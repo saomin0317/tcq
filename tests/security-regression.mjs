@@ -434,7 +434,7 @@ async function main() {
     return "關分頁立即離線、多分頁隱身優先、隱身上下線 0 側通道事件";
   });
 
-  await step("管理權限最小化（非 #101 禁簽發保留碼）與 TcqBot 防崩潰驗證 (#1, #9, #19)", async () => {
+  await step("管理權限最小化（非 #404 禁簽發保留碼）與 TcqBot 防崩潰驗證 (#1, #9, #19)", async () => {
     const ts = Date.now();
     const mintSig = await signText(`mint:${alice.uin}:1:88:${ts}`, alice.signPrivJwk);
     const mintRes = await fetchJson("/api/mint-invites", {
@@ -442,8 +442,8 @@ async function main() {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ uin: alice.uin, count: 1, reservedUin: "88", ts, sig: mintSig })
     });
-    if (alice.uin !== "101") {
-      assert.equal(mintRes.status, 403, "非 #101 門牌呼叫 mint-invites 必須被 403 拒絕");
+    if (alice.uin !== "404") {
+      assert.equal(mintRes.status, 403, "非 #404 門牌呼叫 mint-invites 必須被 403 拒絕");
     }
 
     // Start a TcqBot with NO error listener attached and bombard it with a forged unverified UIN packet -> must NOT crash!
@@ -492,7 +492,7 @@ async function main() {
 
     await senderWs.close();
     await bot.stop();
-    return "非 #101 管理攔截=403，且 Bot 遭偽造門牌攻擊後零崩潰正常回訊";
+    return "非 #404 管理攔截=403，且 Bot 遭偽造門牌攻擊後零崩潰正常回訊";
   });
 
   await step("複審 High #2：隱身防探測（訪客與公民 relay-ack 零狀態洩漏）", async () => {

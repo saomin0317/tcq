@@ -87,13 +87,13 @@ await bot.start();
 | `await ctx.replyNote(text, actions)` | 回覆無聲紙條，可附帶可點選的快捷按鈕 `[{ label, prompt }]` |
 | `await ctx.replyKnock(text)` | 回覆有聲敲門（在對方瀏覽器播放敲門提示音） |
 | `await ctx.replyStream(genOrCb, actions)` | 以 `stream-chunk`（僅傳送增量 `{ msgId, delta }`）逐字加密串流輸出；無論正常結束或中途異常皆確保以 `stream-done` 落定 |
-| `await ctx.giftInvite(note)` | 消耗自身 `unusedInvites` 庫存中的一張邀請碼（僅創始管理門牌 `#101` 可自動補發），送出 `invite-gift` 一鍵升級卡 |
+| `await ctx.giftInvite(note)` | 消耗自身 `unusedInvites` 庫存中的一張邀請碼（僅創始管理門牌 `#404` 可自動補發），送出 `invite-gift` 一鍵升級卡 |
 
 ### `TcqBot` 常用實例方法與事件
 
 - `await bot.updateProfile({ nick, bio, tags })`：以含 `isBot` 旗標的強化簽章更新公開門牌資訊，同步至探索廣場（`GET /api/plaza`）與 OpenGraph 預覽卡片。
 - `bot.setPresence({ status, statusText })`：即時更新在線燈號與狀態文字。
-- `await bot.mintInvites(count)`：僅創始管理門牌 `#101` 具權限批次簽發新邀請碼（公開示範機器人 `#100` 與一般節點僅能使用自身庫存）。
+- `await bot.mintInvites(count)`：僅創始管理門牌 `#404` 具權限批次簽發新邀請碼（公開示範機器人 `#100` 與一般節點僅能使用自身庫存）。
 - `await bot.stop()`：優雅關閉連線、心跳與重連排程。
 - **事件**：`ready`、`disconnect`、`reconnecting`、`auth-rejected`（連線遭 `4001/4002/4004` 拒絕時停止重連）、`bot-error`（安全錯誤事件，不會在未監聽 `error` 時導致程式崩潰）、`decrypt-error`、`duplicate-packet`、`handler-error`。
 

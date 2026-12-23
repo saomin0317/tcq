@@ -7537,13 +7537,13 @@ function openInvitesDrawer() {
     });
     body.appendChild(claimSec);
 
-    // Strictly Founder #101 ONLY admin panels (Fix #6 — legacy #10001 excluded)
-    if (state.identity.id === "101") {
+    // Strictly Founder #404 ONLY admin panels (Fix #6 — legacy #10001 excluded)
+    if (state.identity.id === "404") {
       // 1. Site-wide Invite-Only Toggle
       const adminSec = document.createElement("section");
       adminSec.className = "drawer-section";
       adminSec.innerHTML = `
-        <h4>全站入籍模式控制（#101 管理權限）</h4>
+        <h4>全站入籍模式控制（#404 管理權限）</h4>
         <div class="admin-mode-card">
           <div class="kv-line">
             <span class="kv-key">目前模式</span>
@@ -7587,11 +7587,11 @@ function openInvitesDrawer() {
         showFeedback(adminFb, "");
         try {
           const ts = Date.now();
-          const sigPayload = `admin-settings:101:${nextVal ? 1 : 0}:${ts}`;
+          const sigPayload = `admin-settings:404:${nextVal ? 1 : 0}:${ts}`;
           const sig = await signText(sigPayload, getSigningKey(state.identity));
           const res = await apiFetch("/api/admin/settings", {
             method: "POST",
-            body: { uin: "101", requireInvite: nextVal, ts, sig }
+            body: { uin: "404", requireInvite: nextVal, ts, sig }
           });
           if (serverInfo) serverInfo.requireInvite = Boolean(res.requireInvite);
           syncAdminToggleUi(res.requireInvite);
@@ -7612,11 +7612,11 @@ function openInvitesDrawer() {
 
       body.appendChild(adminSec);
 
-      // 2. Founder #101 Reserved UIN Invite Minting
+      // 2. Founder #404 Reserved UIN Invite Minting
       const mintSec = document.createElement("section");
       mintSec.className = "drawer-section";
       mintSec.innerHTML = `
-        <h4>創始門牌 #101 簽發保留號邀請碼</h4>
+        <h4>創始門牌 #404 簽發保留號邀請碼</h4>
         <p class="field-hint">可指定 0–99 保留號段門牌（例如 7、88），產生專屬保留邀請碼送給指定對象。</p>
         <form class="gate-form" novalidate>
           <div style="display:grid;grid-template-columns:100px 1fr;gap:8px;">
@@ -7649,11 +7649,11 @@ function openInvitesDrawer() {
 
         try {
           const ts = Date.now();
-          const sigText = `mint:101:${count}:${reservedUin || ""}:${ts}`;
+          const sigText = `mint:404:${count}:${reservedUin || ""}:${ts}`;
           const sig = await signText(sigText, getSigningKey(state.identity));
           const res = await apiFetch("/api/mint-invites", {
             method: "POST",
-            body: { uin: "101", count, reservedUin, ts, sig }
+            body: { uin: "404", count, reservedUin, ts, sig }
           });
 
           const created = (res.invites || []).map((code) => ({
