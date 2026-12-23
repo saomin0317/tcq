@@ -200,6 +200,7 @@ async function main() {
     console.log("");
     if (picked.has("devices")) await runScript("tests/device-link-e2e.mjs", { TCQ_URL: BASE_URL });
     console.log("");
+    if (picked.has("security")) await runScript("tests/bot-fallback.mjs", {});
     if (picked.has("home")) await runScript("tests/home-e2e.mjs", { TCQ_URL: BASE_URL });
     if (picked.has("seo")) await runScript("tests/seo-stats-e2e.mjs", { TCQ_URL: BASE_URL });
     if (picked.has("voice")) await runScript("tests/voice-e2e.mjs", { TCQ_URL: BASE_URL });
