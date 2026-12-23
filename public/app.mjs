@@ -100,7 +100,7 @@ const EMBED_UI = {
 const EMBED_CONFIG = {
   "101": {
     zh: {
-      name: "小愛",
+      name: "薩摩客服小愛",
       placeholder: "問薩摩的事...",
       greeting: "Hi 👋 我是小愛,薩摩家的 AI 客服。想問什麼直接打,不用先留資料。",
       chips: ["你們做什麼?", "LINE AI 客服多少錢?", "做一個網站要多久?", "怎麼開始合作?"]
@@ -112,7 +112,7 @@ const EMBED_CONFIG = {
       chips: ["What do you do?", "Do you build LINE chatbots?", "How long does a website take?", "How do we get started?"]
     },
     ja: {
-      name: "小愛",
+      name: "薩摩の小愛",
       placeholder: "ご質問をどうぞ...",
       greeting: "こんにちは、薩摩創意の AI アシスタント「小愛」です。ご質問をそのまま入力してください。お名前やご連絡先は後からで大丈夫です。",
       chips: ["どんな会社ですか?", "LINEのAIチャットボットは作れますか?", "ホームページ制作の期間は?", "日本の代理店向けの開発はありますか?"],
@@ -2408,6 +2408,10 @@ async function importEmbedHistory(history) {
 }
 
 async function startEmbedMode() {
+  document.querySelector(".chat-peer-title").prepend(dom.chatPeerLamp);
+  const tcqLink = $("embed-tcq-link");
+  tcqLink.href = `https://tcq.tw/${EMBED_UIN}`;
+  tcqLink.textContent = `#${EMBED_UIN} TCQ.tw`;
   applyEmbedLang();
   dom.composerInput.maxLength = 500;
   for (const b of document.querySelectorAll("[data-embed-lang]")) {

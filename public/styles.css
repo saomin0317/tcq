@@ -3797,7 +3797,7 @@ body:not(.is-embed) .embed-only {
 .is-embed #btn-attach-file,
 .is-embed #btn-send-knock,
 .is-embed .live-typing-text,
-.is-embed .composer-foot:not(.embed-only) {
+.is-embed .composer-foot {
   display: none !important;
 }
 
@@ -3827,6 +3827,23 @@ body:not(.is-embed) .embed-only {
   flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
+}
+
+.embed-tcq-link {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.is-embed .chat-peer-title {
+  gap: 7px;
+  flex-wrap: nowrap;
+  overflow: hidden;
+  padding: 0 4px;
+  margin-left: -4px;
+}
+
+.is-embed .chat-peer-name {
+  white-space: nowrap;
 }
 
 .embed-langs {
@@ -3877,6 +3894,3 @@ body:not(.is-embed) .embed-only {
   font-size: 16px;
 }
 
-.is-embed .composer-foot {
-  justify-content: flex-end;
-}
