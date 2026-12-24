@@ -317,7 +317,7 @@ async function main() {
             headers: { "content-type": "application/json", ...(token ? { "x-admin-token": token } : {}) },
             body: JSON.stringify(body)
           });
-        for (const n of ["101", "404", "520"]) {
+        for (const n of ["101", "404", "520", "680"]) {
           const chk = await fetchJson(`/api/check-uin/${n}`);
           assert.equal(chk.data.available, false, `官方保留號 #${n} 不應顯示可領取`);
           await assert.rejects(registerCitizenDirect("", null, n), /官方保留號/, `#${n} 不得自由領取`);
