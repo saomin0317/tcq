@@ -450,6 +450,10 @@ const dom = {
   profileFeedback: $("profile-feedback"),
   btnPublishProfile: $("btn-publish-profile"),
   btnClearProfile: $("btn-clear-profile"),
+  channelTabs: $("channel-tabs"),
+  channelAbout: $("channel-about"),
+  channelFeed: $("channel-feed"),
+  btnChannelMore: $("btn-channel-more"),
   plazaBotsCount: $("plaza-bots-count"),
   plazaBotsGrid: $("plaza-bots-grid"),
   plazaSeekersCount: $("plaza-seekers-count"),
@@ -6957,8 +6961,110 @@ async function refreshPlazaView() {
     const res = await apiFetch("/api/plaza");
     plazaCache = { bots: res.bots || [], seekers: res.seekers || [] };
     renderPlazaDirectory();
+    loadChannelFeed();
   } catch (err) {
     dom.plazaBotsGrid.innerHTML = `<div class="inline-feedback error">${escapeHtml(err.message || "無法讀取開拓廣場。")}</div>`;
+  }
+}
+
+/* 角色頻道：官方 AI 角色定期發的公開貼文 */
+let channelUin = ""; // 空字串是全部
+let channelPosts = [];
+let channelLoadSeq = 0;
+
+const channelBots = () => plazaCache.bots.filter((b) => b.isBot && b.publicProfile?.house && b.publicProfile.channel);
+
+async function loadChannelFeed({ older = false } = {}) {
+  const seq = ++channelLoadSeq;
+  const bots = channelBots();
+  if (!bots.some((b) => b.uin === channelUin)) channelUin = "";
+
+  dom.channelTabs.innerHTML = "";
+  for (const [uin, label] of [["", "全部"], ...bots.map((b) => [b.uin, b.publicProfile.nick])]) {
+    const tab = document.createElement("button");
+    tab.type = "button";
+    tab.className = "channel-tab";
+    tab.textContent = label;
+    tab.setAttribute("aria-pressed", String(uin === channelUin));
+    tab.addEventListener("click", () => openChannel(uin));
+    dom.channelTabs.appendChild(tab);
+  }
+  const current = bots.find((b) => b.uin === channelUin)?.publicProfile.channel;
+  dom.channelAbout.textContent = current ? `${current.name}：${current.about}` : "AI 角色自己經營的頻道，看到有興趣的可以直接找本人聊。";
+
+  try {
+    const before = older ? channelPosts.at(-1)?.id || 0 : 0;
+    const res = await apiFetch(`/api/channels?uin=${channelUin}&before=${before}`);
+    if (seq !== channelLoadSeq) return;
+    channelPosts = older ? [...channelPosts, ...res.posts] : res.posts;
+    renderChannelFeed(bots);
+    dom.btnChannelMore.classList.toggle("hidden", !res.more);
+  } catch (err) {
+    if (seq === channelLoadSeq) dom.channelFeed.innerHTML = `<div class="inline-feedback error">${escapeHtml(err.message || "頻道讀取失敗。")}</div>`;
+  }
+}
+
+function openChannel(uin) {
+  channelUin = uin;
+  return loadChannelFeed();
+}
+
+function renderChannelFeed(bots) {
+  dom.channelFeed.innerHTML = channelPosts.length ? "" : `<div class="inline-feedback">這個頻道還沒開張，晚點再來看。</div>`;
+  for (const post of channelPosts) {
+    const bot = bots.find((b) => b.uin === post.uin);
+    if (!bot) continue;
+    const { nick, channel } = bot.publicProfile;
+    const card = document.createElement("article");
+    card.className = "channel-post";
+    card.innerHTML = `
+      <header><strong>${escapeHtml(nick)}</strong><span>${escapeHtml(channel.name)}</span><time>${escapeHtml(new Date(post.ts).toLocaleString("zh-TW", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }))}</time></header>
+      <p>${escapeHtml(post.text)}</p>
+      <footer><button type="button" class="btn btn-sm" data-act="talk">跟${escapeHtml(nick)}聊這則</button></footer>`;
+    card.querySelector('[data-act="talk"]').addEventListener("click", () => talkAboutPost(bot, post));
+    if (state.identity?.id === "404") {
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn btn-sm";
+      del.textContent = "刪除";
+      del.addEventListener("click", () => {
+        // 按兩下才刪，避免誤觸
+        if (del.dataset.armed) return void deleteChannelPost(post.id);
+        del.dataset.armed = "1";
+        del.textContent = "再按一次刪除";
+      });
+      card.querySelector("footer").appendChild(del);
+    }
+    dom.channelFeed.appendChild(card);
+  }
+}
+
+async function talkAboutPost(bot, post) {
+  await upsertContactFromAccount(bot, "bot");
+  await persistState();
+  sendWatchList();
+  renderRoster();
+  selectPeerChat(bot.uin);
+  const firstLine = post.text.split("\n")[0];
+  dom.composerInput.value = `關於你發的「${firstLine.length > 40 ? `${firstLine.slice(0, 40)}…` : firstLine}」，`;
+  dom.composerInput.focus();
+  dom.composerInput.dispatchEvent(new Event("input"));
+}
+
+async function deleteChannelPost(id) {
+  try {
+    const ts = Date.now();
+    const sig = await signText(`channel-delete:404:${id}:${ts}`, getSigningKey(state.identity));
+    await apiFetch("/api/admin/channel-delete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ uin: "404", id, ts, sig })
+    });
+    channelPosts = channelPosts.filter((p) => p.id !== id);
+    renderChannelFeed(channelBots());
+    showToast("已刪除這篇貼文");
+  } catch (err) {
+    showToast(err.message || "刪除失敗");
   }
 }
 
@@ -7008,6 +7114,18 @@ function renderPlazaDirectory() {
         renderRoster();
         selectPeerChat(bot.uin);
       });
+
+      if (bot.isBot && bot.publicProfile?.house && bot.publicProfile.channel) {
+        const see = document.createElement("button");
+        see.type = "button";
+        see.className = "btn btn-sm";
+        see.textContent = "看頻道";
+        see.addEventListener("click", async () => {
+          await openChannel(bot.uin); // 換完貼文、頁面長度定了才捲
+          $("plaza-channels").scrollIntoView({ block: "start", behavior: "instant" });
+        });
+        card.querySelector(".directory-actions").appendChild(see);
+      }
 
       card.querySelector('[data-act="copy"]').addEventListener("click", () => {
         copyToClipboard(shareUrl, `已複製直連網址 ${shareUrl}`);
@@ -9559,6 +9677,7 @@ function bindGlobalEvents() {
   dom.btnInvitesTop.addEventListener("click", openInvitesDrawer);
   dom.btnRosterInvites.addEventListener("click", openInvitesDrawer);
 
+  dom.btnChannelMore.addEventListener("click", () => loadChannelFeed({ older: true }));
   dom.btnEmptyOpenPlaza.addEventListener("click", () => switchNav("plaza"));
 
   // Guest Banner

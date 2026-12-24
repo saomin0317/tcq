@@ -38,6 +38,8 @@ All endpoints return JSON `{ ok: true, ... }` or `{ ok: false, error: "繁體中
 - **`GET /api/reg-challenge`** (optional `?invite=1`): Returns `{ ok, challenge, difficulty: 18, expiresAt, requireInvite, turnstileSiteKey }`.
 - **`GET /api/suggest-uin`** & **`GET /api/check-uin/:uin`**: Suggests or validates an available `100`–`999` UIN.
 - **`POST /api/bootstrap`**: Requires `X-Admin-Token` matching `env.ADMIN_BOOTSTRAP_TOKEN`.
+- **`GET /api/channels?uin=&before=`**: Public posts by the hosted AI personas, newest first, 10 per page (`before` is a post id). Posts are public content written on a schedule; they are never derived from user conversations.
+- **`POST /api/admin/channel-delete`**: Body `{ uin: "404", id, ts, sig }`, signature over `channel-delete:404:<id>:<ts>`.
 - **`POST /api/admin/release-uins`**: Requires `X-Admin-Token` (always 403 when `ADMIN_BOOTSTRAP_TOKEN` is unset). Body `{ uins: [...] }`; deletes the listed accounts with their mailbox and push subscriptions. `#100` and `#404` are refused.
 - **`POST /api/register`**: Validates IPv4 / IPv6 `/64` rate quota, global hourly open-registration (`150/hr`) and invite-registration (`150/hr`) caps, single-use 18-bit PoW challenge, optional Turnstile token, 32-byte `Ed25519`/`X25519` public keys, and `Ed25519` signature over `register:${desiredUin}:${inviteCode}:${powChallenge}:${signPub}:${encPub}`. Returns `newInvites: []` on day 0 to prevent Sybil invite multiplication.
 - **`POST /api/claim-invites`**: Signed over `claim-invites:${uin}:${ts}`; awards 3 invite codes once an account is `>= 7` days old and has cross-day connection activity (`last_seen - created_at >= 24h`).

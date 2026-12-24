@@ -15,6 +15,7 @@ import {
   createPersonaBots
 } from "./builtin-bot.mjs";
 import { PERSONAS } from "./personas.mjs";
+import { ChannelDesk } from "./channels.mjs";
 import {
   ensureVapidKeys,
   validatePushEndpointUrl,
@@ -276,6 +277,7 @@ export class TcqHub extends DurableObject {
     this.builtinBot = new BuiltinConciergeBot(this);
     // 官方雲端 AI：#100 客服與十個 AI 角色
     this.houseBots = new Map([[BUILTIN_BOT_UIN, this.builtinBot], ...createPersonaBots(this)]);
+    this.channels = new ChannelDesk(this);
     this.vapidKeys = null;
 
     if (typeof WebSocketRequestResponsePair === "function") {
@@ -290,6 +292,7 @@ export class TcqHub extends DurableObject {
 
     this.ctx.blockConcurrencyWhile(async () => {
       this.initSchema();
+      this.channels.initSchema();
       for (const bot of this.houseBots.values()) await bot.ensureInitialized();
       this.vapidKeys = await ensureVapidKeys(this.sql, this.env);
     });
@@ -634,6 +637,11 @@ export class TcqHub extends DurableObject {
     } catch {
       // Ignore
     }
+  }
+
+  /** 只由本 Worker 的 cron 以 RPC 呼叫，外部網址進不來 */
+  async runChannels() {
+    return this.channels.run();
   }
 
   sweepExpiredUnauthedSockets(now = Date.now()) {
@@ -1159,7 +1167,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.14.0",
+        version: "0.15.0",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,
@@ -1812,6 +1820,34 @@ export class TcqHub extends DurableObject {
         requireInvite ? "1" : "0"
       );
       return jsonResp({ ok: true, requireInvite });
+    }
+
+    if (path === "/api/channels" && request.method === "GET") {
+      const before = Number(url.searchParams.get("before") || 0);
+      const uin = String(url.searchParams.get("uin") || "");
+      return jsonResp({ ok: true, ...this.channels.list({ uin, before: Number.isSafeInteger(before) && before > 0 ? before : 0 }) });
+    }
+
+    if (path === "/api/admin/channel-delete" && request.method === "POST") {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResp({ ok: false, error: "無效的 JSON 格式" }, 400);
+      }
+      const uin = String(body.uin || "").trim();
+      const postId = Number(body.id || 0);
+      const ts = Number(body.ts || 0);
+      const sig = String(body.sig || "").trim();
+      if (!ADMIN_UINS.has(uin) || !Number.isSafeInteger(postId) || !(Math.abs(Date.now() - ts) <= 5 * 60 * 1000)) {
+        return jsonResp({ ok: false, error: `僅管理門牌 #${ADMIN_UIN} 可刪除貼文` }, 403);
+      }
+      const acc = this.sql.exec(`SELECT sign_pub FROM accounts WHERE uin = ?`, uin).toArray()[0];
+      if (!acc || !(await verifyText(`channel-delete:${uin}:${postId}:${ts}`, sig, acc.sign_pub))) {
+        return jsonResp({ ok: false, error: "簽章驗證失敗" }, 401);
+      }
+      if (!(await this.consumeHttpSigOnce(sig))) return jsonResp({ ok: false, error: "請勿重複送出" }, 409);
+      return this.channels.remove(postId) ? jsonResp({ ok: true }) : jsonResp({ ok: false, error: "找不到這篇貼文" }, 404);
     }
 
     if (path === "/api/plaza" && request.method === "GET") {
@@ -2867,6 +2903,11 @@ export class TcqHub extends DurableObject {
 }
 
 export default {
+  async scheduled(_event, env) {
+    const posted = await env.TCQ_HUB.get(env.TCQ_HUB.idFromName("TCQ_GLOBAL_V1")).runChannels();
+    if (posted.length) console.log("[channels] 已發文", posted.join(","));
+  },
+
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.hostname === "www.tcq.tw") {

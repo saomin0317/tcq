@@ -9,7 +9,8 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { chromium } from "playwright-core";
 import { PersonaBot, readClientContext } from "../src/builtin-bot.mjs";
-import { PERSONAS, SOUPS, chooseSoup, drawTarot } from "../src/personas.mjs";
+import { PERSONAS, SOUPS, chooseSoup, currentSoup, drawTarot, drawnCards } from "../src/personas.mjs";
+import { RELATIVE_TAROT } from "../src/relative-tarot.mjs";
 
 const BASE = process.env.TCQ_URL;
 const SHOTS = process.env.TCQ_SHOT_DIR || "";
@@ -27,15 +28,27 @@ function checkSpecs() {
     assert.ok(p.profile.starters.length >= 3);
     assert.match(p.systemPrompt([{ role: "user", text: "嗨" }]), /1925/);
   }
-  const cards = drawTarot(3).map((c) => c.split("（")[0]);
-  assert.equal(new Set(cards).size, 3);
+  assert.equal(RELATIVE_TAROT.length, 78);
+  assert.equal(new Set(drawTarot(3).map((d) => d.card.name)).size, 3);
+  const old = drawnCards([
+    { role: "assistant", text: "第一張〈隱者・逆位〉，第二張〈寶劍王牌・正位〉" },
+    { role: "user", text: "〈塔・正位〉" },
+    { role: "assistant", text: "〈不存在・正位〉" }
+  ]);
+  assert.deepEqual(old.map((d) => [d.card.name, d.up]), [["隱者", false], ["寶劍王牌", true]]);
+  const again = byNick("塔羅師小夜").systemPrompt([{ role: "assistant", text: "〈隱者・逆位〉" }, { role: "user", text: "再說清楚" }]);
+  assert.ok(again.includes(RELATIVE_TAROT.find((c) => c.name === "隱者").rv), "追問要帶回同一張牌的牌義");
 
   const said = (i) => ({ role: "assistant", text: `〈${SOUPS[i].title}〉` });
   const ask = (text) => ({ role: "user", text });
   assert.equal(chooseSoup([said(2), ask("他是男的嗎")]), SOUPS[2]);
   assert.equal(chooseSoup([said(2), ask("換一題")]), SOUPS[3]);
   assert.equal(chooseSoup([said(SOUPS.length - 1), ask("下一題")]), SOUPS[0]);
-  assert.equal(chooseSoup([ask(`〈${SOUPS[4].title}〉`), ask("出題")], 0), SOUPS[0], "使用者自己打題名不算");
+  assert.equal(chooseSoup([said(2), ask(`關於你發的「〈${SOUPS[4].title}〉」`)]), SOUPS[4], "從頻道點進來要接那一題");
+  const at = (d) => currentSoup(Date.parse(`${d}T12:00:00+08:00`));
+  assert.equal(at("2026-12-24"), at("2026-12-27"));
+  assert.notEqual(at("2026-12-27"), at("2026-12-28"));
+  assert.notEqual(at("2026-12-30"), at("2026-12-31"));
 
   assert.equal(readClientContext(undefined), null);
   assert.deepEqual(readClientContext([{ role: "system", text: "x" }, null, { role: "user", text: 5 }, { role: "user", text: " 嗨 " }]), [{ role: "user", text: "嗨" }]);
