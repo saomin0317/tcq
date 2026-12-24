@@ -9,7 +9,9 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { chromium } from "playwright-core";
 import { PersonaBot, readClientContext } from "../src/builtin-bot.mjs";
-import { PERSONAS, SOUPS, chooseSoup, currentSoup, drawTarot, drawnCards } from "../src/personas.mjs";
+import { AQ_QUESTIONS } from "../src/aq-questions.mjs";
+import { loadLive, readBoard, readFeed } from "../src/live-source.mjs";
+import { PERSONAS, dailyQuiz, drawTarot, drawnCards, quizState } from "../src/personas.mjs";
 import { RELATIVE_TAROT } from "../src/relative-tarot.mjs";
 
 const BASE = process.env.TCQ_URL;
@@ -20,8 +22,8 @@ const pass = (name) => console.log(`[PASS] ${name}`);
 const byNick = (nick) => PERSONAS.find((p) => p.profile.nick === nick);
 
 function checkSpecs() {
-  assert.equal(PERSONAS.length, 10);
-  assert.equal(new Set(PERSONAS.map((p) => p.uin)).size, 10);
+  assert.equal(PERSONAS.length, 12);
+  assert.equal(new Set(PERSONAS.map((p) => p.uin)).size, 12);
   for (const p of PERSONAS) {
     assert.match(p.uin, /^[1-9]\d{2}$/);
     assert.ok(!["100", "101", "404"].includes(p.uin));
@@ -39,23 +41,29 @@ function checkSpecs() {
   const again = byNick("相對塔羅").systemPrompt([{ role: "assistant", text: "〈隱者・逆位〉" }, { role: "user", text: "再說清楚" }]);
   assert.ok(again.includes(RELATIVE_TAROT.find((c) => c.name === "隱者").rv), "追問要帶回同一張牌的牌義");
 
-  const said = (i) => ({ role: "assistant", text: `〈${SOUPS[i].title}〉` });
-  const ask = (text) => ({ role: "user", text });
-  assert.equal(chooseSoup([said(2), ask("他是男的嗎")]), SOUPS[2]);
-  assert.equal(chooseSoup([said(2), ask("換一題")]), SOUPS[3]);
-  assert.equal(chooseSoup([said(SOUPS.length - 1), ask("下一題")]), SOUPS[0]);
-  assert.equal(chooseSoup([said(2), ask(`關於你發的「〈${SOUPS[4].title}〉」`)]), SOUPS[4], "從頻道點進來要接那一題");
-  const at = (d) => currentSoup(Date.parse(`${d}T12:00:00+08:00`));
-  assert.equal(at("2026-12-24"), at("2026-12-27"));
-  assert.notEqual(at("2026-12-27"), at("2026-12-28"));
-  assert.notEqual(at("2026-12-30"), at("2026-12-31"));
+  const asked = (i) => ({ role: "assistant", text: `〈題號 ${i + 1}〉` });
+  const user = (text) => ({ role: "user", text });
+  const right = "ABCD"[AQ_QUESTIONS[2].answer];
+  const wrong = "ABCD"[(AQ_QUESTIONS[2].answer + 1) % 4];
+  const won = quizState([asked(2), user(`我選${right.toLowerCase()}`)]);
+  assert.deepEqual([won.current, won.right, won.total], [2, 1, 1]);
+  assert.deepEqual([quizState([asked(2), user(wrong)]).right, quizState([asked(2), user(wrong)]).total], [0, 1]);
+  const q2 = AQ_QUESTIONS[2];
+  assert.equal(quizState([asked(2), user(`是${q2.options[q2.answer]}吧`)]).picked, q2.answer, "直接打答案也算");
+  assert.equal(quizState([asked(2), user("給點提示")]).picked, -1);
+  assert.equal(quizState([user("關於你發的「〈題號 3〉」")]).current, 2, "從頻道點進來要接那一題");
+  assert.equal(AQ_QUESTIONS[quizState([asked(2), user("換三國的")]).next].category, "三國歷史");
+  for (let i = 0; i < 50; i++) assert.notEqual(quizState([asked(2), user("換一題")]).next, 2, "不重複出題");
+  const day = (d) => dailyQuiz(Date.parse(`2026-12-24T12:00:00+08:00`) + d * 86400000);
+  assert.equal(new Set(AQ_QUESTIONS.map((_, d) => day(d))).size, AQ_QUESTIONS.length, "每日一題一輪不重複");
+  assert.notEqual(AQ_QUESTIONS[day(0)].category, AQ_QUESTIONS[day(1)].category);
 
   assert.equal(readClientContext(undefined), null);
   assert.deepEqual(readClientContext([{ role: "system", text: "x" }, null, { role: "user", text: 5 }, { role: "user", text: " 嗨 " }]), [{ role: "user", text: "嗨" }]);
   const big = readClientContext(Array.from({ length: 99 }, (_, i) => ({ role: "user", text: `${i}`.padEnd(5000, "字") })));
   assert.ok(big.length <= 40 && big.reduce((n, t) => n + t.text.length, 0) <= 12000);
   assert.ok(big.at(-1).text.startsWith("98"), "要留最近的");
-  pass("P-1. 十個角色的號碼、按鈕、安全規則、抽牌、出題與對話長度上限");
+  pass("P-1. 所有角色的號碼、按鈕、安全規則、抽牌、對答案與對話長度上限");
 }
 
 async function checkBudget() {
@@ -78,7 +86,7 @@ async function checkBudget() {
   assert.deepEqual(said.slice(0, 2), ["AI", "AI"]);
   assert.match(said[2], /額度用完/);
   assert.deepEqual([...meta.keys()], ["persona_llm_budget"], "不能動到 #100 的額度");
-  pass("P-2. 十個角色共用每日額度，用完會說明，不影響 #100");
+  pass("P-2. 所有角色共用每日額度，用完會說明，不影響 #100");
 }
 
 /** 找店：指令不外露、店名只來自 94eat、查不到與用完都講得清楚 */
@@ -117,6 +125,44 @@ async function checkEat() {
     globalThis.fetch = real;
   }
   pass("P-2b. 94Eat 找店：指令不外露、查不到、斷線、每日上限");
+}
+
+/** 即時資料：解析、快取、斷線時的處理 */
+async function checkLive() {
+  const feed = readFeed(
+    `<item><title>甲 &amp; 乙</title><link>https://dshow.com.tw/a/1.html</link><pubDate>2026-12-24T08:00:00+08:00</pubDate><description>本則消息整理自 Google 新聞</description></item>
+     <item><title>壞連結</title><link>https://evil.com/</link></item>`,
+    "https://dshow.com.tw/"
+  );
+  assert.equal(feed.length, 1);
+  assert.deepEqual([feed[0].title, feed[0].note], ["甲 & 乙", ""]);
+  assert.equal(readBoard({ stations: [{ id: "newslive", num: 2, name: "新聞台", now: { title: "政論" } }] })[0].now, "");
+  const meta = new Map();
+  const sql = { exec: (q, ...a) => (q.startsWith("SELECT") ? { toArray: () => (meta.has(a[0]) ? [{ v: meta.get(a[0]) }] : []) } : void meta.set(a[0], a[1])) };
+  const real = globalThis.fetch;
+  const loud = console.error;
+  let calls = 0;
+  let up = true;
+  globalThis.fetch = async () => {
+    calls += 1;
+    if (!up) throw new Error("斷線");
+    return { ok: true, text: async () => "<item><title>新聞</title><link>https://dshow.com.tw/a/2.html</link></item>" };
+  };
+  try {
+    assert.equal((await loadLive({ sql }, "dshow", 1000)).length, 1);
+    await loadLive({ sql }, "dshow", 60000);
+    assert.equal(calls, 1, "短時間內用快取");
+    up = false;
+    console.error = () => {}; // 故意斷線
+    assert.equal((await loadLive({ sql }, "dshow", 3600000)).length, 1, "斷線先用舊的");
+    assert.equal((await loadLive({ sql }, "dshow", 3 * 86400000)).length, 0, "太舊就不用");
+    assert.equal((await loadLive({ sql }, "tentv", 1000)).length, 0);
+  } finally {
+    globalThis.fetch = real;
+    console.error = loud;
+  }
+  assert.match(byNick("Ten TV").liveText([]), /查不到/);
+  pass("P-2d. 即時資料：只收自家連結、快取、斷線不亂講");
 }
 
 /** 只有自家網站可以點 */
@@ -169,6 +215,7 @@ async function main() {
   checkSpecs();
   await checkBudget();
   await checkEat();
+  await checkLive();
   assert.ok(BASE, "需要 TCQ_URL");
 
   const plaza = await (await fetch(`${BASE}/api/plaza`)).json();
@@ -179,7 +226,7 @@ async function main() {
     const check = await (await fetch(`${BASE}/api/check-uin/${p.uin}`)).json();
     assert.equal(check.available, false);
   }
-  pass("P-3. 開拓廣場列出十個角色、都在線，號碼別人領不走");
+  pass("P-3. 開拓廣場列出所有角色、都在線，號碼別人領不走");
 
   const executablePath = [process.env.CHROME_PATH, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"].find((p) => p && existsSync(p));
   const browser = await chromium.launch(executablePath ? { executablePath, headless: true } : { channel: "chrome", headless: true });
@@ -192,7 +239,7 @@ async function main() {
   };
 
   const guestFlow = async () => {
-    const story = byNick("說書人");
+    const story = byNick("丑時放映室");
     const phone = await device({ viewport: { width: 375, height: 740 }, isMobile: true, hasTouch: true });
     await phone.goto(`${BASE}/${story.uin}`);
     await phone.locator(".persona-starters .action-chip").first().waitFor();
@@ -203,8 +250,7 @@ async function main() {
     assert.equal(await phone.locator(".persona-starters").count(), 0, "開始聊就收起開場按鈕");
     await shot(phone, "p2-guest-reply");
     if (REAL) {
-      assert.match(first, /1\./);
-      await phone.locator("#composer-input").fill("我叫阿土伯，帶著一隻瞎眼的黃狗。選 1");
+      await phone.locator("#composer-input").fill("我想自己走進怪談。我叫阿土伯，帶著一隻瞎眼的黃狗。");
       await phone.locator("#btn-send-note").click();
       await reply(phone, 2);
       await phone.waitForTimeout(20000); // 伺服器此時已休眠，記憶體清空
@@ -250,7 +296,7 @@ async function main() {
   const linkFlow = async () => {
     if (!REAL) return;
     const phone = await device({ viewport: { width: 375, height: 740 }, isMobile: true, hasTouch: true });
-    for (const [nick, ask, href] of [["94Eat", "我在台北車站，吃什麼", /^https:\/\/94eat\.com\/go\//], ["Minus eBike", "想騎到淡水", /^https:\/\/minus\.tw\/routes\/#hard1$/]]) {
+    for (const [nick, ask, href] of [["94Eat", "我在台北車站，吃什麼", /^https:\/\/94eat\.com\/go\//], ["Minus eBike", "想騎到淡水", /^https:\/\/minus\.tw\/routes\/#hard1$/], ["Ten TV", "吃飯配什麼", /^https:\/\/satsumacreative\.tw\/tentv\/$/], ["dshow", "最近有什麼演唱會", /^https:\/\/dshow\.com\.tw\/a\//], ["PokerScope", "今天有什麼新聞", /^https:\/\/thepokerscope\.com\/a\//]]) {
       await phone.goto(`${BASE}/${byNick(nick).uin}`);
       await phone.locator(".persona-starters .action-chip").first().waitFor();
       await phone.locator("#composer-input").fill(ask);

@@ -1432,7 +1432,7 @@ function openPrivacyPolicyDrawer() {
     sec3.className = "drawer-section";
     sec3.innerHTML = `
       <h4>3. 官方 #100 客服、自架 AI 節點與熟人 P2P 注意事項</h4>
-      <p class="field-hint">• <strong>官方 #100（TCQ 客服）例外揭露</strong>：#100 由官方直接託管於同台 Cloudflare Worker 雲端伺服器（私鑰存於官方資料庫）並串接 Google Gemini 模型（已設定 store:false 關閉對話存檔且付費層不拿來訓練模型；Google 仍會依防濫用政策短期暫存請求），因此傳給 #100 的提問官方客服引擎與模型商可讀取。開拓廣場上的官方 AI 角色（巷口阿嬤、說書人等）也是同樣做法。請 #176（94Eat）找店時，你說的地名會傳給 94eat.com 與 Google 地圖查詢，不附你的號碼。</p>
+      <p class="field-hint">• <strong>官方 #100（TCQ 客服）例外揭露</strong>：#100 由官方直接託管於同台 Cloudflare Worker 雲端伺服器（私鑰存於官方資料庫）並串接 Google Gemini 模型（已設定 store:false 關閉對話存檔且付費層不拿來訓練模型；Google 仍會依防濫用政策短期暫存請求），因此傳給 #100 的提問官方客服引擎與模型商可讀取。開拓廣場上的官方 AI 角色（巷口阿嬤、毒舌編輯等）也是同樣做法。請 #176（94Eat）找店時，你說的地名會傳給 94eat.com 與 Google 地圖查詢，不附你的號碼。</p>
       <p class="field-hint">• <strong>外部自架 AI Bot / 工作區節點</strong>：私鑰僅在架設者自家電腦上，TCQ 官方平台看不到內容，但架設該節點的主人（及其選用的模型服務商）可讀取解封後的訊息。</p>
       <p class="field-hint">• <strong>熟人 WebRTC P2P 直傳</strong>：僅在雙方互加於熟人分層（摯友或工作）且非隱身時啟動點對點直傳；對陌生人與臨時訪客一律走伺服器加密中繼，保護你的真實公網 IP 不外洩。</p>
     `;
@@ -3651,7 +3651,8 @@ function renderChatTimeline() {
 /** 官方角色的文字裡，只有我們自己的網站變成可以點的連結；其他網址（可能是 AI 編的）維持純文字 */
 const OWN_LINK_HOSTS = new Set([
   "tcq.tw", "tarot-ai.saomin.tw", "minus.tw", "shop.minus.tw", "94eat.com", "satsumacreative.tw",
-  "misu.tw", "grabquiz.com", "www.youtube.com", "line.me"
+  "misu.tw", "grabquiz.com", "dshow.com.tw", "thepokerscope.com",
+  "www.youtube.com", "youtu.be", "line.me"
 ]);
 
 function linkOwnSites(el) {

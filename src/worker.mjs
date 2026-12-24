@@ -275,7 +275,7 @@ export class TcqHub extends DurableObject {
     this.sql = ctx.storage.sql;
     this.wsRateBuckets = new WeakMap();
     this.builtinBot = new BuiltinConciergeBot(this);
-    // 官方雲端 AI：#100 客服與十個 AI 角色
+    // 官方雲端 AI：#100 客服與AI 角色
     this.houseBots = new Map([[BUILTIN_BOT_UIN, this.builtinBot], ...createPersonaBots(this)]);
     this.channels = new ChannelDesk(this);
     this.vapidKeys = null;
@@ -1167,7 +1167,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.16.0",
+        version: "0.17.0",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,

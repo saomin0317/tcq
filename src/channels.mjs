@@ -1,5 +1,6 @@
 /** TCQ — 官方 AI 角色在開拓廣場的頻道：排程發文、讀取、管理員刪文。貼文是公開內容，跟使用者的對話無關。 */
 
+import { loadLive } from "./live-source.mjs";
 import { PERSONAS } from "./personas.mjs";
 
 const KEEP_PER_CHANNEL = 60;
@@ -38,11 +39,11 @@ export class ChannelDesk {
         UNIQUE (uin, slot)
       );
     `);
-    // 2026-12-24：#683、#176、#276 換了身分，清掉前一個角色發的文（只做一次）
-    const done = this.hub.sql.exec(`SELECT 1 FROM meta WHERE k = 'channel_rename_20261224'`).toArray()[0];
-    if (!done) {
-      this.hub.sql.exec(`DELETE FROM channel_posts WHERE uin IN ('683', '176', '276')`);
-      this.hub.sql.exec(`INSERT INTO meta (k, v) VALUES ('channel_rename_20261224', '1')`);
+    // 2026-12-24：這些號碼換了身分，清掉前一個角色發的文（各做一次）
+    for (const [key, uins] of [["channel_rename_20261224", "'683', '176', '276'"], ["channel_rename_20261224b", "'768', '583', '901'"]]) {
+      if (this.hub.sql.exec(`SELECT 1 FROM meta WHERE k = ?`, key).toArray()[0]) continue;
+      this.hub.sql.exec(`DELETE FROM channel_posts WHERE uin IN (${uins})`);
+      this.hub.sql.exec(`INSERT INTO meta (k, v) VALUES (?, '1')`, key);
     }
   }
 
@@ -78,21 +79,25 @@ export class ChannelDesk {
     this.running = true;
     const done = [];
     try {
-      for (const { uin, channel } of PERSONAS) {
+      for (const { uin, channel, live: source } of PERSONAS) {
         const any = this.hub.sql.exec(`SELECT 1 FROM channel_posts WHERE uin = ? LIMIT 1`, uin).toArray()[0];
         // 新開的頻道先發一篇，不要空著等到第一個更新日
         const slot = dueSlot(channel, now) || (any ? null : "first");
         if (!slot) continue;
         if (this.hub.sql.exec(`SELECT 1 FROM channel_posts WHERE uin = ? AND slot = ?`, uin, slot).toArray()[0]) continue;
         try {
-          const posts = this.recent(uin, 7);
+          const posts = this.recent(uin, KEEP_PER_CHANNEL);
           const bot = this.hub.houseBots.get(uin);
           if (!bot?.isActiveFallback()) continue;
           if (!channel.fixed && !String(this.hub.env.GEMINI_API_KEY || "").trim()) continue;
-          const body = cleanPost(channel.fixed ? channel.fixed(now) : await bot.writePost(posts));
-          if (!body || (channel.check && !channel.check(body, posts))) throw new Error("稿子不合格，下次重寫");
-          const text = channel.footer ? `${body}\n\n${channel.footer(body, posts)}` : body; // 連結由程式加，不讓 AI 寫網址
-          if (posts.at(-1)?.text === text) continue; // 同一題海龜湯不重貼
+          if (channel.skip?.(now, posts)) continue;
+          const live = source ? await loadLive(this.hub, source, now) : [];
+          if (source && !live.length) throw new Error("即時資料拿不到，下次再寫");
+          const raw = cleanPost(channel.fixed ? channel.fixed(now, posts) : await bot.writePost(posts, live));
+          if (!raw || (channel.check && !channel.check(raw, posts, live))) throw new Error("稿子不合格，下次重寫");
+          const body = raw.replace(/^\s*\[\d+\]\s*/, ""); // 新聞稿開頭的編號只給程式看
+          const text = channel.footer ? `${body}\n\n${channel.footer(raw, posts, live)}` : body; // 連結由程式加，不讓 AI 寫網址
+          if (posts.at(-1)?.text === text) continue;
           this.hub.sql.exec(`INSERT INTO channel_posts (uin, slot, text, created_at) VALUES (?, ?, ?, ?)`, uin, slot, text, Date.now());
           this.hub.sql.exec(
             `DELETE FROM channel_posts WHERE uin = ? AND id NOT IN (SELECT id FROM channel_posts WHERE uin = ? ORDER BY id DESC LIMIT ?)`,
