@@ -268,6 +268,7 @@
           <div><dt>不加好友要怎麼聊天？</dt><dd>把你的網址貼給對方，他點開就能聊。LINE、Telegram、Signal 也各有做法，整理在<a href="/chat-without-adding-friends/">不用加好友就能聊天的方法</a>。</dd></div>
           <div><dt>聊天時有哪些功能？</dt><dd>「傳紙條」不出聲，「敲門」會響。打開「即時逐字」，對方看得到你正在打的字。不想再收到某個號碼的訊息，按「封鎖」就好。</dd></div>
           <div><dt>可以傳語音嗎？</dt><dd>可以。按麥克風圖示切到語音，按住說話、放開送出，往上滑取消，一則最長 60 秒。語音跟文字一樣，送出前就加密。</dd></div>
+          <div><dt>可以傳看完就刪的訊息嗎？</dt><dd>可以。送出前按輸入框下面的「閱後即焚」，這一則就會看完刪除，文字、照片、語音都行。對方點開後倒數 10 秒（長文和語音會久一點），兩邊的內容都刪掉，也不會放進備份。要注意：你會知道對方看過了，而且擋不住截圖或翻拍。對方一直沒點開，你這邊最多留 24 小時。</dd></div>
           <div><dt>有群組或語音通話嗎？</dt><dd>目前沒有語音和視訊通話。一般號碼只有一對一；要多人一起聊，得自己架一個多頻道工作區。</dd></div>
           <div><dt>可以傳照片或檔案嗎？</dt><dd>可以。一般加密轉送與多頻道工作區單檔上限 512 KB，iPhone 拍的幾 MB 大張照片會先在手機上自動壓縮成清晰畫質再加密送出；一對一互加熟人、建立直接連線之後單檔上限是 25 MB，原圖與一般檔案都能直接傳。</dd></div>
           <div><dt>號碼會被收回嗎？</dt><dd>空號剩不到 100 個時，超過 90 天沒上線的才可能收回，偶爾開一下就好。如果人增加，會視情況開放 4 位數號碼。</dd></div>
@@ -679,7 +680,11 @@
             </div>
           </div>
           <div class="composer-foot">
-            <span>無已讀回條設計 · 僅顯示本機加密送出狀態</span>
+            <button type="button" class="toggle-chip hidden" id="btn-burn" aria-pressed="false" title="下一則訊息對方看完就刪">
+              <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3c.5 3.5 5.5 5.5 5.5 10.5a5.5 5.5 0 0 1-11 0c0-2 1-3.5 2-4.5.3 1.5 1 2.3 2 2.5C10 8.5 10.5 5.5 12 3z"/></svg>
+              閱後即焚
+            </button>
+            <span id="composer-note">無已讀回條設計 · 僅顯示本機加密送出狀態</span>
             <span id="composer-limit-hint" class="mono">單檔上限：中繼 512 KB（大照片自動壓縮） / P2P 25 MB</span>
           </div>
         </footer>

@@ -5,6 +5,7 @@
 
 import { countEvent } from "./stats.mjs";
 import { VOICE_MAX_MS, attachHoldToTalk, formatVoiceTime, requestMicrophone, voiceSupported } from "./voice.mjs";
+import { BURN_FALLBACK_TEXT, burnSeconds, burnToAsh, isBurnDue, isBurnImage, isLiveBurn, withoutBurn } from "./burn.mjs";
 import {
   generateIdentityBundle,
   importNonExtractableIdentity,
@@ -426,6 +427,8 @@ const dom = {
   fileAttachInput: $("file-attach-input"),
   btnAttachFile: $("btn-attach-file"),
   composerInput: $("composer-input"),
+  btnBurn: $("btn-burn"),
+  composerNote: $("composer-note"),
   btnSendNote: $("btn-send-note"),
   btnVoiceMode: $("btn-voice-mode"),
   btnHoldToTalk: $("btn-hold-to-talk"),
@@ -620,6 +623,11 @@ function mergeDiskIntoCurrentState(disk) {
     const seenIds = new Set(localList.map((m) => m.id));
     let mergedAny = false;
     for (const dm of diskMsgs) {
+      // 另一個分頁已經焚掉的，這個分頁不能再把內容寫回去
+      if (dm?.burn?.gone && seenIds.has(dm.id)) {
+        const mine = localList.find((m) => m.id === dm.id);
+        if (isLiveBurn(mine)) burnToAsh(mine, dm.burn.seen);
+      }
       if (dm && dm.id && !seenIds.has(dm.id)) {
         localList.push(dm);
         seenIds.add(dm.id);
@@ -792,7 +800,7 @@ function checkAndRecordNewGuestBurst() {
 function sanitizeArchivedGuestMessages(rawMsgs) {
   if (!Array.isArray(rawMsgs)) return [];
   const clean = [];
-  for (const m of rawMsgs) {
+  for (const m of withoutBurn(rawMsgs)) {
     if (!m || !m.id) continue;
     if (m.kind === "file") {
       // Strip large base64 payloads from archived guests to save IndexedDB space
@@ -1398,6 +1406,7 @@ function openPrivacyPolicyDrawer() {
       <h4>1. 我們看不到、也不預設收集的資料</h4>
       <p class="field-hint">一般門牌互聊採裝置端端對端加密架構（X25519 金鑰協商 + AES-256-GCM 密封加密 + Ed25519 收件綁定簽章），以下資料不會以明文留存於伺服器：</p>
       <div class="kv-line"><span class="kv-key">個人對話與附件</span><span class="kv-val">發送前於瀏覽器端加密，一般門牌互聊伺服器無私鑰可解開</span></div>
+      <div class="kv-line"><span class="kv-key">閱後即焚</span><span class="kv-val">對方打開後倒數，兩邊的內容都刪除，不放進備份；只留一行「已刪除」。寄件人會知道你打開了。擋不住截圖或改過的程式</span></div>
       <div class="kv-line"><span class="kv-key">好友名單與分組</span><span class="kv-val">完整名單只存在你的瀏覽器、備份檔（.tcqkey）或自選綁定的個人 Google Drive。上線時伺服器會拿到名單上的號碼（不含暱稱與分組）以回報誰在線，離線就清掉，不寫進資料庫</span></div>
       <div class="kv-line"><span class="kv-key">你的裝置</span><span class="kv-val">每台一組隨機代號與最後上線時間，用來同步對話；不含機型，14 天沒上線就刪。還沒上線的那台會各留一份加密副本，最多 24 小時</span></div>
       <div class="kv-line"><span class="kv-key">手機與電子郵件</span><span class="kv-val">領號與聊天不收。只有你選擇把備份寄到 Email 時才會用到信箱，交給寄信商（Resend）寄出那一封，我們的資料庫不存，也不綁定號碼</span></div>
@@ -3291,6 +3300,8 @@ function selectPeerChat(uin) {
   renderPeerLiveTyping();
   stopVoice();
   setVoiceMode(false);
+  if (prevPeer !== uin || !canBurnTo(uin)) setBurnMode(false);
+  dom.btnBurn.classList.toggle("hidden", !canBurnTo(uin));
   dom.btnVoiceMode.classList.toggle("hidden", !voiceSupported() || Boolean(EMBED_UIN || state.contacts[uin]?.isBot || state.contacts[uin]?.trustedWorkspace));
   dom.composerInput.value = composerDrafts.get(uin) || "";
   autoResizeTextarea();
@@ -3637,6 +3648,9 @@ function buildMessageElement(msg, peerUin = activePeerUin) {
   const bubble = document.createElement("div");
   bubble.className = "msg-bubble";
 
+  const burnClosed = msg.burn && (msg.burn.gone || (msg.dir === "in" && !msg.burn.until));
+  if (burnClosed) bubble.appendChild(createBurnCover(msg, peerUin));
+
   if (msg.wsSenderNick || msg.wsChannel) {
     const senderHead = document.createElement("div");
     senderHead.className = "msg-ws-sender";
@@ -3656,7 +3670,9 @@ function buildMessageElement(msg, peerUin = activePeerUin) {
     bubble.appendChild(senderHead);
   }
 
-  if (msg.kind === "knock") {
+  if (burnClosed) {
+    // 還沒打開或已經刪除，內容不放進畫面
+  } else if (msg.kind === "knock") {
     bubble.classList.add("kind-knock");
     const label = document.createElement("div");
     label.className = "knock-label";
@@ -3745,7 +3761,7 @@ function buildMessageElement(msg, peerUin = activePeerUin) {
 
     const fileCard = document.createElement("div");
     fileCard.className = "msg-file-card";
-    fileCard.classList.toggle("hidden", isVoice);
+    fileCard.classList.toggle("hidden", isVoice || Boolean(msg.burn));
     fileCard.innerHTML = `
       <div class="msg-file-meta">
         <span class="msg-file-name">${escapeHtml(name || "附件檔案")}</span>
@@ -3773,6 +3789,14 @@ function buildMessageElement(msg, peerUin = activePeerUin) {
       cursor.setAttribute("aria-hidden", "true");
       bubble.appendChild(cursor);
     }
+  }
+
+  if (msg.burn && !burnClosed) {
+    const note = document.createElement("div");
+    note.className = "burn-note";
+    if (msg.dir === "in") note.dataset.burnUntil = String(msg.burn.until);
+    note.textContent = msg.dir === "in" ? burnCountdownText(msg.burn.until) : "閱後即焚 · 對方看過就刪";
+    bubble.appendChild(note);
   }
 
   row.appendChild(bubble);
@@ -3814,7 +3838,7 @@ function buildMessageElement(msg, peerUin = activePeerUin) {
     meta.appendChild(p2pTag);
   }
 
-  if (msg.dir === "out" && !(EMBED_UIN && !isDeliveryWarning(msg.delivery))) {
+  if (msg.dir === "out" && !msg.burn?.gone && !(EMBED_UIN && !isDeliveryWarning(msg.delivery))) {
     const statusEl = document.createElement("span");
     statusEl.textContent = EMBED_UIN ? embedUi().unsent : deliveryLabel(msg.delivery);
     if (isDeliveryWarning(msg.delivery)) {
@@ -3992,6 +4016,7 @@ async function sendChatMessage(rawText, kind = "note") {
   const text = String(rawText ?? "").trim();
   if (!text && kind === "note") return false;
 
+  const burn = kind === "note" && burnNext;
   const finalText = text || "敲了敲門，在嗎？";
   // Fix Audit #2: 當使用者本人主動向該節點送出 /join-workspace 通行碼時，才將該聯絡人標記為使用者認可的工作區節點
   if (
@@ -4011,9 +4036,13 @@ async function sendChatMessage(rawText, kind = "note") {
     : finalText;
   showFeedback(dom.composerFeedback, "");
 
+  if (waitingForRelay) return false;
   try {
+    await waitForRelay(targetPeer);
     const packetId = randomId(10);
-    const body = kind === "knock"
+    const body = burn
+      ? { text: BURN_FALLBACK_TEXT, burn: { text: finalText } }
+      : kind === "knock"
       ? { text: wireText }
       : { text: wireText, replyTo: null, actions: [], ...(EMBED_UIN ? embedMeta() : {}) };
 
@@ -4033,6 +4062,7 @@ async function sendChatMessage(rawText, kind = "note") {
       dir: "out",
       kind,
       text: finalText,
+      ...(burn ? { burn: {} } : {}),
       ...(wsChannel
         ? {
             wsChannel,
@@ -4045,6 +4075,7 @@ async function sendChatMessage(rawText, kind = "note") {
       delivery: via === "p2p" ? "p2p" : "sending"
     });
     if (via === "p2p") shareMessageWithOwnDevices(targetPeer, packetId);
+    if (burn && activePeerUin === targetPeer) setBurnMode(false);
     await persistState();
     composerDrafts.delete(targetPeer);
 
@@ -4065,6 +4096,142 @@ async function sendChatMessage(rawText, kind = "note") {
     showFeedback(dom.composerFeedback, EMBED_UIN ? embedUi().failed : err.message || "訊息送出失敗。", "error");
     return false;
   }
+}
+
+/** 剛打開頁面就按送出時，連線還沒好：等一下再送，不要直接報錯 */
+let waitingForRelay = false;
+async function waitForRelay(peerUin) {
+  const ready = () => (ws?.readyState === WebSocket.OPEN && wsAuthed) || p2pPeers.get(peerUin)?.dc?.readyState === "open";
+  if (ready() || navigator.onLine === false) return;
+  waitingForRelay = true;
+  try {
+    for (let i = 0; i < 50 && !ready(); i++) await new Promise((done) => setTimeout(done, 100));
+  } finally {
+    waitingForRelay = false;
+  }
+}
+
+/* ---------- 閱後即焚 ---------- */
+
+let burnNext = false; // 只管下一則，送出就關掉
+
+function canBurnTo(uin) {
+  const peer = state.contacts[uin];
+  return Boolean(peer && !EMBED_UIN && !peer.isBot && !peer.trustedWorkspace);
+}
+
+function setBurnMode(on) {
+  if (on === burnNext) return;
+  burnNext = on;
+  dom.btnBurn.classList.toggle("on", on);
+  dom.btnBurn.setAttribute("aria-pressed", String(on));
+  dom.composerRow.classList.toggle("burn-on", on);
+  dom.composerNote.parentElement.classList.toggle("burn-on", on);
+  dom.composerInput.placeholder = on ? "這則看完就刪..." : "輸入無聲紙條...";
+  dom.composerNote.textContent = on ? "對方打開後 10 秒，兩邊都刪除。擋不住截圖。" : "無已讀回條設計 · 僅顯示本機加密送出狀態";
+  // 即時逐字會把還沒送出的字給對方看，這則不能用
+  if (on && activePeerUin && liveTypingEnabled.get(activePeerUin)) sendLiveTypingSignal(activePeerUin, "", false);
+}
+
+function burnCountdownText(until) {
+  return `${Math.max(0, Math.ceil((until - Date.now()) / 1000))} 秒後刪除`;
+}
+
+function createBurnCover(msg, peerUin) {
+  if (msg.burn.gone) {
+    const ash = document.createElement("span");
+    ash.className = "burn-ash";
+    ash.textContent = msg.dir === "in" ? "閱後即焚 · 已刪除" : msg.burn.seen ? "閱後即焚 · 對方看過，已刪除" : "閱後即焚 · 滿 24 小時，已刪除";
+    return ash;
+  }
+  const missing = msg.file && !msg.file.dataB64;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "burn-cover";
+  btn.disabled = Boolean(missing);
+  const what = msg.file ? (msg.file.voiceMs ? "語音" : "照片") : "訊息";
+  btn.innerHTML = `<strong>閱後即焚${what}</strong><span>${missing ? "檔案太大，請在收到的那台裝置打開" : `點開 ${burnSeconds(msg)} 秒後刪除，對方會知道你看過`}</span>`;
+  btn.addEventListener("click", () => openBurn(peerUin, msg.id));
+  return btn;
+}
+
+function repaintMessage(peerUin, msg) {
+  if (activePeerUin !== peerUin) return null;
+  const el = dom.chatTimeline.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
+  const next = buildMessageElement(msg, peerUin);
+  el?.replaceWith(next);
+  return el ? next : null;
+}
+
+function openBurn(peerUin, id) {
+  const msg = (state.chats[peerUin] || []).find((m) => m.id === id);
+  if (!isLiveBurn(msg) || msg.dir !== "in" || msg.burn.until) return;
+  msg.burn = { until: Date.now() + burnSeconds(msg) * 1000, tell: true };
+  const el = repaintMessage(peerUin, msg);
+  if (msg.file?.voiceMs) el?.querySelector(".voice-msg")?.click();
+  if (el === dom.chatTimeline.lastElementChild) dom.chatTimeline.scrollTop = dom.chatTimeline.scrollHeight;
+  sendToOwnDevices({ op: "burn", peer: peerUin, id });
+  persistState();
+  tickBurns();
+}
+
+function burnMessage(peerUin, msg, seen) {
+  burnToAsh(msg, seen);
+  if (voicePlaying?.id === msg.id) stopVoice();
+  const url = fileBlobUrlCache.get(msg.id);
+  if (url) URL.revokeObjectURL(url);
+  fileBlobUrlCache.delete(msg.id);
+  repaintMessage(peerUin, msg);
+}
+
+/** 每秒一次：更新倒數、刪掉到期的、補送還沒告訴對方的「看過了」 */
+function tickBurns() {
+  if (!state.identity) return;
+  const now = Date.now();
+  let changed = false;
+  for (const [peerUin, list] of Object.entries(state.chats)) {
+    for (const msg of list) {
+      if (!msg.burn) continue;
+      if (isBurnDue(msg, now)) {
+        burnMessage(peerUin, msg, msg.dir === "in");
+        changed = true;
+      }
+      if (msg.burn.tell && wsAuthed && ws?.readyState === WebSocket.OPEN && state.contacts[peerUin]) {
+        const { burn } = msg;
+        delete burn.tell;
+        changed = true;
+        // 走中繼，寄件人的每台裝置才都收得到
+        sendSealedPacket(peerUin, { kind: "burn", body: { id: msg.id }, forceRelay: true }).catch(() => {
+          msg.burn.tell = true;
+        });
+      }
+    }
+  }
+  for (const el of dom.chatTimeline.querySelectorAll("[data-burn-until]")) {
+    el.textContent = burnCountdownText(Number(el.dataset.burnUntil));
+  }
+  if (changed) persistState();
+}
+
+function cleanIncomingFile(raw) {
+  // Enforce strict incoming file size cap to prevent IndexedDB bloat DoS (Fix #17)
+  const maxB64Len = Math.ceil(P2P_FILE_LIMIT * 1.4);
+  if (!raw?.dataB64 || typeof raw.dataB64 !== "string" || raw.dataB64.length > maxB64Len) return null;
+  return {
+    name: String(raw.name || "attachment").slice(0, 120),
+    mime: String(raw.mime || "application/octet-stream").slice(0, 80),
+    size: Number(raw.size || 0),
+    dataB64: raw.dataB64,
+    ...(cleanVoiceMs(raw.voiceMs) ? { voiceMs: cleanVoiceMs(raw.voiceMs) } : {})
+  };
+}
+
+/** 收到的閱後即焚內容；一般訊息回 null */
+function readIncomingBurn(body) {
+  if (!body.burn || typeof body.burn !== "object") return null;
+  const file = body.burn.file ? cleanIncomingFile(body.burn.file) : null;
+  if (file && (file.voiceMs || isBurnImage(file.mime))) return { kind: "file", text: "", file, burn: {} };
+  return typeof body.burn.text === "string" ? { text: body.burn.text, burn: {} } : null;
 }
 
 /* ---------- 語音訊息 ---------- */
@@ -4291,7 +4458,12 @@ function sanitizeIncomingWorkspaceFile(rawFile) {
 async function sendFileMessage(file, { voiceMs = 0 } = {}) {
   if (!activePeerUin || !file) return;
   const targetPeer = activePeerUin;
+  const burn = burnNext;
   showFeedback(dom.composerFeedback, "");
+  if (burn && !voiceMs && !isBurnImage(file.type) && !isCompressiblePhotoFile(file)) {
+    showFeedback(dom.composerFeedback, "閱後即焚只能傳文字、照片和語音。要傳這個檔案，請先關掉閱後即焚。", "error");
+    return;
+  }
 
   const isTrustedWs = Boolean(state.contacts[targetPeer]?.trustedWorkspace);
   const wsMeta = isTrustedWs ? state.workspaces?.[targetPeer] || null : null;
@@ -4339,6 +4511,7 @@ async function sendFileMessage(file, { voiceMs = 0 } = {}) {
 
   try {
     const dataB64 = await readFileAsBase64(sendBlob);
+    await waitForRelay(targetPeer);
     const packetId = randomId(10);
     const filePayload = {
       name: sendName,
@@ -4349,8 +4522,8 @@ async function sendFileMessage(file, { voiceMs = 0 } = {}) {
     };
 
     const { ts, via } = await sendSealedPacket(targetPeer, {
-      kind: "file",
-      body: wsChannel ? { ...filePayload, channel: wsChannel } : filePayload,
+      kind: burn ? "note" : "file",
+      body: burn ? { text: BURN_FALLBACK_TEXT, burn: { file: filePayload } } : wsChannel ? { ...filePayload, channel: wsChannel } : filePayload,
       id: packetId,
       ephemeral: false,
       forceRelay: isTrustedWs
@@ -4365,6 +4538,7 @@ async function sendFileMessage(file, { voiceMs = 0 } = {}) {
       dir: "out",
       kind: "file",
       file: filePayload,
+      ...(burn ? { burn: {} } : {}),
       ...(wsChannel
         ? {
             wsChannel,
@@ -4377,6 +4551,7 @@ async function sendFileMessage(file, { voiceMs = 0 } = {}) {
       delivery: via === "p2p" ? "p2p" : "sending"
     });
     if (via === "p2p") shareMessageWithOwnDevices(targetPeer, packetId);
+    if (burn && activePeerUin === targetPeer) setBurnMode(false);
     await persistState();
     showFeedback(dom.composerFeedback, "");
     if (wasAutoCompressed) {
@@ -4759,7 +4934,8 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
         text: String(body.text || ""),
         actions: state.contacts[from]?.isBot && Array.isArray(body.actions) ? body.actions : [],
         ts: inner.ts,
-        via
+        via,
+        ...readIncomingBurn(body)
       });
       if (!accepted) break;
       if (!isViewingPeer) {
@@ -4773,6 +4949,15 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
       clearPeerTyping(from);
       needsPersist = true;
       renderRoster();
+      break;
+    }
+
+    case "burn": {
+      // 對方打開了我傳的閱後即焚；只能刪我自己傳出去的那一則
+      const msg = (state.chats[from] || []).find((m) => m.id === body.id && m.dir === "out");
+      if (!isLiveBurn(msg)) break;
+      burnMessage(from, msg, true);
+      needsPersist = true;
       break;
     }
 
@@ -5174,22 +5359,13 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
     }
 
     case "file": {
-      // Enforce strict incoming file size cap to prevent IndexedDB bloat DoS (Fix #17)
-      const maxB64Len = Math.ceil(P2P_FILE_LIMIT * 1.4);
-      if (!body.dataB64 || typeof body.dataB64 !== "string" || body.dataB64.length > maxB64Len) {
-        return "permanent_reject";
-      }
+      const file = cleanIncomingFile(body);
+      if (!file) return "permanent_reject";
       const accepted = appendOrUpdateMessage(from, {
         id: inner.id,
         dir: "in",
         kind: "file",
-        file: {
-          name: String(body.name || "attachment").slice(0, 120),
-          mime: String(body.mime || "application/octet-stream").slice(0, 80),
-          size: Number(body.size || 0),
-          dataB64: body.dataB64,
-          ...(cleanVoiceMs(body.voiceMs) ? { voiceMs: cleanVoiceMs(body.voiceMs) } : {})
-        },
+        file,
         ts: inner.ts,
         via
       });
@@ -5643,7 +5819,8 @@ function requestOwnDeviceCatchUp() {
   let all = [];
   for (const peerUin of Object.keys(state.chats)) {
     for (const m of getSyncableMessages(peerUin)) {
-      if (Number(m.ts || 0) >= since) all.push({ peerUin, id: m.id, ts: Number(m.ts) });
+      // 還沒焚掉的不列進「已有」，另一台若已經看過，就會把刪除紀錄補過來
+      if (Number(m.ts || 0) >= since && !isLiveBurn(m)) all.push({ peerUin, id: m.id, ts: Number(m.ts) });
     }
   }
   if (all.length > SYNC_MAX_IDS) {
@@ -5743,6 +5920,10 @@ function applySyncedMessage(peerUin, msg) {
       Object.assign(existing, msg, { streaming: false, locked: true });
       return true;
     }
+    if (msg.burn?.gone && isLiveBurn(existing)) {
+      burnMessage(peerUin, existing, msg.burn.seen);
+      return true;
+    }
     return false;
   }
   list.push({ ...msg, streaming: false, locked: true });
@@ -5800,6 +5981,13 @@ async function handleSelfSync(inner) {
           state.contacts[uin].unread = unread;
         }
       }
+      break;
+    }
+    case "burn": {
+      const msg = (state.chats[peerUin] || []).find((m) => m.id === body.id);
+      if (!isLiveBurn(msg)) break;
+      burnMessage(peerUin, msg, true);
+      changed = true;
       break;
     }
     case "read": {
@@ -7609,7 +7797,7 @@ function buildChatArchiveSection(parentEl) {
         contacts: state.contacts,
         blockedUins: state.blockedUins || {},
         invites: state.invites,
-        chats: state.chats
+        chats: Object.fromEntries(Object.entries(state.chats).map(([uin, list]) => [uin, withoutBurn(list)]))
       };
       const encrypted = await encryptRescueVault(archivePayload, p1);
       downloadRescueVaultFile(encrypted, `tcq-${state.identity.id}-archive.tcqarchive`);
@@ -7719,7 +7907,7 @@ function buildCurrentCloudSnapshot() {
   const maxCloudB64Len = Math.ceil(CLOUD_SYNC_INLINE_FILE_LIMIT * 1.38);
   for (const [peerId, list] of Object.entries(state.chats || {})) {
     if (!Array.isArray(list)) continue;
-    slimChats[peerId] = list.map((m) => {
+    slimChats[peerId] = withoutBurn(list).map((m) => {
       if (m?.kind === "file" && m.file?.dataB64 && m.file.dataB64.length > maxCloudB64Len) {
         return {
           ...m,
@@ -9638,7 +9826,7 @@ function bindGlobalEvents() {
     if (activePeerUin) {
       composerDrafts.set(activePeerUin, dom.composerInput.value);
     }
-    if (!activePeerUin || !liveTypingEnabled.get(activePeerUin)) return;
+    if (!activePeerUin || burnNext || !liveTypingEnabled.get(activePeerUin)) return;
     const text = dom.composerInput.value;
     const now = Date.now();
     if (now - lastTypingSentAt > 260) {
@@ -9647,12 +9835,18 @@ function bindGlobalEvents() {
     }
     clearTimeout(typingStopTimer);
     typingStopTimer = setTimeout(() => {
-      if (activePeerUin && liveTypingEnabled.get(activePeerUin)) {
+      if (activePeerUin && !burnNext && liveTypingEnabled.get(activePeerUin)) {
         const cur = dom.composerInput.value;
         sendLiveTypingSignal(activePeerUin, cur, cur.length > 0);
       }
     }, 350);
   });
+
+  dom.btnBurn.addEventListener("click", () => {
+    setBurnMode(!burnNext);
+    if (dom.btnVoiceMode.getAttribute("aria-pressed") !== "true") dom.composerInput.focus();
+  });
+  setInterval(tickBurns, 1000);
 
   dom.btnSendNote.addEventListener("click", async () => {
     const val = dom.composerInput.value;

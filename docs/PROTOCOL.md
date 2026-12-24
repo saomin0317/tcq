@@ -34,7 +34,7 @@ All modules (`src/worker.mjs`, `public/*`, `bot/*`, `tests/*`) adhere to this co
 
 All endpoints return JSON `{ ok: true, ... }` or `{ ok: false, error: "繁體中文錯誤說明" }` with full security headers (`Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`).
 
-- **`GET /api/info`**: Returns `{ ok, service: "TCQ Encrypted Relay", version: "0.12.1", registeredCount, onlineCount, openRegistration, requireInvite, uinRange, availableUinCount, turnstileSiteKey, googleDriveClientId, vapidPublicKey, emailVaultEnabled, builtinBot100Active, bootstrapAvailable }`.
+- **`GET /api/info`**: Returns `{ ok, service: "TCQ Encrypted Relay", version: "0.13.0", registeredCount, onlineCount, openRegistration, requireInvite, uinRange, availableUinCount, turnstileSiteKey, googleDriveClientId, vapidPublicKey, emailVaultEnabled, builtinBot100Active, bootstrapAvailable }`.
 - **`GET /api/reg-challenge`** (optional `?invite=1`): Returns `{ ok, challenge, difficulty: 18, expiresAt, requireInvite, turnstileSiteKey }`.
 - **`GET /api/suggest-uin`** & **`GET /api/check-uin/:uin`**: Suggests or validates an available `100`–`999` UIN.
 - **`POST /api/bootstrap`**: Requires `X-Admin-Token` matching `env.ADMIN_BOOTSTRAP_TOKEN`.
@@ -77,7 +77,8 @@ All endpoints return JSON `{ ok: true, ... }` or `{ ok: false, error: "繁體中
 
 - Outer ciphertext: `{ eph, iv, ct }` (`X25519` ephemeral ECDH + `HKDF-SHA256` bound to `tcq-seal-v2:${eph}:${recipientEncPub}` + `AES-256-GCM`).
 - Inner signed payload (`v: 2`, 256-byte bucket padded): `{ v: 2, from, to, toEncPub, fromSignPub, fromEncPub, fromNick, id, ts, kind, body }`.
-- Supported `kind`: `"note"`, `"knock"`, `"typing"`, `"stream-chunk"`, `"stream-done"`, `"invite-gift"`, `"presence-direct"`, `"webrtc-offer"`, `"webrtc-answer"`, `"webrtc-ice"`, `"file"`, `"contact-hello"`, `"contact-ack"`, `"key-rotated"`, `"workspace-state"`, `"workspace-msg"`, `"workspace-cmd"`.
+- Supported `kind`: `"note"`, `"knock"`, `"typing"`, `"stream-chunk"`, `"stream-done"`, `"invite-gift"`, `"presence-direct"`, `"webrtc-offer"`, `"webrtc-answer"`, `"webrtc-ice"`, `"file"`, `"contact-hello"`, `"contact-ack"`, `"burn"`, `"key-rotated"`, `"workspace-state"`, `"workspace-msg"`, `"workspace-cmd"`.
+- **View-once messages** travel as `kind: "note"` with `body: { text: <fallback notice>, burn: { text } | { file } }`; clients that do not know `burn` show only the notice. On opening, the recipient sends `kind: "burn"`, `body: { id }`; the sender deletes its own copy of that outgoing message. Both sides keep a content-free record of the id. Deletion is cooperative: it cannot stop screenshots or modified clients.
 
 ---
 
