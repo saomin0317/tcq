@@ -28,7 +28,6 @@ import {
   isServerEmailDeliveryConfigured,
   dispatchEncryptedVaultEmail
 } from "./email-vault.mjs";
-import { REPORT_CONTACT_MAX, REPORT_MAX_CHARS, isReportConfigured, sendReport } from "./report.mjs";
 
 const enc = new TextEncoder();
 
@@ -384,10 +383,6 @@ export class TcqHub extends DurableObject {
         ip_hash TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS report_rate_log (
-        ip_hash TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
       CREATE INDEX IF NOT EXISTS idx_email_rate_uin ON email_rate_log(uin, created_at);
     `);
 
@@ -460,7 +455,6 @@ export class TcqHub extends DurableObject {
     this.sql.exec(`DELETE FROM guest_conn_log WHERE created_at < ?`, now - 60 * 60 * 1000);
     this.sql.exec(`DELETE FROM used_http_sigs WHERE expires_at < ?`, now);
     this.sql.exec(`DELETE FROM email_rate_log WHERE created_at < ?`, now - 24 * 60 * 60 * 1000);
-    this.sql.exec(`DELETE FROM report_rate_log WHERE created_at < ?`, now - 24 * 60 * 60 * 1000);
     this.sql.exec(`DELETE FROM devices WHERE last_seen < ?`, now - DEVICE_STALE_MS);
   }
 
@@ -684,7 +678,7 @@ export class TcqHub extends DurableObject {
       Number(this.sql.exec(`SELECT COUNT(*) AS c FROM guest_conn_log`).toArray()[0]?.c || 0) > 0 ||
       Number(this.sql.exec(`SELECT COUNT(*) AS c FROM sealed_mailbox`).toArray()[0]?.c || 0) > 0 ||
       Number(this.sql.exec(`SELECT COUNT(*) AS c FROM pow_challenges`).toArray()[0]?.c || 0) > 0 ||
-      Number(this.sql.exec(`SELECT (SELECT COUNT(*) FROM email_rate_log) + (SELECT COUNT(*) FROM report_rate_log) AS c`).toArray()[0]?.c || 0) > 0;
+      Number(this.sql.exec(`SELECT COUNT(*) AS c FROM email_rate_log`).toArray()[0]?.c || 0) > 0;
 
     if (hasUnauthed) {
       await this.ctx.storage.setAlarm(now + Math.max(500, earliestNext));
@@ -1159,7 +1153,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.12.0",
+        version: "0.12.1",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,
@@ -1170,7 +1164,6 @@ export class TcqHub extends DurableObject {
         googleDriveClientId: String(this.env.GOOGLE_DRIVE_CLIENT_ID || ""),
         vapidPublicKey: String(this.vapidKeys?.publicKey || ""),
         emailVaultEnabled: isServerEmailDeliveryConfigured(this.env),
-        reportEnabled: isReportConfigured(this.env),
         builtinBot100Active: this.builtinBot.isActiveFallback(),
         bootstrapAvailable: false
       });
@@ -2122,33 +2115,6 @@ export class TcqHub extends DurableObject {
     /**
      * Email 即寄即忘前端加密救援包派發端點（零信箱留存、零帳號綁定）
      */
-    // 「回報給真人」：只送使用者在表單裡確認過的文字
-    if (path === "/api/report" && request.method === "POST") {
-      if (!isReportConfigured(this.env)) return jsonResp({ ok: false, error: "目前沒有開放回報" }, 503);
-      const body = await request.json().catch(() => null);
-      const text = typeof body?.text === "string" ? body.text.trim() : "";
-      const contact = typeof body?.contact === "string" ? body.contact.replace(/\s+/g, " ").trim() : "";
-      if (text.length < 5) return jsonResp({ ok: false, error: "請寫一下遇到什麼問題" }, 400);
-      if (text.length > REPORT_MAX_CHARS || contact.length > REPORT_CONTACT_MAX) {
-        return jsonResp({ ok: false, error: `內容太長了，請縮短到 ${REPORT_MAX_CHARS} 字以內` }, 400);
-      }
-      const now = Date.now();
-      const count = (sql, ...args) => Number(this.sql.exec(sql, ...args).toArray()[0]?.c || 0);
-      const enforce = !isLocalIp || request.headers.get("x-test-enforce-ratelimit") === "1";
-      if (enforce && count(`SELECT COUNT(*) AS c FROM report_rate_log WHERE ip_hash = ? AND created_at > ?`, ipHash, now - 60 * 60 * 1000) >= 3) {
-        return jsonResp({ ok: false, error: "回報太多次了，請一小時後再試" }, 429);
-      }
-      if (count(`SELECT COUNT(*) AS c FROM report_rate_log WHERE created_at > ?`, now - 24 * 60 * 60 * 1000) >= 100) {
-        return jsonResp({ ok: false, error: "今天的回報太多了，請明天再試" }, 429);
-      }
-      // 先記一筆再送，同時按很多次也擋得住
-      this.sql.exec(`INSERT INTO report_rate_log (ip_hash, created_at) VALUES (?, ?)`, ipHash, now);
-      await this.scheduleCleanupAlarm(15 * 60 * 1000);
-      if (await sendReport(this.env, { text, contact })) return jsonResp({ ok: true });
-      this.sql.exec(`DELETE FROM report_rate_log WHERE ip_hash = ? AND created_at = ?`, ipHash, now);
-      return jsonResp({ ok: false, error: "沒有送出去，請稍後再試" }, 502);
-    }
-
     if (path === "/api/email-vault" && request.method === "POST") {
       let body;
       try {

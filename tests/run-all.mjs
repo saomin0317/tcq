@@ -75,7 +75,7 @@ async function stopProc(child) {
 }
 
 // 可用 TCQ_SUITES=e2e,security 只跑指定項目，方便分組同時執行
-const SUITES = ["e2e", "security", "phase2", "browser", "devices", "backup", "voice", "seo", "home", "report", "hibernation"];
+const SUITES = ["e2e", "security", "phase2", "browser", "devices", "backup", "voice", "seo", "home", "hibernation"];
 const picked = new Set((process.env.TCQ_SUITES || SUITES.join(",")).split(",").map((x) => x.trim()));
 
 async function main() {
@@ -118,7 +118,6 @@ async function main() {
   // 啟動本地隔離的即寄即忘郵件閘道接收器（故意延遲 250ms 回應，實彈壓測 12 併發請求原子預扣限流！）
   let lastCapturedEmail = null;
   let totalEmailsSent = 0;
-  const reports = [];
   const mockMailSrv = http.createServer((req, res) => {
     if (req.method === "POST" && req.url === "/send") {
       const chunks = [];
@@ -150,24 +149,6 @@ async function main() {
       res.end(JSON.stringify({ lastEmail: lastCapturedEmail, count: totalEmailsSent }));
       return;
     }
-    // 假的 Telegram：回報測試用，不會傳到真的
-    if (req.url.endsWith("/sendMessage")) {
-      const chunks = [];
-      req.on("data", (c) => chunks.push(c));
-      req.on("end", () => {
-        const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        const ok = !msg.text.includes("[模擬失敗]");
-        if (ok) reports.push(msg);
-        res.writeHead(ok ? 200 : 403, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok, description: "mock" }));
-      });
-      return;
-    }
-    if (req.url === "/reports") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(reports));
-      return;
-    }
     res.writeHead(404);
     res.end();
   });
@@ -190,12 +171,6 @@ async function main() {
         String(await pickFreePort()),
         "--var",
         `EMAIL_WEBHOOK_URL:http://127.0.0.1:${mailPort}/send`,
-        "--var",
-        `TG_API_BASE:http://127.0.0.1:${mailPort}`,
-        "--var",
-        `TG_REPORT_TOKEN:123456:${"x".repeat(35)}`,
-        "--var",
-        "TG_REPORT_CHAT:42",
         "--var",
         `ADMIN_BOOTSTRAP_TOKEN:${adminToken}`
       ],
@@ -226,7 +201,6 @@ async function main() {
     if (picked.has("devices")) await runScript("tests/device-link-e2e.mjs", { TCQ_URL: BASE_URL });
     console.log("");
     if (picked.has("security")) await runScript("tests/bot-fallback.mjs", {});
-    if (picked.has("report")) await runScript("tests/report-e2e.mjs", { TCQ_URL: BASE_URL, MOCK_REPORTS_URL: `http://127.0.0.1:${mailPort}/reports` });
     if (picked.has("home")) await runScript("tests/home-e2e.mjs", { TCQ_URL: BASE_URL });
     if (picked.has("seo")) await runScript("tests/seo-stats-e2e.mjs", { TCQ_URL: BASE_URL });
     if (picked.has("voice")) await runScript("tests/voice-e2e.mjs", { TCQ_URL: BASE_URL });

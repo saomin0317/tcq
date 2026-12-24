@@ -2689,6 +2689,12 @@ body:not(.home-peek) .d-top .d-back-chat,
   margin-bottom: 6px;
 }
 
+.chat-human-contact {
+  margin: 0 0 6px;
+  font-size: 14px;
+  color: var(--text);
+}
+
 .msg-row {
   display: flex;
   flex-direction: column;
@@ -4562,12 +4568,3 @@ body:not(.is-embed) .embed-only {
   font-size: 16px;
 }
 
-
-.report-form textarea,
-.report-form input {
-  width: 100%;
-}
-
-.report-form textarea {
-  resize: vertical;
-}

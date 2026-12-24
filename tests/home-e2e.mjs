@@ -113,6 +113,7 @@ async function main() {
     await visitor.locator("#link-footer-contact").click();
     await visitor.locator("#composer-input").waitFor();
     assert.match(await visitor.locator("#chat-peer-uin").textContent(), /100/);
+    assert.equal(await visitor.locator(".chat-human-contact a").getAttribute("href"), "mailto:hello@satsumacreative.tw");
     await pc.locator("#brand-home-link").click();
     await pc.locator("#link-footer-contact").click();
     await pc.locator("#drawer-title", { hasText: "#100" }).waitFor();

@@ -1,4 +1,4 @@
-const CACHE_NAME = "tcq-shell-v41";
+const CACHE_NAME = "tcq-shell-v42";
 const PRECACHE_URLS = [
   "/icon.svg",
   "/apple-touch-icon.png",
