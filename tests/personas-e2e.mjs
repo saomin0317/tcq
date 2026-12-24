@@ -11,7 +11,7 @@ import { chromium } from "playwright-core";
 import { PersonaBot, readClientContext } from "../src/builtin-bot.mjs";
 import { AQ_QUESTIONS } from "../src/aq-questions.mjs";
 import { loadLive, readBoard, readFeed } from "../src/live-source.mjs";
-import { PERSONAS, dailyQuiz, drawTarot, drawnCards, quizState } from "../src/personas.mjs";
+import { PERSONAS, SIDE_PERSONAS, dailyQuiz, drawTarot, drawnCards, quizState } from "../src/personas.mjs";
 import { RELATIVE_TAROT } from "../src/relative-tarot.mjs";
 
 const BASE = process.env.TCQ_URL;
@@ -28,6 +28,11 @@ function checkSpecs() {
     assert.match(p.uin, /^[1-9]\d{2}$/);
     assert.ok(!["100", "101", "404"].includes(p.uin));
     assert.ok(p.profile.starters.length >= 3);
+    assert.match(p.systemPrompt([{ role: "user", text: "嗨" }]), /1925/);
+  }
+  for (const p of SIDE_PERSONAS) {
+    assert.ok(!PERSONAS.some((x) => x.uin === p.uin));
+    assert.ok(p.profile.unlisted && !p.profile.channel);
     assert.match(p.systemPrompt([{ role: "user", text: "嗨" }]), /1925/);
   }
   assert.equal(RELATIVE_TAROT.length, 78);
@@ -308,8 +313,31 @@ async function main() {
     pass("P-6. 真 AI：找店與路線的連結可以點");
   };
 
+  const sideFlow = async () => {
+    const [her] = SIDE_PERSONAS;
+    const listed = await (await fetch(`${BASE}/api/plaza`)).json();
+    assert.ok(listed.bots.some((b) => b.uin === "829"));
+    assert.ok(!listed.bots.some((b) => b.uin === her.uin), "不列在開拓廣場");
+    assert.equal((await (await fetch(`${BASE}/api/check-uin/${her.uin}`)).json()).available, false);
+    const phone = await device({ viewport: { width: 375, height: 740 }, isMobile: true, hasTouch: true });
+    await phone.goto(`${BASE}/${her.uin}`);
+    await phone.locator(".persona-hello", { hasText: her.profile.hello }).waitFor();
+    assert.match(await phone.locator(".chat-security-note").innerText(), /AI 角色/);
+    await shot(phone, "p8-side-open");
+    await phone.locator(".persona-starters .action-chip").first().click();
+    await phone.waitForFunction(() => {
+      const rows = document.querySelectorAll("#chat-timeline .msg-row.in:not(.persona-hello)");
+      return rows.length === 1 && rows[0].innerText.trim().length > 2;
+    });
+    assert.equal(await phone.locator(".persona-hello").count(), 1, "開始聊之後第一句還在");
+    assert.equal(await phone.locator(".persona-starters").count(), 0);
+    await phone.waitForTimeout(1500);
+    await shot(phone, "p9-side-reply");
+    pass("P-7. 520：角色先開口、標明 AI、能對話，不出現在開拓廣場");
+  };
+
   try {
-    await Promise.all([guestFlow(), citizenFlow(), linkFlow()]);
+    await Promise.all([guestFlow(), citizenFlow(), linkFlow(), sideFlow()]);
     assert.deepEqual(errors, []);
     console.log("\n✅ AI 角色全部通過\n");
   } finally {

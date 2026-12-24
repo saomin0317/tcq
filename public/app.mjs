@@ -3639,6 +3639,7 @@ function renderChatTimeline() {
   }
   if (EMBED_UIN) renderEmbedGreeting(timeline, messages.length === 0);
   else timeline.appendChild(secNote);
+  if (!EMBED_UIN && isHousePersona(peer) && peer.publicProfile.hello) timeline.appendChild(buildPersonaHello(peer.publicProfile.hello));
   if (!EMBED_UIN && messages.length === 0 && isHousePersona(peer)) timeline.appendChild(buildPersonaStarters(peer));
 
   for (const msg of messages) {
@@ -3679,6 +3680,19 @@ function linkOwnSites(el) {
     last = m.index + raw.length;
   }
   if (parts.length) el.replaceChildren(...parts, text.slice(last));
+}
+
+/** 角色先開口的第一句，不算進對話紀錄 */
+function buildPersonaHello(text) {
+  const row = document.createElement("article");
+  row.className = "msg-row in persona-hello";
+  const bubble = document.createElement("div");
+  bubble.className = "msg-bubble";
+  const body = document.createElement("div");
+  body.textContent = text;
+  bubble.appendChild(body);
+  row.appendChild(bubble);
+  return row;
 }
 
 function buildPersonaStarters(peer) {

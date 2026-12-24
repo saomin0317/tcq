@@ -15,7 +15,7 @@ import {
   randomId,
   deriveGuestIdFromSignPub
 } from "../public/crypto.mjs";
-import { PERSONAS, pickPersonaBusyLine } from "./personas.mjs";
+import { PERSONAS, SIDE_PERSONAS, pickPersonaBusyLine } from "./personas.mjs";
 import { findFood } from "./eat-tool.mjs";
 import { loadLive } from "./live-source.mjs";
 
@@ -909,4 +909,4 @@ export class PersonaBot extends BuiltinConciergeBot {
   }
 }
 
-export const createPersonaBots = (hub) => new Map(PERSONAS.map((p) => [p.uin, new PersonaBot(hub, p)]));
+export const createPersonaBots = (hub) => new Map([...PERSONAS, ...SIDE_PERSONAS].map((p) => [p.uin, new PersonaBot(hub, p)]));
