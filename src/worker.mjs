@@ -12,8 +12,9 @@ import {
 import {
   BuiltinConciergeBot,
   BUILTIN_BOT_UIN,
-  BUILTIN_BOT_STATUS_TEXT
+  createPersonaBots
 } from "./builtin-bot.mjs";
+import { PERSONAS } from "./personas.mjs";
 import {
   ensureVapidKeys,
   validatePushEndpointUrl,
@@ -34,8 +35,8 @@ const enc = new TextEncoder();
 const VALID_STATUSES = new Set(["online", "away", "dnd", "chat", "invisible"]);
 const ADMIN_UIN = "404";
 const ADMIN_UINS = new Set([ADMIN_UIN]);
-// 官方保留門牌：#100 官方客服、#101 薩摩創意、#404 管理者。只能憑綁定該號的保留邀請碼領取，且不參與閒置回收。
-const OFFICIAL_UINS = new Set(["100", "101", ADMIN_UIN]);
+// 官方保留門牌：#100 官方客服、#101 薩摩創意、#404 管理者、官方 AI 角色。只能憑綁定該號的保留邀請碼領取，且不參與閒置回收。
+const OFFICIAL_UINS = new Set(["100", "101", ADMIN_UIN, ...PERSONAS.map((p) => p.uin)]);
 
 const RESERVED_MIN_UIN = 0;
 const RESERVED_MAX_UIN = 99;
@@ -273,6 +274,8 @@ export class TcqHub extends DurableObject {
     this.sql = ctx.storage.sql;
     this.wsRateBuckets = new WeakMap();
     this.builtinBot = new BuiltinConciergeBot(this);
+    // 官方雲端 AI：#100 客服與十個 AI 角色
+    this.houseBots = new Map([[BUILTIN_BOT_UIN, this.builtinBot], ...createPersonaBots(this)]);
     this.vapidKeys = null;
 
     if (typeof WebSocketRequestResponsePair === "function") {
@@ -287,7 +290,7 @@ export class TcqHub extends DurableObject {
 
     this.ctx.blockConcurrencyWhile(async () => {
       this.initSchema();
-      await this.builtinBot.ensureInitialized();
+      for (const bot of this.houseBots.values()) await bot.ensureInitialized();
       this.vapidKeys = await ensureVapidKeys(this.sql, this.env);
     });
   }
@@ -922,10 +925,11 @@ export class TcqHub extends DurableObject {
         });
       }
     }
-    if (!map.has(BUILTIN_BOT_UIN) && this.builtinBot.isActiveFallback(excludeWs)) {
-      map.set(BUILTIN_BOT_UIN, {
+    for (const bot of this.houseBots.values()) {
+      if (map.has(bot.uin) || !bot.isActiveFallback(excludeWs)) continue;
+      map.set(bot.uin, {
         status: "online",
-        statusText: BUILTIN_BOT_STATUS_TEXT,
+        statusText: bot.spec.statusText,
         rawStatus: "online",
         plazaVisible: false,
         plazaNick: "",
@@ -1002,11 +1006,13 @@ export class TcqHub extends DurableObject {
     }
 
     if (!chosen || hasInvisible) {
-      if (uin === BUILTIN_BOT_UIN && !hasInvisible && this.builtinBot.isActiveFallback(excludeWs)) {
+      const houseBot = this.houseBots.get(uin);
+      if (houseBot && !hasInvisible && houseBot.isActiveFallback(excludeWs)) {
+        const statusText = houseBot.spec.statusText;
         return {
           status: "online",
-          statusText: BUILTIN_BOT_STATUS_TEXT,
-          key: `online::${BUILTIN_BOT_STATUS_TEXT}`
+          statusText,
+          key: `online::${statusText}`
         };
       }
       return { status: "offline", statusText: "", key: "offline::" };
@@ -1153,7 +1159,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.13.0",
+        version: "0.14.0",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,
@@ -1305,8 +1311,8 @@ export class TcqHub extends DurableObject {
       if (!uins.length || uins.length > 20 || uins.some((u) => !/^(0|[1-9]\d{0,8})$/.test(u))) {
         return jsonResp({ ok: false, error: "uins 須為 1 至 20 組門牌號碼" }, 400);
       }
-      if (uins.some((u) => u === "100" || u === ADMIN_UIN)) {
-        return jsonResp({ ok: false, error: `#100 與管理門牌 #${ADMIN_UIN} 不可釋出` }, 400);
+      if (uins.some((u) => this.houseBots.has(u) || u === ADMIN_UIN)) {
+        return jsonResp({ ok: false, error: `官方 AI 門牌與管理門牌 #${ADMIN_UIN} 不可釋出` }, 400);
       }
       const released = uins.filter(
         (u) => this.sql.exec(`SELECT 1 FROM accounts WHERE uin = ?`, u).toArray()[0]
@@ -2687,11 +2693,12 @@ export class TcqHub extends DurableObject {
         }
       }
 
-      // 雲端 7×24 常駐 #100 示範節點自動應答（當無外部 #100 WebSocket 連線時無縫接手）
-      if (!deliveredLive && to === BUILTIN_BOT_UIN && this.builtinBot.isActiveFallback()) {
+      // 官方雲端 AI（#100 客服與 AI 角色）自動應答；#100 有外部 WebSocket 連線時由外部接手
+      const houseBot = this.houseBots.get(to);
+      if (!deliveredLive && houseBot?.isActiveFallback()) {
         deliveredLive = true;
         this.ctx.waitUntil(
-          this.builtinBot.handleIncomingSeal({ eph: seal.eph, iv: seal.iv, ct: seal.ct })
+          houseBot.handleIncomingSeal({ eph: seal.eph, iv: seal.iv, ct: seal.ct })
         );
       }
 

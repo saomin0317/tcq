@@ -9,7 +9,7 @@ All modules (`src/worker.mjs`, `public/*`, `bot/*`, `tests/*`) adhere to this co
 1. **Citizen (Permanent Number / UIN)**:
    - Pure numeric string (`^(0|[1-9]\d{0,8})$`):
      - **`0`–`99`**: Reserved official tier (claimable only via an invite code bound to `reserved_uin`, minted by founder admin `#404`).
-     - **`100`–`999`**: 3-digit tier (`#100` official support bot, `#101` Satsuma Creative, `#404` founder admin — these three are claimable only via a bound reserved invite and are never reclaimed; remaining numbers open for random/custom selection or invite-only toggle, with 18-bit SHA-256 PoW, IPv4 / IPv6 `/64` rate limiting, global hourly open-registration cap, and 90-day idle reclamation when free pool < 100).
+     - **`100`–`999`**: 3-digit tier (`#100` official support bot, `#101` Satsuma Creative, `#404` founder admin — these three are claimable only via a bound reserved invite and are never reclaimed; ten hosted AI personas listed in `src/personas.mjs` are also reserved; like `#100` their keys live on the server, their content is readable by the operator and Google Gemini, and clients attach recent turns as `body.ctx: [{ role, text }]` because the server keeps no history; remaining numbers open for random/custom selection or invite-only toggle, with 18-bit SHA-256 PoW, IPv4 / IPv6 `/64` rate limiting, global hourly open-registration cap, and 90-day idle reclamation when free pool < 100).
    - Registered in server SQLite directory: `{ uin, signPub, encPub, isBot, publicProfile, rotationChain }`.
 2. **Temporary Guest**:
    - Format: `"G-" + 12 base64url chars` deterministically derived from `SHA-256("tcq-guest-v2:" + signPubX)` (`deriveGuestIdFromSignPub`).

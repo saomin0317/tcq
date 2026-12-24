@@ -4,9 +4,7 @@ import assert from "node:assert/strict";
 import { BuiltinConciergeBot } from "../src/builtin-bot.mjs";
 
 const make = () => {
-  const bot = Object.create(BuiltinConciergeBot.prototype);
-  bot.hub = { env: { GEMINI_API_KEY: "x" } };
-  bot.primaryDownUntil = 0;
+  const bot = new BuiltinConciergeBot({ env: { GEMINI_API_KEY: "x" } });
   bot.firstTokenMs = 200;
   return bot;
 };

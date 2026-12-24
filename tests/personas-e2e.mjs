@@ -1,0 +1,188 @@
+#!/usr/bin/env node
+/**
+ * TCQ — 官方 AI 角色：人設檔檢查＋真瀏覽器（訪客手機、已領號電腦）。
+ * 平常測試伺服器沒有 Gemini 金鑰，只驗到「有回應」；伺服器有金鑰時設 TCQ_REAL_AI=1，會多驗閒置後還記得前文。
+ */
+
+/* global document, innerWidth */
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { chromium } from "playwright-core";
+import { PersonaBot, readClientContext } from "../src/builtin-bot.mjs";
+import { PERSONAS, SOUPS, chooseSoup, drawTarot } from "../src/personas.mjs";
+
+const BASE = process.env.TCQ_URL;
+const SHOTS = process.env.TCQ_SHOT_DIR || "";
+const REAL = process.env.TCQ_REAL_AI === "1";
+const errors = [];
+const pass = (name) => console.log(`[PASS] ${name}`);
+const byNick = (nick) => PERSONAS.find((p) => p.profile.nick === nick);
+
+function checkSpecs() {
+  assert.equal(PERSONAS.length, 10);
+  assert.equal(new Set(PERSONAS.map((p) => p.uin)).size, 10);
+  for (const p of PERSONAS) {
+    assert.match(p.uin, /^[1-9]\d{2}$/);
+    assert.ok(!["100", "101", "404"].includes(p.uin));
+    assert.ok(p.profile.starters.length >= 3);
+    assert.match(p.systemPrompt([{ role: "user", text: "嗨" }]), /1925/);
+  }
+  const cards = drawTarot(3).map((c) => c.split("（")[0]);
+  assert.equal(new Set(cards).size, 3);
+
+  const said = (i) => ({ role: "assistant", text: `〈${SOUPS[i].title}〉` });
+  const ask = (text) => ({ role: "user", text });
+  assert.equal(chooseSoup([said(2), ask("他是男的嗎")]), SOUPS[2]);
+  assert.equal(chooseSoup([said(2), ask("換一題")]), SOUPS[3]);
+  assert.equal(chooseSoup([said(SOUPS.length - 1), ask("下一題")]), SOUPS[0]);
+  assert.equal(chooseSoup([ask(`〈${SOUPS[4].title}〉`), ask("出題")], 0), SOUPS[0], "使用者自己打題名不算");
+
+  assert.equal(readClientContext(undefined), null);
+  assert.deepEqual(readClientContext([{ role: "system", text: "x" }, null, { role: "user", text: 5 }, { role: "user", text: " 嗨 " }]), [{ role: "user", text: "嗨" }]);
+  const big = readClientContext(Array.from({ length: 99 }, (_, i) => ({ role: "user", text: `${i}`.padEnd(5000, "字") })));
+  assert.ok(big.length <= 40 && big.reduce((n, t) => n + t.text.length, 0) <= 12000);
+  assert.ok(big.at(-1).text.startsWith("98"), "要留最近的");
+  pass("P-1. 十個角色的號碼、按鈕、安全規則、抽牌、出題與對話長度上限");
+}
+
+async function checkBudget() {
+  const meta = new Map();
+  const sql = { exec: (q, ...a) => (q.startsWith("SELECT") ? { toArray: () => (meta.has(a[0]) ? [{ v: meta.get(a[0]) }] : []) } : void meta.set(a[0], a[1])) };
+  const hub = { sql, env: { GEMINI_API_KEY: "x", TCQ_PERSONA_DAILY_BUDGET: "2" } };
+  const said = [];
+  const bots = PERSONAS.slice(0, 3).map((p) => {
+    const bot = new PersonaBot(hub, p);
+    bot._streamGemini = async function* () { yield "AI"; };
+    bot._streamSealedReply = async (_id, _key, gen) => {
+      let out = "";
+      for await (const t of gen) out += t;
+      said.push(out);
+      return out;
+    };
+    return bot;
+  });
+  for (const bot of bots) await bot._processSingleTurn({ from: "1", fromEncPub: "", body: { text: "嗨" } }, "k");
+  assert.deepEqual(said.slice(0, 2), ["AI", "AI"]);
+  assert.match(said[2], /額度用完/);
+  assert.deepEqual([...meta.keys()], ["persona_llm_budget"], "不能動到 #100 的額度");
+  pass("P-2. 十個角色共用每日額度，用完會說明，不影響 #100");
+}
+
+async function shot(page, name) {
+  assert.ok((await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)) <= 0, `${name} 橫向溢出`);
+  if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}.png` });
+}
+
+/** 等第 n 則回覆寫完 */
+async function reply(page, n) {
+  await page.waitForFunction(
+    (k) => {
+      const rows = document.querySelectorAll("#chat-timeline .msg-row.in");
+      return rows.length >= k && !document.querySelector("#chat-timeline .streaming");
+    },
+    n,
+    { timeout: 40000 }
+  );
+  let last = "";
+  for (let i = 0; i < 40; i++) {
+    const now = await page.locator("#chat-timeline .msg-row.in").nth(n - 1).innerText();
+    if (now && now === last) return now;
+    last = now;
+    await page.waitForTimeout(1200);
+  }
+  throw new Error("回覆一直沒寫完");
+}
+
+async function main() {
+  checkSpecs();
+  await checkBudget();
+  assert.ok(BASE, "需要 TCQ_URL");
+
+  const plaza = await (await fetch(`${BASE}/api/plaza`)).json();
+  for (const p of PERSONAS) {
+    const row = plaza.bots.find((b) => b.uin === p.uin);
+    assert.equal(row?.publicProfile.nick, p.profile.nick);
+    assert.equal(row.status, "online");
+    const check = await (await fetch(`${BASE}/api/check-uin/${p.uin}`)).json();
+    assert.equal(check.available, false);
+  }
+  pass("P-3. 開拓廣場列出十個角色、都在線，號碼別人領不走");
+
+  const executablePath = [process.env.CHROME_PATH, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"].find((p) => p && existsSync(p));
+  const browser = await chromium.launch(executablePath ? { executablePath, headless: true } : { channel: "chrome", headless: true });
+  const device = async (opts = {}) => {
+    const page = await (await browser.newContext(opts)).newPage();
+    page.setDefaultTimeout(15000);
+    page.on("pageerror", (e) => errors.push(e.message));
+    return page;
+  };
+
+  const guestFlow = async () => {
+    const story = byNick("說書人");
+    const phone = await device({ viewport: { width: 375, height: 740 }, isMobile: true, hasTouch: true });
+    await phone.goto(`${BASE}/${story.uin}`);
+    await phone.locator(".persona-starters .action-chip").first().waitFor();
+    assert.match(await phone.locator(".chat-security-note").innerText(), /Google Gemini.*讀得到/);
+    await shot(phone, "p1-guest-open");
+    await phone.locator(".persona-starters .action-chip").first().click();
+    const first = await reply(phone, 1);
+    assert.equal(await phone.locator(".persona-starters").count(), 0, "開始聊就收起開場按鈕");
+    await shot(phone, "p2-guest-reply");
+    if (REAL) {
+      assert.match(first, /1\./);
+      await phone.locator("#composer-input").fill("我叫阿土伯，帶著一隻瞎眼的黃狗。選 1");
+      await phone.locator("#btn-send-note").click();
+      await reply(phone, 2);
+      await phone.waitForTimeout(20000); // 伺服器此時已休眠，記憶體清空
+      await phone.locator("#composer-input").fill("先暫停故事，我叫什麼名字、帶著什麼動物？");
+      await phone.locator("#btn-send-note").click();
+      const third = await reply(phone, 3);
+      assert.match(third, /阿土伯/);
+      assert.match(third, /狗/);
+      await shot(phone, "p3-guest-memory");
+    } else assert.match(first, /還沒開工/);
+    pass(`P-4. 訪客手機點網址就能玩${REAL ? "，閒置 20 秒後還記得前文" : ""}`);
+  };
+
+  const citizenFlow = async () => {
+    const pc = await device();
+    await pc.goto(`${BASE}/#get`);
+    await pc.waitForFunction(() => /^領 #\d{3}$/.test(document.getElementById("btn-submit-register").textContent));
+    await pc.locator("#btn-submit-register").click();
+    await pc.locator("#drawer-title", { hasText: "領到了" }).waitFor({ timeout: 30000 });
+    await pc.locator("#btn-drawer-close").click();
+    await pc.locator('.drawer-confirm [data-role="leave"]').click();
+    await pc.locator('[data-nav="plaza"]').click();
+    const editor = byNick("毒舌編輯");
+    const card = pc.locator("#plaza-bots-grid .directory-item", { hasText: `#${editor.uin}` });
+    await card.waitFor();
+    await shot(pc, "p4-plaza");
+    await card.locator('[data-act="chat"]').click();
+    await pc.locator(".persona-starters .action-chip").first().click();
+    assert.equal(await pc.locator("#composer-input").inputValue(), editor.profile.starters[0], "冒號結尾只填進輸入框");
+    assert.equal(await pc.locator("#chat-timeline .msg-row").count(), 0);
+    await shot(pc, "p5-citizen-open");
+    await pc.locator("#composer-input").fill("幫我改這段文案：我們用心製作每一杯咖啡");
+    await pc.locator("#btn-send-note").click();
+    const text = await reply(pc, 1);
+    if (REAL) assert.ok(text.length > 40);
+    await shot(pc, "p6-citizen-reply");
+    await pc.reload();
+    await pc.locator(".contact-row", { hasText: `#${editor.uin}` }).click();
+    await pc.locator("#chat-timeline .msg-row.in").first().waitFor();
+    pass("P-5. 領號的人從開拓廣場加入角色，重新整理後對話還在");
+  };
+
+  try {
+    await Promise.all([guestFlow(), citizenFlow()]);
+    assert.deepEqual(errors, []);
+    console.log("\n✅ AI 角色全部通過\n");
+  } finally {
+    await browser.close();
+  }
+}
+
+main().catch((err) => {
+  console.error("AI 角色測試未通過：", err, errors);
+  process.exit(1);
+});

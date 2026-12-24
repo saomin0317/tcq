@@ -2841,6 +2841,16 @@ body:not(.home-peek) .d-top .d-back-chat,
   margin-top: 4px;
 }
 
+.persona-starters {
+  justify-content: center;
+  margin: 12px 0;
+}
+
+.persona-starters .action-chip {
+  padding: 9px 14px;
+  font-size: 14px;
+}
+
 .action-chip {
   padding: 5px 10px;
   border-radius: var(--radius-ctrl);

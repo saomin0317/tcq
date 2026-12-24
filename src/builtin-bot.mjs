@@ -15,6 +15,7 @@ import {
   randomId,
   deriveGuestIdFromSignPub
 } from "../public/crypto.mjs";
+import { PERSONAS, pickPersonaBusyLine } from "./personas.mjs";
 
 export const BUILTIN_BOT_UIN = "100";
 export const BUILTIN_BOT_STATUS_TEXT = "端對端加密即時串流 · 24h 雲端常駐";
@@ -49,6 +50,7 @@ const SYSTEM_PROMPT = [
   `• 關鍵誠實揭露（若被問到伺服器看不看得到跟 #100 的對話，或 #100 私鑰在哪）：必須坦白說明「#100（TCQ 客服）是由官方直接託管在同一個 Cloudflare Worker 伺服器的官方客服節點，#100 的私鑰就存在官方伺服器資料庫（meta.builtin_bot_100_keys），因此跟 #100 說的話我們伺服器解開後看得到，自由問答也會送給 Google Gemini 模型（已開啟 store:false 關閉對話存檔且付費層不拿來訓練模型，但 Google 仍會依防濫用政策短期暫存）；至於一般人對一般人聊天、或連往你自己電腦自架的 Bot 時，私鑰只在你們自己的裝置上，官方伺服器就完全看不到內容！」絕不可謊稱 #100 的私鑰與伺服器分離，也不可宣稱 Google 完全零留存！`,
   "• 未公開或未開通功能勿過度宣傳：不要宣稱已有桌面安裝檔下載點。",
   "• 使用者要回報問題或找真人：先試著幫忙解決。解決不了就老實說『我是自動客服，不會把這段對話轉給真人』，請對方寫信到 hello@satsumacreative.tw，寫下遇到的問題，真人會用 Email 回覆。絕對不要說『已幫你回報』『會轉達給團隊』。",
+  `• 官方 AI 角色：除了你以外，還有 ${PERSONAS.length} 個可以聊天的 AI 角色，在「開拓廣場」找得到，也可以直接開網址：${PERSONAS.map((p) => `${p.profile.nick} https://tcq.tw/${p.uin}`).join("、")}。有人想聊天、占卜、玩遊戲、改文案、練英文、問做菜時，介紹對應的那一個。它們跟你一樣由官方託管、用 Gemini，官方伺服器和 Google 讀得到內容。`,
   "• 語音訊息：在聊天輸入框旁按麥克風圖示，按住說話、放開送出、往上滑取消，一則最長 60 秒，端對端加密；第一次要允許瀏覽器用麥克風。跟 AI 節點（包含 #100）聊天時不能傳語音。目前沒有語音或視訊通話。",
   "• 閱後即焚：輸入框下面按「閱後即焚」再送出，只管那一則；文字、照片（JPG、PNG、GIF、WebP）、語音都可以。對方點開後倒數 10 秒（長文和語音會久一點），兩邊內容都刪除，也不放進備份；寄件人會知道對方看過了。對方一直沒點開，寄件人這邊最多留 24 小時。擋不住截圖或翻拍，絕對不要說『不留痕跡』。跟 AI 節點（包含 #100）和工作區不能用。",
   "• 備份與登入：備份密碼至少 8 個字、要有英文和數字；領號後可以選『下載成檔案』『存到我的 Google Drive』（放在硬碟的「TCQ 備份」資料夾，看得到檔案）（畫面有出現的話也能『寄到我的 Email』）。密碼忘了官方救不回來。加新裝置（不需要備份密碼）：1. 在已登入的那台打開「備份與裝置」按「加裝置」；2. 新手機掃畫面上的 QR code，新電腦就貼上連結；3. 新裝置會出現 6 位數字，把它輸入到原本已登入的那台，就完成了。只有舊裝置不在身邊時，才用備份檔或 Google Drive 加備份密碼登入。登入方式看 https://tcq.tw/#login 。",
@@ -193,9 +195,20 @@ function buildSmartGuideReply(inner, safeText) {
   };
 }
 
+const CONCIERGE = {
+  uin: BUILTIN_BOT_UIN,
+  statusText: BUILTIN_BOT_STATUS_TEXT,
+  profile: BUILTIN_BOT_PROFILE,
+  systemPrompt: () => SYSTEM_PROMPT
+};
+
 export class BuiltinConciergeBot {
-  constructor(hub) {
+  constructor(hub, spec = CONCIERGE) {
     this.hub = hub;
+    this.spec = spec;
+    this.uin = spec.uin;
+    this.keysMeta = `builtin_bot_${spec.uin}_keys`;
+    this.actions = DEFAULT_ACTIONS;
     this.keys = null;
     this.guestTofu = new Map(); // guestId -> signPub (LRU 500)
     this.peerHistories = new Map(); // senderKey -> [{ role, text }] (LRU 300)
@@ -209,7 +222,7 @@ export class BuiltinConciergeBot {
   async ensureInitialized() {
     if (!this.keys) {
       const row = this.hub.sql
-        .exec(`SELECT v FROM meta WHERE k = 'builtin_bot_100_keys'`)
+        .exec(`SELECT v FROM meta WHERE k = ?`, this.keysMeta)
         .toArray()[0];
       if (row?.v) {
         try {
@@ -221,34 +234,35 @@ export class BuiltinConciergeBot {
       if (!this.keys || !this.keys.signPub || !this.keys.encPub) {
         this.keys = await generateIdentityBundle();
         this.hub.sql.exec(
-          `INSERT INTO meta (k, v) VALUES ('builtin_bot_100_keys', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+          `INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+          this.keysMeta,
           JSON.stringify(this.keys)
         );
       }
     }
 
     const acc = this.hub.sql
-      .exec(`SELECT uin, sign_pub, public_profile FROM accounts WHERE uin = ?`, BUILTIN_BOT_UIN)
+      .exec(`SELECT uin, sign_pub, public_profile FROM accounts WHERE uin = ?`, this.uin)
       .toArray()[0];
     if (!acc) {
       const now = Date.now();
       this.hub.sql.exec(
         `INSERT INTO accounts (uin, sign_pub, enc_pub, is_bot, public_profile, created_at, last_seen) VALUES (?, ?, ?, 1, ?, ?, ?)`,
-        BUILTIN_BOT_UIN,
+        this.uin,
         this.keys.signPub,
         this.keys.encPub,
-        JSON.stringify(BUILTIN_BOT_PROFILE),
+        JSON.stringify(this.spec.profile),
         now,
         now
       );
     } else if (acc.sign_pub === this.keys.signPub) {
       // 當 #100 已由雲端常駐引擎託管時，確保公開門牌名稱自動同步為最新固定設定（TCQ 客服）
-      const expectedProfileJson = JSON.stringify(BUILTIN_BOT_PROFILE);
+      const expectedProfileJson = JSON.stringify(this.spec.profile);
       if (acc.public_profile !== expectedProfileJson) {
         this.hub.sql.exec(
           `UPDATE accounts SET is_bot = 1, public_profile = ? WHERE uin = ?`,
           expectedProfileJson,
-          BUILTIN_BOT_UIN
+          this.uin
         );
       }
     }
@@ -261,7 +275,7 @@ export class BuiltinConciergeBot {
   isBuiltinKeyBound() {
     if (!this.keys) return false;
     const acc = this.hub.sql
-      .exec(`SELECT sign_pub FROM accounts WHERE uin = ?`, BUILTIN_BOT_UIN)
+      .exec(`SELECT sign_pub FROM accounts WHERE uin = ?`, this.uin)
       .toArray()[0];
     return Boolean(acc && acc.sign_pub === this.keys.signPub);
   }
@@ -277,7 +291,7 @@ export class BuiltinConciergeBot {
       if (ws === excludeWs) continue;
       if (typeof ws.readyState === "number" && ws.readyState !== 1) continue;
       const att = ws.deserializeAttachment();
-      if (att && att.authed && att.mode === "citizen" && att.id === BUILTIN_BOT_UIN) {
+      if (att && att.authed && att.mode === "citizen" && att.id === this.uin) {
         if (boundToCloud && att.signPub !== this.keys?.signPub) {
           try {
             ws.close(4010, "adopted_by_cloud_builtin");
@@ -301,13 +315,13 @@ export class BuiltinConciergeBot {
 
   getIdentity() {
     return {
-      id: BUILTIN_BOT_UIN,
-      uin: BUILTIN_BOT_UIN,
+      id: this.uin,
+      uin: this.uin,
       signPub: this.keys.signPub,
       encPub: this.keys.encPub,
       signPrivJwk: this.keys.signPrivJwk,
       encPrivJwk: this.keys.encPrivJwk,
-      nick: BUILTIN_BOT_PROFILE.nick,
+      nick: this.spec.profile.nick,
       isGuest: false
     };
   }
@@ -342,11 +356,15 @@ export class BuiltinConciergeBot {
     return list;
   }
 
+  _llmBudget() {
+    return { key: "builtin_100_llm_budget", max: Math.max(1, Number(this.hub.env.TCQ_DAILY_LLM_BUDGET) || 300) };
+  }
+
   _consumeDailyLlmBudget() {
-    const maxBudget = Math.max(1, Number(this.hub.env.TCQ_DAILY_LLM_BUDGET) || 300);
+    const { key, max: maxBudget } = this._llmBudget();
     const today = new Date().toISOString().slice(0, 10);
     const row = this.hub.sql
-      .exec(`SELECT v FROM meta WHERE k = 'builtin_100_llm_budget'`)
+      .exec(`SELECT v FROM meta WHERE k = ?`, key)
       .toArray()[0];
     let count = 0;
     if (row?.v) {
@@ -362,7 +380,8 @@ export class BuiltinConciergeBot {
     if (count >= maxBudget) return false;
     count += 1;
     this.hub.sql.exec(
-      `INSERT INTO meta (k, v) VALUES ('builtin_100_llm_budget', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+      `INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+      key,
       JSON.stringify({ day: today, count })
     );
     return true;
@@ -383,16 +402,20 @@ export class BuiltinConciergeBot {
         if (started) throw err;
         this.primaryDownUntil = Date.now() + PRIMARY_COOLDOWN_MS;
         // 只記錯誤種類，不記對話內容
-        console.error("[bot-100] 主模型失敗，改用備用", err?.name, String(err?.message || "").slice(0, 160));
+        console.error(`[bot-${this.uin}] 主模型失敗，改用備用`, err?.name, String(err?.message || "").slice(0, 160));
       }
     }
     yield* this._streamModel(history, BACKUP_MODEL);
   }
 
+  _primaryModel() {
+    const raw = String(this.hub.env.GEMINI_MODEL || "gemini-4-hydrogen").trim();
+    return /^gemini-(1\.5|2\.0|2\.5)-/i.test(raw) ? "gemini-4-hydrogen" : raw;
+  }
+
   async *_streamModel(history, override = "") {
     const apiKey = String(this.hub.env.GEMINI_API_KEY || "").trim();
-    const rawModel = String(this.hub.env.GEMINI_MODEL || "gemini-4-hydrogen").trim();
-    const model = override || (/^gemini-(1\.5|2\.0|2\.5)-/i.test(rawModel) ? "gemini-4-hydrogen" : rawModel);
+    const model = override || this._primaryModel();
     const stall = new AbortController();
     const stallTimer = setTimeout(() => stall.abort(new Error("first token timeout")), this.firstTokenMs || FIRST_TOKEN_MS);
     const url = "https://generativelanguage.googleapis.com/v1beta/interactions";
@@ -404,7 +427,7 @@ export class BuiltinConciergeBot {
             "【近期對話脈絡】",
             ...history
               .slice(0, -1)
-              .map((t) => `${t.role === "assistant" ? "店長" : "訪客"}：${t.text}`),
+              .map((t) => `${t.role === "assistant" ? "你" : "訪客"}：${t.text}`),
             "",
             `【訪客本輪提問】\n${history[history.length - 1].text}`
           ].join("\n");
@@ -418,7 +441,7 @@ export class BuiltinConciergeBot {
       },
       body: JSON.stringify({
         model,
-        system_instruction: SYSTEM_PROMPT,
+        system_instruction: this.spec.systemPrompt(history),
         input,
         generation_config: {
           thinking_level: "low",
@@ -471,7 +494,7 @@ export class BuiltinConciergeBot {
       if (typeof ws.readyState === "number" && ws.readyState !== 1) continue;
       const att = ws.deserializeAttachment();
       if (att && att.authed && att.id === recipientId) {
-        if (att.mode === "guest" && att.targetUin !== BUILTIN_BOT_UIN) continue;
+        if (att.mode === "guest" && att.targetUin !== this.uin) continue;
         try {
           ws.send(outFrame);
           sent = true;
@@ -482,7 +505,7 @@ export class BuiltinConciergeBot {
     }
     // 收件人有第二台裝置不在線時，替它留一份完整回覆（逐字串流片段不留）
     if (sent && packet.kind !== "stream-chunk" && /^\d+$/.test(String(recipientId))) {
-      const pairTag = await this.hub.hashSenderRecipientPair(BUILTIN_BOT_UIN, String(recipientId));
+      const pairTag = await this.hub.hashSenderRecipientPair(this.uin, String(recipientId));
       this.hub.queueCopiesForAbsentDevices(String(recipientId), JSON.stringify(seal), pairTag);
     }
     return sent;
@@ -614,7 +637,7 @@ export class BuiltinConciergeBot {
         kind: "note",
         body: {
           text: `訊息傳送頻率較高（每分鐘上限 ${RATE_MAX_MSGS} 則），請稍候幾秒再繼續發問。`,
-          actions: DEFAULT_ACTIONS
+          actions: this.actions
         }
       });
       return;
@@ -691,12 +714,12 @@ export class BuiltinConciergeBot {
           inner.from,
           inner.fromEncPub,
           this._streamGemini(hist),
-          DEFAULT_ACTIONS
+          this.actions
         );
         this._appendHistory(senderKey, "assistant", replyText);
         return;
       } catch (err) {
-        console.error("[bot-100] 備用也失敗，回罐頭訊息", err?.name, String(err?.message || "").slice(0, 160));
+        console.error(`[bot-${this.uin}] 備用也失敗，回罐頭訊息`, err?.name, String(err?.message || "").slice(0, 160));
         // 若已吐出部分串流並以 stream-done 落定，不再重複送出第二則罐頭訊息（Fix Audit #11）
         if (err?.streamFinalized) return;
       }
@@ -722,3 +745,80 @@ export class BuiltinConciergeBot {
     }
   }
 }
+
+const PERSONA_CTX_TURNS = 40;
+const PERSONA_CTX_TURN_CHARS = 700;
+const PERSONA_CTX_TOTAL_CHARS = 12000;
+
+/** 對話脈絡由使用者的裝置附上，伺服器不留；從最近的往回收，超過長度就停 */
+export function readClientContext(raw) {
+  if (!Array.isArray(raw)) return null;
+  const out = [];
+  let total = 0;
+  for (const turn of raw.slice(-PERSONA_CTX_TURNS).reverse()) {
+    if (!turn || (turn.role !== "user" && turn.role !== "assistant") || typeof turn.text !== "string") continue;
+    const text = turn.text.trim().slice(0, PERSONA_CTX_TURN_CHARS);
+    if (!text) continue;
+    total += text.length;
+    if (total > PERSONA_CTX_TOTAL_CHARS) break;
+    out.push({ role: turn.role, text });
+  }
+  return out.reverse();
+}
+
+/** 官方 AI 角色：同一套引擎，換人設；私鑰不外流，所以沒有外部接管這回事 */
+export class PersonaBot extends BuiltinConciergeBot {
+  constructor(hub, spec) {
+    super(hub, spec);
+    this.actions = [];
+    this.bound = false;
+  }
+
+  async ensureInitialized() {
+    if (this.bound) return this.keys;
+    await super.ensureInitialized();
+    this.bound = super.isBuiltinKeyBound();
+    return this.keys;
+  }
+
+  isBuiltinKeyBound() {
+    return this.bound;
+  }
+
+  hasExternalSocket() {
+    return false;
+  }
+
+  /** 聊天要快又要有文筆：2026-12-24 實測約 2 秒開口 */
+  _primaryModel() {
+    return String(this.hub.env.TCQ_PERSONA_MODEL || "gemini-3.8-flash").trim();
+  }
+
+  /** 十個角色共用一份每日額度，跟 #100 客服分開 */
+  _llmBudget() {
+    return { key: "persona_llm_budget", max: Math.max(1, Number(this.hub.env.TCQ_PERSONA_DAILY_BUDGET) || 500) };
+  }
+
+  async _processSingleTurn(inner, senderKey) {
+    const say = (text) =>
+      this._streamSealedReply(inner.from, inner.fromEncPub, this._chunkLocalText(text));
+    const text = String(inner.body?.text || "").slice(0, MAX_INPUT_CHARS).trim();
+    if (!text) return void (await say("我只看得懂文字，用打的告訴我吧。"));
+    if (!String(this.hub.env.GEMINI_API_KEY || "").trim()) return void (await say("我還沒開工，晚點再來找我。"));
+    if (!this._consumeDailyLlmBudget()) {
+      return void (await say("今天找我們聊天的人太多，AI 額度用完了。明天早上 8 點以後再來找我。"));
+    }
+
+    const ctx = readClientContext(inner.body?.ctx);
+    const history = ctx ? [...ctx, { role: "user", text }] : this._appendHistory(senderKey, "user", text);
+    try {
+      const reply = await this._streamSealedReply(inner.from, inner.fromEncPub, this._streamGemini(history));
+      if (!ctx) this._appendHistory(senderKey, "assistant", reply);
+    } catch (err) {
+      console.error(`[bot-${this.uin}] 兩個模型都失敗`, err?.name, String(err?.message || "").slice(0, 160));
+      if (!err?.streamFinalized) await say(pickPersonaBusyLine());
+    }
+  }
+}
+
+export const createPersonaBots = (hub) => new Map(PERSONAS.map((p) => [p.uin, new PersonaBot(hub, p)]));

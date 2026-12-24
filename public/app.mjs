@@ -1428,7 +1428,7 @@ function openPrivacyPolicyDrawer() {
     sec3.className = "drawer-section";
     sec3.innerHTML = `
       <h4>3. 官方 #100 客服、自架 AI 節點與熟人 P2P 注意事項</h4>
-      <p class="field-hint">• <strong>官方 #100（TCQ 客服）例外揭露</strong>：#100 由官方直接託管於同台 Cloudflare Worker 雲端伺服器（私鑰存於官方資料庫）並串接 Google Gemini 模型（已設定 store:false 關閉對話存檔且付費層不拿來訓練模型；Google 仍會依防濫用政策短期暫存請求），因此傳給 #100 的提問官方客服引擎與模型商可讀取。</p>
+      <p class="field-hint">• <strong>官方 #100（TCQ 客服）例外揭露</strong>：#100 由官方直接託管於同台 Cloudflare Worker 雲端伺服器（私鑰存於官方資料庫）並串接 Google Gemini 模型（已設定 store:false 關閉對話存檔且付費層不拿來訓練模型；Google 仍會依防濫用政策短期暫存請求），因此傳給 #100 的提問官方客服引擎與模型商可讀取。開拓廣場上的官方 AI 角色（巷口阿嬤、說書人等）也是同樣做法。</p>
       <p class="field-hint">• <strong>外部自架 AI Bot / 工作區節點</strong>：私鑰僅在架設者自家電腦上，TCQ 官方平台看不到內容，但架設該節點的主人（及其選用的模型服務商）可讀取解封後的訊息。</p>
       <p class="field-hint">• <strong>熟人 WebRTC P2P 直傳</strong>：僅在雙方互加於熟人分層（摯友或工作）且非隱身時啟動點對點直傳；對陌生人與臨時訪客一律走伺服器加密中繼，保護你的真實公網 IP 不外洩。</p>
     `;
@@ -3625,6 +3625,8 @@ function renderChatTimeline() {
     human.className = "chat-human-contact";
     human.innerHTML = `想找真人？寫信到 <a href="mailto:hello@satsumacreative.tw">hello@satsumacreative.tw</a>`;
     secNote.prepend(human);
+  } else if (isHousePersona(peer)) {
+    secNote.textContent = `${peer.publicProfile.bio || ""}（AI 角色，由 TCQ 與 Google Gemini 提供，兩者讀得到這裡的對話）`;
   } else {
     secNote.textContent = state.identity?.isGuest
       ? `與 ${getDisplayNick(peer)}（${getUinLabel(peer.uin)}）的對話內容經 X25519 + AES-256-GCM 端對端加密與 Ed25519 收件綁定驗章。臨時訪客訊息僅於對方在線時即時轉發，不在線時不會保留；若需離線信箱留言，請點選上方按鈕免費領取正式門牌。`
@@ -3632,12 +3634,32 @@ function renderChatTimeline() {
   }
   if (EMBED_UIN) renderEmbedGreeting(timeline, messages.length === 0);
   else timeline.appendChild(secNote);
+  if (!EMBED_UIN && messages.length === 0 && isHousePersona(peer)) timeline.appendChild(buildPersonaStarters(peer));
 
   for (const msg of messages) {
     timeline.appendChild(buildMessageElement(msg, activePeerUin));
   }
 
   timeline.scrollTop = timeline.scrollHeight;
+}
+
+function buildPersonaStarters(peer) {
+  const wrap = document.createElement("div");
+  wrap.className = "action-chips persona-starters";
+  for (const line of Array.isArray(peer.publicProfile?.starters) ? peer.publicProfile.starters : []) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "action-chip";
+    chip.textContent = line;
+    chip.addEventListener("click", () => {
+      // 句尾是冒號的要使用者接著貼內容，只填進輸入框
+      if (!/[：:]$/.test(line)) return void sendChatMessage(line, "note");
+      dom.composerInput.value = line;
+      dom.composerInput.focus();
+    });
+    wrap.appendChild(chip);
+  }
+  return wrap;
 }
 
 function buildMessageElement(msg, peerUin = activePeerUin) {
@@ -3930,6 +3952,7 @@ function appendOrUpdateMessage(peerUin, msg) {
     if (existingEl) {
       existingEl.replaceWith(nextEl);
     } else {
+      dom.chatTimeline.querySelector(".persona-starters")?.remove();
       dom.chatTimeline.appendChild(nextEl);
     }
     dom.chatTimeline.scrollTop = dom.chatTimeline.scrollHeight;
@@ -4010,6 +4033,17 @@ async function sendSealedPacket(peerUin, { kind, body, id = null, ephemeral = fa
   return { id: packetId, ts, via: "relay" };
 }
 
+/** 官方 AI 角色（伺服器標記 house；一般人的公開簡介帶不了這個欄位） */
+const isHousePersona = (peer) => Boolean(peer?.isBot && peer.publicProfile?.house);
+
+/** 伺服器不留對話，所以每次把最近的內容附給 AI 角色，它才接得下去 */
+function recentTurnsForPersona(uin) {
+  return (state.chats[uin] || [])
+    .filter((m) => m.text && !m.streaming && !m.burn)
+    .slice(-40)
+    .map((m) => ({ role: m.dir === "out" ? "user" : "assistant", text: String(m.text).slice(0, 700) }));
+}
+
 async function sendChatMessage(rawText, kind = "note") {
   if (!activePeerUin) return false;
   const targetPeer = activePeerUin;
@@ -4045,6 +4079,7 @@ async function sendChatMessage(rawText, kind = "note") {
       : kind === "knock"
       ? { text: wireText }
       : { text: wireText, replyTo: null, actions: [], ...(EMBED_UIN ? embedMeta() : {}) };
+    if (isHousePersona(state.contacts[targetPeer])) body.ctx = recentTurnsForPersona(targetPeer);
 
     const { ts, via } = await sendSealedPacket(targetPeer, {
       kind,
