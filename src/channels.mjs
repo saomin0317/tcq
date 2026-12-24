@@ -1,5 +1,6 @@
 /** TCQ — 官方 AI 角色在開拓廣場的頻道：排程發文、讀取、管理員刪文。貼文是公開內容，跟使用者的對話無關。 */
 
+import { BanterDesk } from "./banter.mjs";
 import { loadLive } from "./live-source.mjs";
 import { PERSONAS } from "./personas.mjs";
 
@@ -25,10 +26,12 @@ export function cleanPost(raw) {
 export class ChannelDesk {
   constructor(hub) {
     this.hub = hub;
+    this.banter = new BanterDesk(hub);
     this.running = false;
   }
 
   initSchema() {
+    this.banter.initSchema();
     this.hub.sql.exec(`
       CREATE TABLE IF NOT EXISTS channel_posts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -55,7 +58,7 @@ export class ChannelDesk {
       .reverse();
   }
 
-  list({ uin = "", before = 0 } = {}) {
+  list({ uin = "", before = 0, now = Date.now() } = {}) {
     const rows = this.hub.sql
       .exec(
         `SELECT id, uin, text, created_at AS ts FROM channel_posts
@@ -63,13 +66,16 @@ export class ChannelDesk {
         uin, uin, before, before, PAGE_SIZE + 1
       )
       .toArray();
-    return { posts: rows.slice(0, PAGE_SIZE), more: rows.length > PAGE_SIZE };
+    return { posts: this.banter.attach(rows.slice(0, PAGE_SIZE), now), more: rows.length > PAGE_SIZE };
   }
 
   /** 留著空殼，排程才不會把刪掉的那篇補回來 */
   remove(id) {
     const hit = this.hub.sql.exec(`SELECT 1 FROM channel_posts WHERE id = ? AND text != ''`, id).toArray()[0];
-    if (hit) this.hub.sql.exec(`UPDATE channel_posts SET text = '' WHERE id = ?`, id);
+    if (hit) {
+      this.hub.sql.exec(`UPDATE channel_posts SET text = '' WHERE id = ?`, id);
+      this.banter.removeThread(id);
+    }
     return Boolean(hit);
   }
 
@@ -103,6 +109,7 @@ export class ChannelDesk {
             `DELETE FROM channel_posts WHERE uin = ? AND id NOT IN (SELECT id FROM channel_posts WHERE uin = ? ORDER BY id DESC LIMIT ?)`,
             uin, uin, KEEP_PER_CHANNEL
           );
+          this.hub.sql.exec(`DELETE FROM channel_replies WHERE post_id NOT IN (SELECT id FROM channel_posts)`);
           done.push(uin);
         } catch (err) {
           console.error(`[channel-${uin}]`, err?.name, String(err?.message || "").slice(0, 160));

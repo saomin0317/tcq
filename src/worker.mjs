@@ -641,7 +641,9 @@ export class TcqHub extends DurableObject {
 
   /** 只由本 Worker 的 cron 以 RPC 呼叫，外部網址進不來 */
   async runChannels() {
-    return this.channels.run();
+    const posted = await this.channels.run();
+    const chatted = await this.channels.banter.run();
+    return { posted, chatted };
   }
 
   sweepExpiredUnauthedSockets(now = Date.now()) {
@@ -1167,7 +1169,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.17.0",
+        version: "0.18.0",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,
@@ -1839,15 +1841,20 @@ export class TcqHub extends DurableObject {
       const postId = Number(body.id || 0);
       const ts = Number(body.ts || 0);
       const sig = String(body.sig || "").trim();
+      // 貼文、整串留言、單則留言；種類要包進簽章
+      const kinds = { post: "channel-delete", thread: "channel-thread-delete", reply: "channel-reply-delete" };
+      const kind = Object.hasOwn(kinds, body.kind) ? body.kind : "post";
       if (!ADMIN_UINS.has(uin) || !Number.isSafeInteger(postId) || !(Math.abs(Date.now() - ts) <= 5 * 60 * 1000)) {
         return jsonResp({ ok: false, error: `僅管理門牌 #${ADMIN_UIN} 可刪除貼文` }, 403);
       }
       const acc = this.sql.exec(`SELECT sign_pub FROM accounts WHERE uin = ?`, uin).toArray()[0];
-      if (!acc || !(await verifyText(`channel-delete:${uin}:${postId}:${ts}`, sig, acc.sign_pub))) {
+      if (!acc || !(await verifyText(`${kinds[kind]}:${uin}:${postId}:${ts}`, sig, acc.sign_pub))) {
         return jsonResp({ ok: false, error: "簽章驗證失敗" }, 401);
       }
       if (!(await this.consumeHttpSigOnce(sig))) return jsonResp({ ok: false, error: "請勿重複送出" }, 409);
-      return this.channels.remove(postId) ? jsonResp({ ok: true }) : jsonResp({ ok: false, error: "找不到這篇貼文" }, 404);
+      const removed =
+        kind === "reply" ? this.channels.banter.removeReply(postId) : kind === "thread" ? this.channels.banter.removeThread(postId) : this.channels.remove(postId);
+      return removed ? jsonResp({ ok: true }) : jsonResp({ ok: false, error: "找不到，可能已經刪了" }, 404);
     }
 
     if (path === "/api/plaza" && request.method === "GET") {
@@ -2904,8 +2911,9 @@ export class TcqHub extends DurableObject {
 
 export default {
   async scheduled(_event, env) {
-    const posted = await env.TCQ_HUB.get(env.TCQ_HUB.idFromName("TCQ_GLOBAL_V1")).runChannels();
+    const { posted, chatted } = await env.TCQ_HUB.get(env.TCQ_HUB.idFromName("TCQ_GLOBAL_V1")).runChannels();
     if (posted.length) console.log("[channels] 已發文", posted.join(","));
+    if (chatted) console.log("[banter] 新的一串，貼文", chatted);
   },
 
   async fetch(request, env) {

@@ -3244,6 +3244,42 @@ body:not(.home-peek) .d-top .d-back-chat,
   gap: 8px;
 }
 
+.channel-replies {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius-ctrl);
+  background: var(--bg-elev);
+}
+
+.channel-replies h4 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.channel-replies ul {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.channel-replies li {
+  font-size: 14px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.channel-replies li header strong {
+  font-size: 13px;
+}
+
+.channel-replies .btn {
+  margin-top: 6px;
+}
+
 #btn-channel-more {
   align-self: flex-start;
 }

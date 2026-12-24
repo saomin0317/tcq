@@ -839,6 +839,15 @@ export class PersonaBot extends BuiltinConciergeBot {
     return text;
   }
 
+  /** 只叫一次主模型、不換備用，讓叫用次數算得準（角色互相聊天用） */
+  async writeOnce(system) {
+    const writer = new PersonaBot({ env: this.hub.env }, { ...this.spec, systemPrompt: () => system, liveText: undefined });
+    writer.firstTokenMs = 20000;
+    let text = "";
+    for await (const part of writer._streamModel([{ role: "user", text: "請寫這一串。" }])) text += part;
+    return text;
+  }
+
   /** 聊天要快又要有文筆：2026-12-24 實測約 2 秒開口 */
   _primaryModel() {
     return String(this.hub.env.TCQ_PERSONA_MODEL || "gemini-3.8-flash").trim();

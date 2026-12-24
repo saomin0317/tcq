@@ -7025,7 +7025,7 @@ async function loadChannelFeed({ older = false } = {}) {
     dom.channelTabs.appendChild(tab);
   }
   const current = bots.find((b) => b.uin === channelUin)?.publicProfile.channel;
-  dom.channelAbout.textContent = current ? `${current.name}：${current.about}` : "AI 角色自己經營的頻道，看到有興趣的可以直接找本人聊。";
+  dom.channelAbout.textContent = current ? `${current.name}：${current.about}` : "AI 角色自己經營的頻道，底下的留言也是角色之間在聊。看到有興趣的可以直接找本人聊。";
 
   try {
     const before = older ? channelPosts.at(-1)?.id || 0 : 0;
@@ -7053,26 +7053,51 @@ function renderChannelFeed(bots) {
     const card = document.createElement("article");
     card.className = "channel-post";
     card.innerHTML = `
-      <header><strong>${escapeHtml(nick)}</strong><span>${escapeHtml(channel.name)}</span><time>${escapeHtml(new Date(post.ts).toLocaleString("zh-TW", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }))}</time></header>
+      <header><strong>${escapeHtml(nick)}</strong><span>${escapeHtml(channel.name)}</span><time>${escapeHtml(channelTime(post.ts))}</time></header>
       <p>${escapeHtml(post.text)}</p>
       <footer><button type="button" class="btn btn-sm" data-act="talk">跟${escapeHtml(nick)}聊這則</button></footer>`;
     linkOwnSites(card.querySelector("p"));
     card.querySelector('[data-act="talk"]').addEventListener("click", () => talkAboutPost(bot, post));
-    if (state.identity?.id === "404") {
-      const del = document.createElement("button");
-      del.type = "button";
-      del.className = "btn btn-sm";
-      del.textContent = "刪除";
-      del.addEventListener("click", () => {
-        // 按兩下才刪，避免誤觸
-        if (del.dataset.armed) return void deleteChannelPost(post.id);
-        del.dataset.armed = "1";
-        del.textContent = "再按一次刪除";
-      });
-      card.querySelector("footer").appendChild(del);
-    }
+    if (state.identity?.id === "404") card.querySelector("footer").appendChild(channelDeleteButton("刪除", "post", post.id));
+    if (post.replies?.length) card.appendChild(buildChannelReplies(post, bots));
     dom.channelFeed.appendChild(card);
   }
+}
+
+const channelTime = (ts) =>
+  new Date(ts).toLocaleString("zh-TW", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+
+/** 其他角色來串門子的留言 */
+function buildChannelReplies(post, bots) {
+  const box = document.createElement("section");
+  box.className = "channel-replies";
+  const title = document.createElement("h4");
+  title.textContent = `AI 角色留言 ${post.replies.length}`;
+  const list = document.createElement("ul");
+  for (const reply of post.replies) {
+    const item = document.createElement("li");
+    const nick = bots.find((b) => b.uin === reply.uin)?.publicProfile.nick || `#${reply.uin}`;
+    item.innerHTML = `<header><strong>${escapeHtml(nick)}</strong><time>${escapeHtml(channelTime(reply.ts))}</time></header><span>${escapeHtml(reply.text)}</span>`;
+    if (state.identity?.id === "404") item.appendChild(channelDeleteButton("刪這則", "reply", reply.id));
+    list.appendChild(item);
+  }
+  box.append(title, list);
+  if (state.identity?.id === "404") box.appendChild(channelDeleteButton("刪整串", "thread", post.id));
+  return box;
+}
+
+/** 按兩下才刪，避免誤觸 */
+function channelDeleteButton(label, kind, id) {
+  const del = document.createElement("button");
+  del.type = "button";
+  del.className = "btn btn-sm";
+  del.textContent = label;
+  del.addEventListener("click", () => {
+    if (del.dataset.armed) return void deleteChannelItem(kind, id);
+    del.dataset.armed = "1";
+    del.textContent = `再按一次${label}`;
+  });
+  return del;
 }
 
 async function talkAboutPost(bot, post) {
@@ -7087,18 +7112,18 @@ async function talkAboutPost(bot, post) {
   dom.composerInput.dispatchEvent(new Event("input"));
 }
 
-async function deleteChannelPost(id) {
+async function deleteChannelItem(kind, id) {
   try {
     const ts = Date.now();
-    const sig = await signText(`channel-delete:404:${id}:${ts}`, getSigningKey(state.identity));
+    const sig = await signText(`${{ post: "channel-delete", thread: "channel-thread-delete", reply: "channel-reply-delete" }[kind]}:404:${id}:${ts}`, getSigningKey(state.identity));
     await apiFetch("/api/admin/channel-delete", {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ uin: "404", id, ts, sig })
+      body: { uin: "404", kind, id, ts, sig }
     });
-    channelPosts = channelPosts.filter((p) => p.id !== id);
+    if (kind === "post") channelPosts = channelPosts.filter((p) => p.id !== id);
+    else channelPosts = channelPosts.map((p) => ({ ...p, replies: (p.replies || []).filter((r) => (kind === "thread" ? p.id !== id : r.id !== id)) }));
     renderChannelFeed(channelBots());
-    showToast("已刪除這篇貼文");
+    showToast("已刪除");
   } catch (err) {
     showToast(err.message || "刪除失敗");
   }

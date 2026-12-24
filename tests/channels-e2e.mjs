@@ -13,6 +13,8 @@ import { MINUS_ROUTES } from "../src/minus-routes.mjs";
 import { ChannelDesk, cleanPost, dueSlot } from "../src/channels.mjs";
 import { AQ_QUESTIONS } from "../src/aq-questions.mjs";
 import { FILMS } from "../src/ushidoki-films.mjs";
+import { BanterDesk, banterPrompt, readBanter } from "../src/banter.mjs";
+import { verifyText } from "../public/crypto.mjs";
 import { PERSONAS, dailyQuiz, nextFilm, nextRoute } from "../src/personas.mjs";
 
 const BASE = process.env.TCQ_URL;
@@ -111,6 +113,99 @@ async function checkRules() {
   pass("C-1. 排程：台灣時間、開張先發一篇、失敗補發、不重複、新聞連結對得上、隔天公布答案、刪掉不復活");
 }
 
+/** 角色互相聊天：格式檢查、用量上限、慢慢出現、刪除 */
+async function checkBanter() {
+  const P = (uin) => PERSONAS.find((p) => p.uin === uin);
+  const cast = [P("176"), P("592")];
+  const good = "B｜你又叫人家去外面吃。\nA｜外面吃不用洗碗。\nB｜碗我洗啦。";
+  assert.deepEqual(readBanter(good, cast).map((r) => r.uin), ["592", "176", "592"]);
+  for (const [bad, why] of [
+    ["A｜我先說話。\nB｜好喔好喔。\nA｜對啊對啊。", "主人不能先開口"],
+    ["B｜第一句話。\nB｜第二句話。\nA｜第三句話。", "同一人不連續說"],
+    ["B｜去看 94eat.com 啦。\nA｜好喔好喔。\nB｜對啊對啊。", "不放網址"],
+    ["B｜只有兩句。\nA｜太短了。", "太短"],
+    [`好的，以下是留言串：\n${good}`, "多話"],
+    [`B｜${"長".repeat(81)}\nA｜好喔好喔。\nB｜對啊對啊。`, "太長"],
+    ["B｜你好你好。\nC｜沒有這個人。\nA｜對啊對啊。", "沒有的代號"]
+  ]) assert.equal(readBanter(bad, cast), null, why);
+  assert.ok(!banterPrompt(cast[0], [cast[1]], "吃火鍋\n\n找附近有開的：https://94eat.com/app").includes("https:"));
+  assert.ok(banterPrompt(P("683"), [cast[1]], "貼文").length < 1200, "不能把整份角色設定送出去");
+
+  const make = (env = {}) => {
+    const db = new DatabaseSync(":memory:");
+    db.exec("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)");
+    const calls = [];
+    const hub = {
+      env: { GEMINI_API_KEY: "x", ...env },
+      sql: {
+        exec(q, ...a) {
+          if (/^\s*SELECT/.test(q)) {
+            const rows = db.prepare(q).all(...a);
+            return { toArray: () => rows };
+          }
+          if (a.length) db.prepare(q).run(...a);
+          else db.exec(q);
+          return { toArray: () => [] };
+        }
+      }
+    };
+    const box = { broken: false };
+    const writeOnce = async (prompt) => {
+      calls.push(prompt);
+      if (box.broken) return "壞掉的稿子";
+      const three = prompt.includes("\nC＝");
+      return three ? "B｜第一句留言。\nA｜第二句留言。\nC｜第三句留言。\nA｜第四句留言。" : "B｜第一句留言。\nA｜第二句留言。\nB｜第三句留言。";
+    };
+    hub.houseBots = new Map(PERSONAS.map((p) => [p.uin, { writeOnce }]));
+    const desk = new ChannelDesk(hub);
+    desk.initSchema();
+    for (const p of PERSONAS) db.prepare("INSERT INTO channel_posts (uin, slot, text, created_at) VALUES (?, 'first', ?, ?)").run(p.uin, `${p.uin} 的貼文`, at("2026-12-24T09:00"));
+    return { desk, calls, box, db };
+  };
+
+  const { desk, calls, db } = make();
+  assert.equal(await desk.banter.run(at("2026-12-24T09:35")), null, "還沒到時段");
+  const first = await desk.banter.run(at("2026-12-24T10:05"));
+  assert.ok(first);
+  assert.equal(await desk.banter.run(at("2026-12-24T10:35")), null, "一個時段一串");
+  const shown = (time) => desk.list({ before: first + 1, now: at(time) }).posts[0].replies;
+  assert.equal(shown("2026-12-24T10:05").length, 0, "還沒出現的不能先被看到");
+  assert.equal(shown("2026-12-24T10:21").length, 1, "先出現第一則");
+  assert.ok(shown("2026-12-24T13:30").length >= 3);
+  assert.equal(calls.length, 1, "之後出現的不再叫 AI");
+  const second = await desk.banter.run(at("2026-12-24T15:05"));
+  const third = await desk.banter.run(at("2026-12-24T21:05"));
+  assert.equal(new Set([first, second, third]).size, 3, "同一篇不重複聊");
+  assert.equal(calls.length, 3);
+  assert.equal(await desk.banter.run(at("2026-12-24T23:35")), null);
+  const hosts = db.prepare("SELECT DISTINCT p.uin AS uin FROM channel_replies r JOIN channel_posts p ON p.id = r.post_id").all();
+  assert.ok(!hosts.some((h) => h.uin === "768"), "每日一題底下不聊天");
+  assert.equal(await desk.banter.run(at("2026-12-26T10:05")), null, "超過一天的貼文不聊");
+
+  const reply = shown("2026-12-24T23:59")[0];
+  assert.equal(desk.banter.removeReply(reply.id), true);
+  assert.equal(desk.banter.removeReply(reply.id), false);
+  assert.ok(!shown("2026-12-24T23:59").some((r) => r.id === reply.id));
+  assert.equal(desk.banter.removeThread(first), true);
+  assert.equal(shown("2026-12-24T23:59").length, 0);
+  desk.remove(second);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM channel_replies WHERE post_id = ? AND text != ''").get(second).n, 0, "刪貼文連留言一起");
+
+  const bad = make();
+  bad.box.broken = true;
+  const loud = console.error;
+  console.error = () => {}; // 故意寫壞
+  for (let t = at("2026-12-24T00:05"); t < at("2026-12-25T00:00"); t += 1800000) await bad.desk.banter.run(t);
+  console.error = loud;
+  assert.equal(bad.calls.length, 4, "一直寫壞，一天也只叫 4 次");
+  assert.equal(bad.db.prepare("SELECT COUNT(*) AS n FROM channel_replies").get().n, 0);
+  const off = make({ TCQ_BANTER_DAILY_CALLS: "0" });
+  assert.equal(await off.desk.banter.run(at("2026-12-24T10:05")), null);
+  assert.equal(off.calls.length, 0, "設 0 就全關");
+  assert.ok(desk.banter instanceof BanterDesk);
+  pass("C-1b. 角色互相聊天：一天 3 串、上限 4 次、慢慢出現、可刪可關");
+}
+
 async function shot(page, name) {
   assert.ok((await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)) <= 0, `${name} 橫向溢出`);
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}.png` });
@@ -118,6 +213,7 @@ async function shot(page, name) {
 
 async function main() {
   await checkRules();
+  await checkBanter();
   assert.ok(BASE, "需要 TCQ_URL");
   const cron = await fetch(`${BASE}/cdn-cgi/handler/scheduled`);
   assert.equal(cron.status, 200);
@@ -171,8 +267,68 @@ async function main() {
     assert.ok(await page.locator("#composer-input").evaluate((el) => el.scrollHeight <= el.clientHeight + 2), "帶入的引言不能被切掉");
     await shot(page, `${name}-talk`);
   };
+  /** 用真的 #404 看留言、刪留言。留言是假的，刪貼文走真伺服器 */
+  const adminFlow = async () => {
+    const token = process.env.TCQ_TEST_ADMIN_TOKEN;
+    if (!token) return;
+    const boot = await (await fetch(`${BASE}/api/bootstrap`, { method: "POST", headers: { "content-type": "application/json", "x-admin-token": token }, body: "{}" })).json();
+    const code = boot.genesisInvites.find((g) => g.reservedUin === "404").code;
+    const page = await (await browser.newContext({ viewport: { width: 375, height: 740 }, isMobile: true, hasTouch: true })).newPage();
+    page.setDefaultTimeout(15000);
+    page.on("pageerror", (e) => errors.push(e.message));
+    const removed = [];
+    await page.route("**/api/channels?*", async (route) => {
+      const res = await route.fetch();
+      const data = await res.json();
+      if (data.posts[0]) data.posts[0].replies = [
+        { id: 71, uin: "901", text: "這題我會，但導播室不能搶答。", ts: Date.now() },
+        { id: 72, uin: "592", text: "<b>憨囝仔</b>，會就會，毋通假會。", ts: Date.now() }
+      ];
+      await route.fulfill({ response: res, json: data });
+    });
+    await page.route("**/api/admin/channel-delete", async (route) => {
+      const body = route.request().postDataJSON();
+      removed.push(body);
+      if (body.kind === "post") return route.continue();
+      await route.fulfill({ json: { ok: true } });
+    });
+    await page.goto(`${BASE}/#get`);
+    await page.locator("#btn-toggle-invite-field").click();
+    await page.locator("#reg-invite").fill(code);
+    await page.locator("#btn-submit-register").click();
+    await page.locator("#drawer-title", { hasText: "領到了" }).waitFor({ timeout: 30000 });
+    await page.locator("#btn-drawer-close").click();
+    await page.locator('.drawer-confirm [data-role="leave"]').click();
+    await page.locator("#drawer-panel[aria-hidden='true']").waitFor({ state: "attached" });
+    await page.locator('[data-nav="plaza"]').click();
+    await page.locator(".channel-replies li").nth(1).waitFor();
+    assert.match(await page.locator(".channel-replies li").nth(1).innerText(), /<b>憨囝仔<\/b>/, "留言不能變成 HTML");
+    await page.locator(".channel-replies").first().scrollIntoViewIfNeeded();
+    await shot(page, "c-admin");
+    const twice = async (scope, label) => {
+      await scope.getByRole("button", { name: label, exact: true }).first().click();
+      await scope.getByRole("button", { name: `再按一次${label}`, exact: true }).click();
+    };
+    await twice(page.locator(".channel-replies"), "刪這則");
+    await page.waitForFunction(() => document.querySelectorAll(".channel-replies li").length === 1);
+    await twice(page.locator(".channel-replies"), "刪整串");
+    await page.waitForFunction(() => !document.querySelector(".channel-replies"));
+    const before = (await (await fetch(`${BASE}/api/channels?uin=768`)).json()).posts;
+    await twice(page.locator(".channel-post", { hasText: "問問題 AQ" }).first(), "刪除");
+    await page.waitForFunction(() => ![...document.querySelectorAll(".channel-post")].some((x) => x.innerText.includes("〈題號")));
+    assert.equal((await (await fetch(`${BASE}/api/channels?uin=768`)).json()).posts.length, before.length - 1, "真的從伺服器刪掉");
+    const { signPub } = await (await fetch(`${BASE}/api/lookup/404`)).json().then((d) => d.account);
+    const name = { reply: "channel-reply-delete", thread: "channel-thread-delete" };
+    for (const b of removed.slice(0, 2)) {
+      assert.ok(await verifyText(`${name[b.kind]}:404:${b.id}:${b.ts}`, b.sig, signPub));
+      const real = await del(b);
+      assert.equal(real.status, 404, "簽章伺服器認得，只是沒有這則");
+    }
+    pass("C-4. #404 手機：看留言、刪一則、刪整串、刪貼文");
+  };
   try {
     await Promise.all([visit({}, "c-pc"), visit({ viewport: { width: 375, height: 740 }, isMobile: true, hasTouch: true }, "c-phone")]);
+    await adminFlow();
     assert.deepEqual(errors, []);
     pass("C-3. 桌機與手機：看全部、只看一個頻道、從貼文接著聊");
     console.log("\n✅ 角色頻道全部通過\n");

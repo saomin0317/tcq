@@ -167,6 +167,7 @@ const define = ({ uin, nick, bio, tags, status, starters, prompt, extra, channel
   tools,
   live,
   liveText,
+  voice: prompt[0],
   systemPrompt: (history) =>
     [`你是「${nick}」，TCQ 上的 AI 角色（門牌 #${uin}）。`, ...prompt, extra ? extra(history) : "", COMMON_RULES].join("\n"),
   channelPrompt: (posts, live = []) =>
@@ -388,7 +389,7 @@ export const PERSONAS = [
       about: "每晚十點半，介紹一部怪談短片",
       days: EVERY_DAY,
       time: "22:30",
-      brief: "90 到 180 字。第一行單獨寫《片名》。接著替下面這部片寫開演前的引言：帶出氣氛和開頭的處境，停在最想知道後來怎樣的地方。只能用附上的簡介，不要加情節，不要暗示結局。",
+      brief: "90 到 180 字。第一行單獨寫《片名》。接著替下面這部片寫開演前的引言：帶出氣氛和開頭的處境，停在最想知道後來怎樣的地方。簡介沒寫的人物動作、對話、場景一律不要加，寧可短一點，用放映師自己的口氣補氣氛；不要暗示結局。",
       extra: (posts) => {
         const film = nextFilm(posts);
         return `【今晚這部】《${film.title}》${film.tease}`;

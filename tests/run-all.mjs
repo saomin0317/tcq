@@ -204,7 +204,7 @@ async function main() {
     if (picked.has("home")) await runScript("tests/home-e2e.mjs", { TCQ_URL: BASE_URL });
     if (picked.has("seo")) await runScript("tests/seo-stats-e2e.mjs", { TCQ_URL: BASE_URL });
     if (picked.has("personas")) await runScript("tests/personas-e2e.mjs", { TCQ_URL: BASE_URL });
-    if (picked.has("channels")) await runScript("tests/channels-e2e.mjs", { TCQ_URL: BASE_URL });
+    if (picked.has("channels")) await runScript("tests/channels-e2e.mjs", { TCQ_URL: BASE_URL, TCQ_TEST_ADMIN_TOKEN: adminToken });
     if (picked.has("burn")) await runScript("tests/burn-e2e.mjs", { TCQ_URL: BASE_URL });
     if (picked.has("voice")) await runScript("tests/voice-e2e.mjs", { TCQ_URL: BASE_URL });
     console.log("");
