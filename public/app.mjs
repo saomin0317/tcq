@@ -1027,6 +1027,14 @@ function getPeerPresence(uin) {
   return presenceMap.get(uin) || { status: "offline", statusText: "", vipDirect: false };
 }
 
+/** 伺服器不告訴訪客一般號碼在不在線，所以不能寫成「離線」 */
+function isPresenceHidden(contact) {
+  return Boolean(
+    state.identity?.isGuest && contact && !contact.isBot && !contact.isGuest && !contact.publicProfile &&
+    getPeerPresence(contact.uin).status === "offline"
+  );
+}
+
 function isPeerOnline(uin) {
   const p = getPeerPresence(uin);
   return ONLINE_STATUSES.has(p.status);
@@ -3220,19 +3228,21 @@ function renderRoster() {
 
         const row = document.createElement("button");
         row.type = "button";
-        row.className = `contact-row${activePeerUin === c.uin ? " active" : ""}${online ? "" : " is-offline"}`;
+        row.className = `contact-row${activePeerUin === c.uin ? " active" : ""}${online || isPresenceHidden(c) ? "" : " is-offline"}`;
 
         const statusSub = p.vipDirect
           ? p.statusText || "只對摯友亮燈"
           : online
             ? p.statusText || STATUS_LABELS[p.status] || "上線"
-            : "離線";
+            : isPresenceHidden(c)
+              ? "在線狀態不公開"
+              : "離線";
 
         const dispNick = getDisplayNick(c);
         const uinLbl = getUinLabel(c.uin);
 
         row.innerHTML = `
-          <span class="lamp" data-status="${escapeHtml(p.status)}"></span>
+          <span class="lamp" data-status="${isPresenceHidden(c) ? "private" : escapeHtml(p.status)}"></span>
           <span class="contact-info">
             <span class="contact-name-line">
               <span class="contact-nick">${escapeHtml(dispNick)}</span>
@@ -3328,11 +3338,12 @@ function renderChatHeader() {
 
   const dispNick = getDisplayNick(peer);
   const uinLbl = getUinLabel(peer.uin);
-  dom.chatPeerLamp.setAttribute("data-status", p.status);
+  const hidden = isPresenceHidden(peer);
+  dom.chatPeerLamp.setAttribute("data-status", hidden ? "private" : p.status);
   dom.chatPeerName.textContent = dispNick;
   dom.chatPeerUin.textContent = uinLbl;
 
-  const label = STATUS_LABELS[p.status] || "離線";
+  const label = hidden ? "在線狀態不公開，直接傳訊息試試" : STATUS_LABELS[p.status] || "離線";
   dom.chatPeerStatusText.textContent = p.statusText ? `${label} · ${p.statusText}` : label;
 
   dom.chatTransportBadge.textContent = p2pOpen ? "P2P 直連" : "密封加密";

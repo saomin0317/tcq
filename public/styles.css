@@ -689,6 +689,11 @@ a:hover {
   box-shadow: 0 0 0 2px rgba(163, 113, 247, 0.28);
 }
 
+.lamp[data-status="private"] {
+  background-color: transparent;
+  border: 2px solid var(--lamp-offline);
+}
+
 .lamp[data-status="invisible"] {
   background-color: transparent;
   border: 2px solid var(--lamp-vip);

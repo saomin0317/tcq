@@ -52,6 +52,13 @@ async function main() {
     await phone.locator(".d-news").waitFor();
     await shot(phone, "h2-home-phone");
     await phone.goto(`${BASE}/${uin}`);
+    const statusLine = phone.locator("#chat-peer-status-text");
+    assert.equal(await statusLine.textContent(), "在線狀態不公開，直接傳訊息試試", "訪客不能看到「離線」");
+    assert.equal(await phone.locator("#chat-peer-lamp").getAttribute("data-status"), "private");
+    await shot(phone, "h2b-guest-chat");
+    await phone.locator("#btn-mobile-back").click();
+    await phone.locator(".contact-row .contact-sub", { hasText: "在線狀態不公開" }).waitFor();
+    await phone.locator(".contact-row").first().click();
     await phone.locator("#composer-input").fill("第一句");
     await phone.locator("#btn-send-note").click();
     await pc.locator(".contact-row").first().click();
