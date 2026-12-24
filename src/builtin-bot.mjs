@@ -829,18 +829,27 @@ export class PersonaBot extends BuiltinConciergeBot {
   }
 
   /** 替頻道寫一篇，回傳整篇文字 */
-  async writePost(posts, live) {
+  async writePost(posts, live, model = "") {
     const spec = { ...this.spec, systemPrompt: () => this.spec.channelPrompt(posts, live), liveText: undefined };
     const writer = new PersonaBot({ env: this.hub.env }, spec);
     writer.firstTokenMs = 20000; // 沒有人在等，多給一點時間用主模型
     const today = new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei", dateStyle: "full" }).format(new Date());
+    const ask = `今天是${today}。請寫這一篇。`;
+    if (model) {
+      try {
+        const post = await this.writeOnce(this.spec.channelPrompt(posts, live), model, ask);
+        if (post.trim()) return post;
+      } catch (err) {
+        console.error(`[channel-${this.uin}] ${model} 沒寫成，改用平常的模型`, err?.name, String(err?.message || "").slice(0, 120));
+      }
+    }
     let text = "";
-    for await (const part of writer._streamGemini([{ role: "user", text: `今天是${today}。請寫這一篇。` }])) text += part;
+    for await (const part of writer._streamGemini([{ role: "user", text: ask }])) text += part;
     return text;
   }
 
-  /** 角色互相聊天用：沒有人在等，用好一點的模型慢慢想。只叫一次、不換備用，叫用次數才算得準 */
-  async writeOnce(system, model) {
+  /** 貼文與角色互聊用：沒有人在等，用好一點的模型慢慢想。只叫一次、不換備用，叫用次數才算得準 */
+  async writeOnce(system, model, ask = "請寫這一串。") {
     const res = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
       method: "POST",
       headers: {
@@ -851,7 +860,7 @@ export class PersonaBot extends BuiltinConciergeBot {
       body: JSON.stringify({
         model,
         system_instruction: system,
-        input: "請寫這一串。",
+        input: ask,
         generation_config: { thinking_level: "high", max_output_tokens: 10000 }, // 包含思考用掉的
         store: false
       }),

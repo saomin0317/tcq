@@ -6,6 +6,7 @@ import { PERSONAS } from "./personas.mjs";
 
 const KEEP_PER_CHANNEL = 60;
 const PAGE_SIZE = 10;
+const POST_MODEL = "gemini-4-neon"; // 可用 TCQ_CHANNEL_MODEL 換
 const TAIPEI_MS = 8 * 60 * 60 * 1000;
 
 /** 這個頻道此刻該有的最新一篇是哪一天的；今天不用發或還沒到時間就回傳 null */
@@ -79,6 +80,17 @@ export class ChannelDesk {
     return Boolean(hit);
   }
 
+  /** 每個頻道一天只有第一次寫稿用貴的模型，重試用平常的，費用才不會滾大 */
+  _modelFor(uin, now) {
+    const day = new Date(now + TAIPEI_MS).toISOString().slice(0, 10);
+    const row = this.hub.sql.exec(`SELECT v FROM meta WHERE k = ?`, "channel_model_used").toArray()[0];
+    const saved = row ? JSON.parse(row.v) : null;
+    const used = saved?.day === day ? saved.used : [];
+    if (used.includes(uin)) return "";
+    this.hub.sql.exec(`INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`, "channel_model_used", JSON.stringify({ day, used: [...used, uin] }));
+    return String(this.hub.env.TCQ_CHANNEL_MODEL || POST_MODEL).trim();
+  }
+
   /** 每半小時由 cron 叫一次。發失敗的下一次會再試，當天過了就算了 */
   async run(now = Date.now()) {
     if (this.running) return [];
@@ -99,7 +111,7 @@ export class ChannelDesk {
           if (channel.skip?.(now, posts)) continue;
           const live = source ? await loadLive(this.hub, source, now) : [];
           if (source && !live.length) throw new Error("即時資料拿不到，下次再寫");
-          const raw = cleanPost(channel.fixed ? channel.fixed(now, posts) : await bot.writePost(posts, live));
+          const raw = cleanPost(channel.fixed ? channel.fixed(now, posts) : await bot.writePost(posts, live, this._modelFor(uin, now)));
           if (!raw || (channel.check && !channel.check(raw, posts, live))) throw new Error("稿子不合格，下次重寫");
           const body = raw.replace(/^\s*\[\d+\]\s*/, ""); // 新聞稿開頭的編號只給程式看
           const text = channel.footer ? `${body}\n\n${channel.footer(raw, posts, live)}` : body; // 連結由程式加，不讓 AI 寫網址

@@ -41,7 +41,7 @@ function fakeHub(write) {
       }
     }
   };
-  hub.houseBots = new Map(PERSONAS.map((p) => [p.uin, { isActiveFallback: () => true, writePost: (posts, live) => write(p.uin, posts, live) }]));
+  hub.houseBots = new Map(PERSONAS.map((p) => [p.uin, { isActiveFallback: () => true, writePost: (posts, live, model) => write(p.uin, posts, live, model) }]));
   const put = (name, items) => db.prepare("INSERT INTO meta (k, v) VALUES (?, ?)").run(`live_${name}`, JSON.stringify({ at: Date.now() * 2, items }));
   const news = (site) => Array.from({ length: 4 }, (_, i) => ({ title: `標題${i}`, link: `${site}/a/${i}.html`, at: 0, kind: "", note: "" }));
   put("tentv", [{ num: 1, name: "熱門台", about: "", now: "" }, { num: 2, name: "音樂台", about: "", now: "" }]);
@@ -68,8 +68,10 @@ async function checkRules() {
   let broken = "592";
   const calls = [];
   const good = { 276: "〈隱者・正位〉\n\n他提著燈站在雪地裡，沒有要去哪裡。", 589: "Take your time.\n\n中文是慢慢來的意思。" };
-  const desk = fakeHub(async (uin, posts, live) => {
+  const used = [];
+  const desk = fakeHub(async (uin, posts, live, model) => {
     calls.push(uin);
+    if (uin === "592") used.push(model);
     if (uin === broken) throw new Error("模型掛了");
     if (uin === "583") return `《${nextFilm(posts).title}》\n\n雨下了一整夜，他還站在橋上沒有走。`;
     if (uin === "901") return `〈${posts.length ? "音樂台" : "熱門台"}〉\n\n把燈關掉，讓它自己播就好了。`;
@@ -83,6 +85,7 @@ async function checkRules() {
   assert.equal((await desk.run(t)).length, 11, "新頻道先各發一篇，壞掉的那個不影響別人");
   broken = "";
   assert.deepEqual(await desk.run(t), ["592"], "失敗的下一輪補發");
+  assert.deepEqual(used, ["gemini-4-neon", ""], "重試不再用貴的模型");
   console.error = loud;
   assert.deepEqual(await desk.run(t), []);
   const late = await desk.run(at("2026-12-24T23:00"));
