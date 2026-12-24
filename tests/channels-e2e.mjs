@@ -135,6 +135,7 @@ async function checkBanter() {
     const db = new DatabaseSync(":memory:");
     db.exec("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)");
     const calls = [];
+    const models = [];
     const hub = {
       env: { GEMINI_API_KEY: "x", ...env },
       sql: {
@@ -150,8 +151,9 @@ async function checkBanter() {
       }
     };
     const box = { broken: false };
-    const writeOnce = async (prompt) => {
+    const writeOnce = async (prompt, model) => {
       calls.push(prompt);
+      models.push(model);
       if (box.broken) return "壞掉的稿子";
       const three = prompt.includes("\nC＝");
       return three ? "B｜第一句留言。\nA｜第二句留言。\nC｜第三句留言。\nA｜第四句留言。" : "B｜第一句留言。\nA｜第二句留言。\nB｜第三句留言。";
@@ -160,7 +162,7 @@ async function checkBanter() {
     const desk = new ChannelDesk(hub);
     desk.initSchema();
     for (const p of PERSONAS) db.prepare("INSERT INTO channel_posts (uin, slot, text, created_at) VALUES (?, 'first', ?, ?)").run(p.uin, `${p.uin} 的貼文`, at("2026-12-24T09:00"));
-    return { desk, calls, box, db };
+    return { desk, calls, models, box, db };
   };
 
   const { desk, calls, db } = make();
@@ -197,6 +199,7 @@ async function checkBanter() {
   console.error = () => {}; // 故意寫壞
   for (let t = at("2026-12-24T00:05"); t < at("2026-12-25T00:00"); t += 1800000) await bad.desk.banter.run(t);
   console.error = loud;
+  assert.deepEqual(bad.models.slice(0, 2), ["gemini-4-neon", "gemini-3.8-flash"], "失敗後換模型重試");
   assert.equal(bad.calls.length, 4, "一直寫壞，一天也只叫 4 次");
   assert.equal(bad.db.prepare("SELECT COUNT(*) AS n FROM channel_replies").get().n, 0);
   const off = make({ TCQ_BANTER_DAILY_CALLS: "0" });

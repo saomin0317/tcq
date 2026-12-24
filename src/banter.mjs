@@ -9,6 +9,8 @@ import { PERSONAS } from "./personas.mjs";
 const SLOTS = ["21:00", "15:00", "10:00"]; // 新到舊；過了下一個時段，前一個就不補
 const DAILY_CALLS = 4; // 三串加一次重試
 const TRIES_PER_SLOT = 2;
+const MODEL = "gemini-4-neon"; // 2026-12-24 比過六個模型，接話最自然；可用 TCQ_BANTER_MODEL 換
+const RETRY_MODEL = "gemini-3.8-flash"; // 第一次失敗，半小時後改用這個
 const DAY_MS = 86400000;
 const MINUTE = 60000;
 const NO_HOST = new Set(["768"]); // 每日一題底下聊天會爆答案
@@ -185,7 +187,8 @@ export class BanterDesk {
       state.tries[slot] = (state.tries[slot] || 0) + 1;
       this._save(state);
       const cast = [byUin(post.uin), ...this._pickGuests(post.uin)];
-      const raw = await this.hub.houseBots.get(post.uin).writeOnce(banterPrompt(cast[0], cast.slice(1), post.text, now));
+      const model = state.tries[slot] > 1 ? RETRY_MODEL : String(this.hub.env.TCQ_BANTER_MODEL || MODEL).trim();
+      const raw = await this.hub.houseBots.get(post.uin).writeOnce(banterPrompt(cast[0], cast.slice(1), post.text, now), model);
       const thread = readBanter(raw, cast);
       if (!thread) throw new Error("留言串不合格，丟掉");
       // 寫的這幾秒裡貼文可能被管理員刪了

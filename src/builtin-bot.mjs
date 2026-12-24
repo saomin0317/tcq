@@ -839,13 +839,32 @@ export class PersonaBot extends BuiltinConciergeBot {
     return text;
   }
 
-  /** 只叫一次主模型、不換備用，讓叫用次數算得準（角色互相聊天用） */
-  async writeOnce(system) {
-    const writer = new PersonaBot({ env: this.hub.env }, { ...this.spec, systemPrompt: () => system, liveText: undefined });
-    writer.firstTokenMs = 20000;
-    let text = "";
-    for await (const part of writer._streamModel([{ role: "user", text: "請寫這一串。" }])) text += part;
-    return text;
+  /** 角色互相聊天用：沒有人在等，用好一點的模型慢慢想。只叫一次、不換備用，叫用次數才算得準 */
+  async writeOnce(system, model) {
+    const res = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-goog-api-key": String(this.hub.env.GEMINI_API_KEY || "").trim(),
+        "Api-Revision": "2026-05-20"
+      },
+      body: JSON.stringify({
+        model,
+        system_instruction: system,
+        input: "請寫這一串。",
+        generation_config: { thinking_level: "high", max_output_tokens: 10000 }, // 包含思考用掉的
+        store: false
+      }),
+      signal: AbortSignal.timeout(90000)
+    });
+    if (!res.ok) throw new Error(`Gemini Interactions HTTP ${res.status}`);
+    const data = await res.json();
+    return (data.steps || [])
+      .filter((s) => s.type === "model_output")
+      .flatMap((s) => s.content || [])
+      .filter((c) => c.type === "text")
+      .map((c) => c.text)
+      .join("");
   }
 
   /** 聊天要快又要有文筆：2026-12-24 實測約 2 秒開口 */
