@@ -2841,6 +2841,12 @@ body:not(.home-peek) .d-top .d-back-chat,
   margin-top: 4px;
 }
 
+.own-link {
+  color: var(--accent);
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+
 .persona-starters {
   justify-content: center;
   margin: 12px 0;

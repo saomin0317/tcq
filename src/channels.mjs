@@ -38,6 +38,12 @@ export class ChannelDesk {
         UNIQUE (uin, slot)
       );
     `);
+    // 2026-12-24：#683、#176、#276 換了身分，清掉前一個角色發的文（只做一次）
+    const done = this.hub.sql.exec(`SELECT 1 FROM meta WHERE k = 'channel_rename_20261224'`).toArray()[0];
+    if (!done) {
+      this.hub.sql.exec(`DELETE FROM channel_posts WHERE uin IN ('683', '176', '276')`);
+      this.hub.sql.exec(`INSERT INTO meta (k, v) VALUES ('channel_rename_20261224', '1')`);
+    }
   }
 
   /** 由舊到新 */
@@ -83,8 +89,9 @@ export class ChannelDesk {
           const bot = this.hub.houseBots.get(uin);
           if (!bot?.isActiveFallback()) continue;
           if (!channel.fixed && !String(this.hub.env.GEMINI_API_KEY || "").trim()) continue;
-          const text = cleanPost(channel.fixed ? channel.fixed(now) : await bot.writePost(posts));
-          if (!text || (channel.check && !channel.check(text, posts))) throw new Error("稿子不合格，下次重寫");
+          const body = cleanPost(channel.fixed ? channel.fixed(now) : await bot.writePost(posts));
+          if (!body || (channel.check && !channel.check(body, posts))) throw new Error("稿子不合格，下次重寫");
+          const text = channel.footer ? `${body}\n\n${channel.footer(body, posts)}` : body; // 連結由程式加，不讓 AI 寫網址
           if (posts.at(-1)?.text === text) continue; // 同一題海龜湯不重貼
           this.hub.sql.exec(`INSERT INTO channel_posts (uin, slot, text, created_at) VALUES (?, ?, ?, ?)`, uin, slot, text, Date.now());
           this.hub.sql.exec(

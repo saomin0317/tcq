@@ -3,8 +3,10 @@
 import { readFile, writeFile } from "node:fs/promises";
 
 const cards = JSON.parse(await readFile(process.argv[2], "utf8"));
-const rows = Object.entries(cards).map(([name, c]) => ({ name, core: c.core, up: c.upright, rv: c.reversed }));
-if (rows.length !== 78 || rows.some((r) => !r.core || !r.up || !r.rv)) throw new Error(`牌義檔不完整（${rows.length} 張）`);
+const index = await (await fetch("https://tarot-ai.saomin.tw/cards/")).text();
+const slugs = new Map([...index.matchAll(/<h3 class="card-name"><a href="\/cards\/([a-z0-9-]+)\/">([^<]+)<\/a>/g)].map((m) => [m[2], m[1]]));
+const rows = Object.entries(cards).map(([name, c]) => ({ name, slug: slugs.get(name), core: c.core, up: c.upright, rv: c.reversed }));
+if (rows.length !== 78 || rows.some((r) => !r.slug || !r.core || !r.up || !r.rv)) throw new Error(`牌義檔不完整（${rows.length} 張）`);
 await writeFile(
   "src/relative-tarot.mjs",
   `/**

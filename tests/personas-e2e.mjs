@@ -6,7 +6,7 @@
 
 /* global document, innerWidth */
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { chromium } from "playwright-core";
 import { PersonaBot, readClientContext } from "../src/builtin-bot.mjs";
 import { PERSONAS, SOUPS, chooseSoup, currentSoup, drawTarot, drawnCards } from "../src/personas.mjs";
@@ -36,7 +36,7 @@ function checkSpecs() {
     { role: "assistant", text: "〈不存在・正位〉" }
   ]);
   assert.deepEqual(old.map((d) => [d.card.name, d.up]), [["隱者", false], ["寶劍王牌", true]]);
-  const again = byNick("塔羅師小夜").systemPrompt([{ role: "assistant", text: "〈隱者・逆位〉" }, { role: "user", text: "再說清楚" }]);
+  const again = byNick("相對塔羅").systemPrompt([{ role: "assistant", text: "〈隱者・逆位〉" }, { role: "user", text: "再說清楚" }]);
   assert.ok(again.includes(RELATIVE_TAROT.find((c) => c.name === "隱者").rv), "追問要帶回同一張牌的牌義");
 
   const said = (i) => ({ role: "assistant", text: `〈${SOUPS[i].title}〉` });
@@ -81,6 +81,65 @@ async function checkBudget() {
   pass("P-2. 十個角色共用每日額度，用完會說明，不影響 #100");
 }
 
+/** 找店：指令不外露、店名只來自 94eat、查不到與用完都講得清楚 */
+async function checkEat() {
+  const meta = new Map();
+  const sql = { exec: (q, ...a) => (q.startsWith("SELECT") ? { toArray: () => (meta.has(a[0]) ? [{ v: meta.get(a[0]) }] : []) } : void meta.set(a[0], a[1])) };
+  const eat = new PersonaBot({ sql, env: { TCQ_EAT_DAILY_LOOKUPS: "3" }, privacySalt: "s" }, byNick("94Eat"));
+  const say = async (...parts) => {
+    let out = "";
+    for await (const t of eat._withTools((async function* () { yield* parts; })(), "secret-key")) out += t;
+    return out;
+  };
+  const real = globalThis.fetch;
+  const asked = [];
+  let answer = { ok: true, cards: [{ name: "好麵/關鍵字/關鍵字", cuisine: "麵食", reasons: ["走路 3 分鐘", "最近沒吃過麵食"], go: "/go/abc" }] };
+  globalThis.fetch = async (url, init) => {
+    asked.push([url, JSON.parse(init.body)]);
+    return { json: async () => answer };
+  };
+  try {
+    assert.equal(await say("吃麵吧[", "笑]，你在哪？"), "吃麵吧[笑]，你在哪？");
+    const found = await say("[", "[找店:花博", "公園|cheap]]");
+    assert.match(found, /^花博公園附近，只找到這一家：\n\n1\. 好麵（麵食）\n走路 3 分鐘\nhttps:\/\/94eat\.com\/go\/abc/);
+    assert.equal(asked[0][1].price, "cheap");
+    assert.ok(!JSON.stringify(asked).includes("secret-key"), "不能把 TCQ 身分交給 94eat");
+    answer = { ok: false, message: "這個地名我查不到" };
+    assert.match(await say("[[找店:火星]]"), /這個地名我查不到[\s\S]*94eat\.com\/app/);
+    globalThis.fetch = async () => { throw new Error("斷線"); };
+    const loud = console.error;
+    console.error = () => {}; // 故意斷線
+    assert.match(await say("[[找店:台北車站]]"), /現在查不到/);
+    console.error = loud;
+    assert.match(await say("[[找店:台北車站]]"), /明天再來/);
+    assert.ok(!(await say("[[亂寫")).includes("[["));
+  } finally {
+    globalThis.fetch = real;
+  }
+  pass("P-2b. 94Eat 找店：指令不外露、查不到、斷線、每日上限");
+}
+
+/** 只有自家網站可以點 */
+async function checkLinks(browser) {
+  const src = readFileSync(new URL("../public/app.mjs", import.meta.url), "utf8");
+  const code = src.match(/const OWN_LINK_HOSTS[\s\S]*?\]\);/)[0] + src.match(/function linkOwnSites[\s\S]*?\n}/)[0];
+  const page = await browser.newPage();
+  const run = (text) =>
+    page.evaluate(([c, t]) => {
+      const el = document.createElement("p");
+      el.textContent = t;
+      new Function("el", `${c}; linkOwnSites(el);`)(el);
+      return { text: el.textContent, links: [...el.querySelectorAll("a")].map((a) => a.href) };
+    }, [code, text]);
+  const ok = await run("路線 https://minus.tw/routes/#easy1 ，牌義（https://tarot-ai.saomin.tw/cards/）。LINE https://line.me/R/ti/p/@141bhpwa");
+  assert.deepEqual(ok.links, ["https://minus.tw/routes/#easy1", "https://tarot-ai.saomin.tw/cards/", "https://line.me/R/ti/p/@141bhpwa"]);
+  assert.ok(ok.text.startsWith("路線 minus.tw/routes/#easy1 ，牌義（"));
+  const bad = "https://evil.com/ https://minus.tw.evil.com/ https://minus.tw@evil.com/ http://minus.tw/ https://www.youtube.com/watch?v=1 <img src=x>";
+  assert.deepEqual(await run(bad), { text: bad, links: [] });
+  await page.close();
+  pass("P-2c. 角色文字裡只有自家網站能點，其他網址維持純文字");
+}
+
 async function shot(page, name) {
   assert.ok((await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)) <= 0, `${name} 橫向溢出`);
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}.png` });
@@ -109,6 +168,7 @@ async function reply(page, n) {
 async function main() {
   checkSpecs();
   await checkBudget();
+  await checkEat();
   assert.ok(BASE, "需要 TCQ_URL");
 
   const plaza = await (await fetch(`${BASE}/api/plaza`)).json();
@@ -123,6 +183,7 @@ async function main() {
 
   const executablePath = [process.env.CHROME_PATH, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"].find((p) => p && existsSync(p));
   const browser = await chromium.launch(executablePath ? { executablePath, headless: true } : { channel: "chrome", headless: true });
+  await checkLinks(browser);
   const device = async (opts = {}) => {
     const page = await (await browser.newContext(opts)).newPage();
     page.setDefaultTimeout(15000);
@@ -186,8 +247,23 @@ async function main() {
     pass("P-5. 領號的人從開拓廣場加入角色，重新整理後對話還在");
   };
 
+  const linkFlow = async () => {
+    if (!REAL) return;
+    const phone = await device({ viewport: { width: 375, height: 740 }, isMobile: true, hasTouch: true });
+    for (const [nick, ask, href] of [["94Eat", "我在台北車站，吃什麼", /^https:\/\/94eat\.com\/go\//], ["Minus eBike", "想騎到淡水", /^https:\/\/minus\.tw\/routes\/#hard1$/]]) {
+      await phone.goto(`${BASE}/${byNick(nick).uin}`);
+      await phone.locator(".persona-starters .action-chip").first().waitFor();
+      await phone.locator("#composer-input").fill(ask);
+      await phone.locator("#btn-send-note").click();
+      await reply(phone, 1);
+      assert.match(await phone.locator("#chat-timeline a.own-link").first().getAttribute("href"), href);
+      await shot(phone, `p7-${byNick(nick).uin}`);
+    }
+    pass("P-6. 真 AI：找店與路線的連結可以點");
+  };
+
   try {
-    await Promise.all([guestFlow(), citizenFlow()]);
+    await Promise.all([guestFlow(), citizenFlow(), linkFlow()]);
     assert.deepEqual(errors, []);
     console.log("\n✅ AI 角色全部通過\n");
   } finally {

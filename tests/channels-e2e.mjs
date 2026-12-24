@@ -9,8 +9,9 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { chromium } from "playwright-core";
+import { MINUS_ROUTES } from "../src/minus-routes.mjs";
 import { ChannelDesk, cleanPost, dueSlot } from "../src/channels.mjs";
-import { PERSONAS, currentSoup, nextEpisode } from "../src/personas.mjs";
+import { PERSONAS, currentSoup, nextEpisode, nextRoute } from "../src/personas.mjs";
 
 const BASE = process.env.TCQ_URL;
 const SHOTS = process.env.TCQ_SHOT_DIR || "";
@@ -21,6 +22,7 @@ const at = (s) => Date.parse(`${s}:00+08:00`);
 
 function fakeHub(write) {
   const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)");
   const hub = {
     env: { GEMINI_API_KEY: "x" },
     sql: {
@@ -61,6 +63,7 @@ async function checkRules() {
     calls.push(uin);
     if (uin === broken) throw new Error("模型掛了");
     if (uin === "583") return `《測試》第${nextEpisode(posts)}回\n\n雨下了一整夜，他還站在橋上沒有走。`;
+    if (uin === "683") return `〈${nextRoute(posts).name}〉\n\n沿著河邊慢慢騎，累了就停下來看水。`;
     return `${good[uin] || `這是 ${uin} 的測試貼文，內容夠長可以發出去。`}\n${calls.length}`;
   });
   const loud = console.error;
@@ -72,6 +75,12 @@ async function checkRules() {
   console.error = loud;
   assert.deepEqual(await desk.run(t), []);
   assert.deepEqual((await desk.run(at("2026-12-24T23:00"))).sort(), ["276", "583", "592", "901"].filter((u) => PERSONAS.find((p) => p.uin === u).channel.days.includes(4)).sort());
+  assert.ok(desk.recent("276", 1)[0].text.endsWith("https://tarot-ai.saomin.tw/cards/the-hermit/"), "連結由程式接在文末");
+  assert.ok(desk.recent("683", 1)[0].text.includes("https://minus.tw/routes/#easy1"));
+  assert.equal(nextRoute(desk.recent("683", 1)), MINUS_ROUTES[1], "路線一條接一條");
+  assert.equal(nextRoute([{ text: `〈${MINUS_ROUTES.at(-1).name}〉` }]), MINUS_ROUTES[0]);
+  desk.initSchema();
+  assert.equal(desk.recent("683", 1).length, 1, "換角色的清理只做一次");
   assert.match(desk.recent("583", 1)[0].text, /第2回/);
   assert.equal(desk.list({ uin: "768" }).posts.length, 1, "同一題海龜湯不重貼");
   const page = desk.list();

@@ -1432,7 +1432,7 @@ function openPrivacyPolicyDrawer() {
     sec3.className = "drawer-section";
     sec3.innerHTML = `
       <h4>3. 官方 #100 客服、自架 AI 節點與熟人 P2P 注意事項</h4>
-      <p class="field-hint">• <strong>官方 #100（TCQ 客服）例外揭露</strong>：#100 由官方直接託管於同台 Cloudflare Worker 雲端伺服器（私鑰存於官方資料庫）並串接 Google Gemini 模型（已設定 store:false 關閉對話存檔且付費層不拿來訓練模型；Google 仍會依防濫用政策短期暫存請求），因此傳給 #100 的提問官方客服引擎與模型商可讀取。開拓廣場上的官方 AI 角色（巷口阿嬤、說書人等）也是同樣做法。</p>
+      <p class="field-hint">• <strong>官方 #100（TCQ 客服）例外揭露</strong>：#100 由官方直接託管於同台 Cloudflare Worker 雲端伺服器（私鑰存於官方資料庫）並串接 Google Gemini 模型（已設定 store:false 關閉對話存檔且付費層不拿來訓練模型；Google 仍會依防濫用政策短期暫存請求），因此傳給 #100 的提問官方客服引擎與模型商可讀取。開拓廣場上的官方 AI 角色（巷口阿嬤、說書人等）也是同樣做法。請 #176（94Eat）找店時，你說的地名會傳給 94eat.com 與 Google 地圖查詢，不附你的號碼。</p>
       <p class="field-hint">• <strong>外部自架 AI Bot / 工作區節點</strong>：私鑰僅在架設者自家電腦上，TCQ 官方平台看不到內容，但架設該節點的主人（及其選用的模型服務商）可讀取解封後的訊息。</p>
       <p class="field-hint">• <strong>熟人 WebRTC P2P 直傳</strong>：僅在雙方互加於熟人分層（摯友或工作）且非隱身時啟動點對點直傳；對陌生人與臨時訪客一律走伺服器加密中繼，保護你的真實公網 IP 不外洩。</p>
     `;
@@ -3037,7 +3037,8 @@ async function upsertContactFromAccount(account, preferredTier = null) {
   removedInThisTab.delete(uin);
   state.contacts[uin] = {
     uin,
-    nick: sanitizeNick(existing?.nick || account.publicProfile?.nick || ""),
+    // 官方角色改名時跟著換
+    nick: sanitizeNick((account.publicProfile?.house && account.publicProfile.nick) || existing?.nick || account.publicProfile?.nick || ""),
     signPub: finalSignPub,
     encPub: finalEncPub,
     isBot: Boolean(account.isBot),
@@ -3647,6 +3648,38 @@ function renderChatTimeline() {
   timeline.scrollTop = timeline.scrollHeight;
 }
 
+/** 官方角色的文字裡，只有我們自己的網站變成可以點的連結；其他網址（可能是 AI 編的）維持純文字 */
+const OWN_LINK_HOSTS = new Set([
+  "tcq.tw", "tarot-ai.saomin.tw", "minus.tw", "shop.minus.tw", "94eat.com", "satsumacreative.tw",
+  "misu.tw", "grabquiz.com", "www.youtube.com", "line.me"
+]);
+
+function linkOwnSites(el) {
+  const text = el.textContent;
+  const parts = [];
+  let last = 0;
+  for (const m of text.matchAll(/https:\/\/[\w\-./~%@#?=&+]+/g)) {
+    const raw = m[0].replace(/[.?&]+$/, "");
+    let url;
+    try {
+      url = new URL(raw);
+    } catch {
+      continue;
+    }
+    if (!OWN_LINK_HOSTS.has(url.hostname) || url.username || url.port) continue;
+    if (url.hostname === "www.youtube.com" && url.pathname !== "/@ushidoki") continue;
+    const a = document.createElement("a");
+    a.href = url.href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.className = "own-link";
+    a.textContent = raw.replace(/^https:\/\//, "").replace(/\/$/, "");
+    parts.push(text.slice(last, m.index), a);
+    last = m.index + raw.length;
+  }
+  if (parts.length) el.replaceChildren(...parts, text.slice(last));
+}
+
 function buildPersonaStarters(peer) {
   const wrap = document.createElement("div");
   wrap.className = "action-chips persona-starters";
@@ -3807,6 +3840,7 @@ function buildMessageElement(msg, peerUin = activePeerUin) {
     // Standard "note" or AI streaming message
     const textSpan = document.createElement("span");
     textSpan.textContent = msg.text || "";
+    if (msg.dir === "in" && !msg.streaming && isHousePersona(state.contacts[peerUin])) linkOwnSites(textSpan);
     bubble.appendChild(textSpan);
 
     if (msg.streaming) {
@@ -7021,6 +7055,7 @@ function renderChannelFeed(bots) {
       <header><strong>${escapeHtml(nick)}</strong><span>${escapeHtml(channel.name)}</span><time>${escapeHtml(new Date(post.ts).toLocaleString("zh-TW", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }))}</time></header>
       <p>${escapeHtml(post.text)}</p>
       <footer><button type="button" class="btn btn-sm" data-act="talk">跟${escapeHtml(nick)}聊這則</button></footer>`;
+    linkOwnSites(card.querySelector("p"));
     card.querySelector('[data-act="talk"]').addEventListener("click", () => talkAboutPost(bot, post));
     if (state.identity?.id === "404") {
       const del = document.createElement("button");

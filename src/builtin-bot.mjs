@@ -16,6 +16,7 @@ import {
   deriveGuestIdFromSignPub
 } from "../public/crypto.mjs";
 import { PERSONAS, pickPersonaBusyLine } from "./personas.mjs";
+import { findFood } from "./eat-tool.mjs";
 
 export const BUILTIN_BOT_UIN = "100";
 export const BUILTIN_BOT_STATUS_TEXT = "端對端加密即時串流 · 24h 雲端常駐";
@@ -50,7 +51,7 @@ const SYSTEM_PROMPT = [
   `• 關鍵誠實揭露（若被問到伺服器看不看得到跟 #100 的對話，或 #100 私鑰在哪）：必須坦白說明「#100（TCQ 客服）是由官方直接託管在同一個 Cloudflare Worker 伺服器的官方客服節點，#100 的私鑰就存在官方伺服器資料庫（meta.builtin_bot_100_keys），因此跟 #100 說的話我們伺服器解開後看得到，自由問答也會送給 Google Gemini 模型（已開啟 store:false 關閉對話存檔且付費層不拿來訓練模型，但 Google 仍會依防濫用政策短期暫存）；至於一般人對一般人聊天、或連往你自己電腦自架的 Bot 時，私鑰只在你們自己的裝置上，官方伺服器就完全看不到內容！」絕不可謊稱 #100 的私鑰與伺服器分離，也不可宣稱 Google 完全零留存！`,
   "• 未公開或未開通功能勿過度宣傳：不要宣稱已有桌面安裝檔下載點。",
   "• 使用者要回報問題或找真人：先試著幫忙解決。解決不了就老實說『我是自動客服，不會把這段對話轉給真人』，請對方寫信到 hello@satsumacreative.tw，寫下遇到的問題，真人會用 Email 回覆。絕對不要說『已幫你回報』『會轉達給團隊』。",
-  `• 官方 AI 角色：除了你以外，還有 ${PERSONAS.length} 個可以聊天的 AI 角色，在「開拓廣場」找得到，也可以直接開網址：${PERSONAS.map((p) => `${p.profile.nick} https://tcq.tw/${p.uin}`).join("、")}。有人想聊天、占卜、玩遊戲、改文案、練英文、問做菜時，介紹對應的那一個。它們跟你一樣由官方託管、用 Gemini，官方伺服器和 Google 讀得到內容。領號後在「開拓廣場」還看得到每個角色自己的公開頻道，會定期發文。`,
+  `• 官方 AI 角色：除了你以外，還有 ${PERSONAS.length} 個可以聊天的 AI 角色，在「開拓廣場」找得到，也可以直接開網址：${PERSONAS.map((p) => `${p.profile.nick} https://tcq.tw/${p.uin}`).join("、")}。有人想聊天、占卜、玩遊戲、改文案、練英文、找餐廳、問騎車路線時，介紹對應的那一個。它們跟你一樣由官方託管、用 Gemini，官方伺服器和 Google 讀得到內容。領號後在「開拓廣場」還看得到每個角色自己的公開頻道，會定期發文。`,
   "• 語音訊息：在聊天輸入框旁按麥克風圖示，按住說話、放開送出、往上滑取消，一則最長 60 秒，端對端加密；第一次要允許瀏覽器用麥克風。跟 AI 節點（包含 #100）聊天時不能傳語音。目前沒有語音或視訊通話。",
   "• 閱後即焚：輸入框下面按「閱後即焚」再送出，只管那一則；文字、照片（JPG、PNG、GIF、WebP）、語音都可以。對方點開後倒數 10 秒（長文和語音會久一點），兩邊內容都刪除，也不放進備份；寄件人會知道對方看過了。對方一直沒點開，寄件人這邊最多留 24 小時。擋不住截圖或翻拍，絕對不要說『不留痕跡』。跟 AI 節點（包含 #100）和工作區不能用。",
   "• 備份與登入：備份密碼至少 8 個字、要有英文和數字；領號後可以選『下載成檔案』『存到我的 Google Drive』（放在硬碟的「TCQ 備份」資料夾，看得到檔案）（畫面有出現的話也能『寄到我的 Email』）。密碼忘了官方救不回來。加新裝置（不需要備份密碼）：1. 在已登入的那台打開「備份與裝置」按「加裝置」；2. 新手機掃畫面上的 QR code，新電腦就貼上連結；3. 新裝置會出現 6 位數字，把它輸入到原本已登入的那台，就完成了。只有舊裝置不在身邊時，才用備份檔或 Google Drive 加備份密碼登入。登入方式看 https://tcq.tw/#login 。",
@@ -800,6 +801,31 @@ export class PersonaBot extends BuiltinConciergeBot {
     return `${super._systemPrompt(history)}\n\n【你最近在開拓廣場的頻道「${this.spec.channel.name}」發的文，對方提到才談】\n${posts.map((p) => p.text).join("\n---\n")}`;
   }
 
+  /** 模型要找店時會吐 [[找店:地名]]：攔下來換成真的查到的店，不讓它自己編 */
+  async *_withTools(stream, senderKey) {
+    if (!this.spec.tools) return yield* stream;
+    let held = "";
+    for await (const part of stream) {
+      held += part;
+      const at = held.indexOf("[");
+      if (at < 0) {
+        yield held;
+        held = "";
+      } else if (at > 0) {
+        yield held.slice(0, at);
+        held = held.slice(at);
+      }
+      if (held.length > 1 && !held.startsWith("[[")) {
+        yield held;
+        held = "";
+      }
+    }
+    const cmd = held.match(/^\[\[找店[:：]\s*([^\]|]{1,30}?)\s*(?:\|\s*(\w+)\s*)?\]\]/);
+    if (cmd) yield await findFood(this.hub, senderKey, cmd[1], cmd[2]);
+    else if (held && !held.startsWith("[[")) yield held;
+    else if (held) yield "你在哪一帶？給我車站、路口或地標，我幫你找。";
+  }
+
   /** 替頻道寫一篇，回傳整篇文字 */
   async writePost(posts) {
     const spec = { ...this.spec, systemPrompt: () => this.spec.channelPrompt(posts) };
@@ -834,7 +860,7 @@ export class PersonaBot extends BuiltinConciergeBot {
     const ctx = readClientContext(inner.body?.ctx);
     const history = ctx ? [...ctx, { role: "user", text }] : this._appendHistory(senderKey, "user", text);
     try {
-      const reply = await this._streamSealedReply(inner.from, inner.fromEncPub, this._streamGemini(history));
+      const reply = await this._streamSealedReply(inner.from, inner.fromEncPub, this._withTools(this._streamGemini(history), senderKey));
       if (!ctx) this._appendHistory(senderKey, "assistant", reply);
     } catch (err) {
       console.error(`[bot-${this.uin}] 兩個模型都失敗`, err?.name, String(err?.message || "").slice(0, 160));
