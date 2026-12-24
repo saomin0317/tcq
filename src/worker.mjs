@@ -36,8 +36,8 @@ const enc = new TextEncoder();
 const VALID_STATUSES = new Set(["online", "away", "dnd", "chat", "invisible"]);
 const ADMIN_UIN = "404";
 const ADMIN_UINS = new Set([ADMIN_UIN]);
-// 官方保留門牌：#100 官方客服、#101 薩摩創意、#404 管理者、官方 AI 角色。只能憑綁定該號的保留邀請碼領取，且不參與閒置回收。
-const OFFICIAL_UINS = new Set(["100", "101", ADMIN_UIN, ...PERSONAS.map((p) => p.uin)]);
+// 官方保留門牌：#100 官方客服、#101 薩摩創意、#404 管理者、#520 官方預留、官方 AI 角色。只能憑綁定該號的保留邀請碼領取，且不參與閒置回收。
+const OFFICIAL_UINS = new Set(["100", "101", "520", ADMIN_UIN, ...PERSONAS.map((p) => p.uin)]);
 
 const RESERVED_MIN_UIN = 0;
 const RESERVED_MAX_UIN = 99;
@@ -1169,7 +1169,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.18.2",
+        version: "0.18.3",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,

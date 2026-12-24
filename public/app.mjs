@@ -6494,9 +6494,9 @@ function renderAddDeviceSuccess(sec, rotated) {
   showToast("新裝置已加入", { variant: "success" });
 }
 
-/** LINE、FB、IG 等 App 內建的瀏覽器：在裡面領號或登入，下次會找不到 */
+/** LINE、FB、IG、Threads 等 App 內建的瀏覽器（Threads 的識別字是 Barcelona）：在裡面領號或登入，下次會找不到 */
 function isInAppBrowser() {
-  return /\bLine\/|FBAN|FBAV|Instagram|MicroMessenger/i.test(navigator.userAgent);
+  return /\bLine\/|FBAN|FBAV|Instagram|Barcelona|MicroMessenger/i.test(navigator.userAgent);
 }
 
 /** iPhone／iPad 的 Safari 分頁（不是從主畫面圖示打開的） */

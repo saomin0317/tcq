@@ -108,6 +108,21 @@ async function main() {
     await pc.locator("#chat-timeline").getByText("第三句").waitFor();
     pass("H-3. 訪客看完首頁回來，對話還在、還能繼續聊");
 
+    const ios = (app) => `Mozilla/5.0 (iPhone; CPU iPhone OS 27_2_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) ${app}`;
+    for (const [name, app, shown] of [
+      ["Threads", "Mobile/24B156 Barcelona 458.0.0.33.128 (iPhone18,1; iOS 27_2_1; zh_TW)", true],
+      ["Instagram", "Mobile/24B156 Instagram 458.0.0.33.128 (iPhone18,1; iOS 27_2_1; zh_TW)", true],
+      ["Safari", "Version/27.2 Mobile/24B156 Safari/604.1", false]
+    ]) {
+      const p = await device({ ...small, userAgent: ios(app) });
+      await p.goto(`${BASE}/#get`);
+      await p.waitForFunction(() => /^領 #\d{3}$/.test(document.getElementById("btn-submit-register").textContent));
+      assert.equal(await p.locator("#inapp-notice").isVisible(), shown, `${name} 的「請改用瀏覽器」提示`);
+      if (name === "Threads") await shot(p, "h5-threads-inapp");
+      await p.context().close();
+    }
+    pass("H-6. Threads、IG 內建瀏覽器領號會提醒換瀏覽器，Safari 不會");
+
     const visitor = await device(small);
     await visitor.goto(BASE);
     await visitor.locator("#link-footer-contact").click();
