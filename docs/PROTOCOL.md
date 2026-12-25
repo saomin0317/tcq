@@ -83,6 +83,17 @@ All endpoints return JSON `{ ok: true, ... }` or `{ ok: false, error: "繁體中
 - Supported `kind`: `"note"`, `"knock"`, `"typing"`, `"stream-chunk"`, `"stream-done"`, `"invite-gift"`, `"presence-direct"`, `"webrtc-offer"`, `"webrtc-answer"`, `"webrtc-ice"`, `"file"`, `"contact-hello"`, `"contact-ack"`, `"burn"`, `"key-rotated"`, `"workspace-state"`, `"workspace-msg"`, `"workspace-cmd"`.
 - **View-once messages** travel as `kind: "note"` with `body: { text: <fallback notice>, burn: { text } | { file } }`; clients that do not know `burn` show only the notice. On opening, the recipient sends `kind: "burn"`, `body: { id }`; the sender deletes its own copy of that outgoing message. Both sides keep a content-free record of the id. Deletion is cooperative: it cannot stop screenshots or modified clients.
 
+### 5.1 Small Groups (up to 10 members, text only)
+
+There is no group object on the server. A group message is the same text sealed separately for every other member and relayed as ordinary one-to-one packets; group id, name and roster exist only inside those sealed packets.
+
+- **Roster authority**: only packets signed by the group owner change the roster. Entry: `roster[uin] = { st: "invited" | "joined" | "gone", iid, at, nick }`. `iid` is fresh for every invitation and must be echoed by `group-accept` / `group-leave`, so an old invitation cannot be replayed. Clients refuse rosters with more than 10 active members.
+- **Kinds**: `group-invite`, `group-state` (owner → member: `{ gid, name, nameAt, createdAt, closedAt, roster, passes }`), `group-accept` (`{ gid, iid, passes }`), `group-leave` (`{ gid, iid }`), `group-sync` (`{ gid, rev }`, asks the owner for the current roster), `group-pass` (`{ gid, passes }`), `group-rekey` (`{ gid }`, sent after a key rotation), `group-msg` (`{ gid, rev, text, sentAt }`). Always relayed, never over P2P. Clients that do not know these kinds ignore them.
+- **Invitations** are shown only when they come from a contact. Group members are pinned in a separate key store and never added to the contact list.
+- **`groupPass`**: a recipient signs `group-relay:${recipient}:${sender}:${exp}` (max 7 days) for each member. Presenting it on `relay` (`groupPass: { exp, sig }`, sealed size ≤ 32,000 chars) raises the offline allowance from 10 to 100 packets per hour for that pair, counted separately from one-to-one mail (500 packets / 4 MB per mailbox). The server therefore learns that a packet uses a group allowance, and can infer from timing which numbers talk together, but not the group id, name or content. Passes cannot be revoked before they expire; a removed member's packets are rejected by the recipient's client.
+- **Invisible mode**: automatic replies (roster updates, passes, accept handling) are held until the user is visible again; only explicit user actions are sent.
+- **Limits**: new members cannot read earlier messages; a removed member keeps what was already received; a member whose client has not yet received the new roster may still address a removed member.
+
 ---
 
 ## 6. Device Link & Own-Device Sync
@@ -94,7 +105,7 @@ All endpoints return JSON `{ ok: true, ... }` or `{ ok: false, error: "繁體中
 3. New device creates ephemeral key `J` and a random 6-digit code, derives `macKey`/`aesKey` by HKDF over ECDH(H, J) with both public keys bound in `info`, and sends `{ t: "hello", pub: J, tag: HMAC(macKey, "code:" + code) }`.
 4. The user types the code shown on the new device into the existing device (3 attempts). Only on a match does the existing device send the account, chunked as AES-256-GCM with `seq/total` as AAD. If its private keys are non-extractable it first performs a normal `/api/rotate-keys`.
 
-**Sync** packets are `kind: "self-sync"`, sealed to the account's own `encPub`, signed by its own `signPub` and relayed with `to === own uin`; the server delivers them only to that UIN's other devices. Ops: `msg`, `msgs`, `read`, `block`, `unblock`, `sync-req` (last 14 days, live devices only), `new-keys` (sent to live devices right before a link-triggered rotation). After any rotation, device sockets still authenticated with the old key are closed with `4010`.
+**Sync** packets are `kind: "self-sync"`, sealed to the account's own `encPub`, signed by its own `signPub` and relayed with `to === own uin`; the server delivers them only to that UIN's other devices. Ops: `msg`, `msgs`, `groups`, `read`, `block`, `unblock`, `sync-req` (last 14 days, live devices only), `new-keys` (sent to live devices right before a link-triggered rotation). After any rotation, device sockets still authenticated with the old key are closed with `4010`.
 
 ---
 

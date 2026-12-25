@@ -49,6 +49,15 @@ const MAX_MAILBOX_PER_UIN = 50;
 const MAX_MAILBOX_PER_SENDER_IN_BOX = 10;
 const MAX_OFFLINE_PER_SENDER_PER_HOUR = 10;
 const MAILBOX_TTL_MS = 24 * 60 * 60 * 1000;
+
+// 小群組：收件人簽給特定寄件人的通行證（groupPass），離線時可多寄一些純文字訊息。
+// 額度與一對一分開算，群組再熱鬧也不會擠掉一對一的離線信。伺服器不知道是哪個群組。
+const GROUP_TAG = "g:";
+const MAX_GROUP_PER_SENDER = 100; // 每小時與信箱內相同，隱身與真離線的回應才會一致
+const MAX_GROUP_MAILBOX_PER_UIN = 500;
+const MAX_GROUP_SEAL_CHARS = 32000;
+const MAX_GROUP_MAILBOX_CHARS = 4 * 1024 * 1024;
+const GROUP_PASS_MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000 + 10 * 60 * 1000;
 const INACTIVE_RECLAIM_MS = 90 * 24 * 60 * 60 * 1000; // 90 days idle reclaim threshold
 const INVITE_MATURITY_MS = 7 * 24 * 60 * 60 * 1000;   // 7 days maturity before claiming 3 invites
 const INVITE_ACTIVITY_SPAN_MS = 24 * 60 * 60 * 1000;  // Must have reconnected >=24h after creation
@@ -480,29 +489,43 @@ export class TcqHub extends DurableObject {
    * 寄給不公開在線的人之前先問：回傳拒絕原因，可以寄就回傳 null。
    * 真離線和隱身都只看這裡。不能只數信箱裡的信：隱身的人會馬上收走，一比就知道他在線。
    */
-  offlineMailRefusal(to, pairTag, now) {
+  offlineMailRefusal(to, pairTag, chars, now) {
     const cutoff = now - MAILBOX_TTL_MS;
-    const count = (query, ...args) => Number(this.sql.exec(query, ...args).toArray()[0]?.c || 0);
-    const fromSender = Math.max(
-      count(`SELECT COUNT(*) AS c FROM mailbox_slots WHERE to_uin = ? AND pair_tag = ? AND answered = 0 AND created_at >= ?`, to, pairTag, cutoff),
-      count(`SELECT COUNT(*) AS c FROM sealed_mailbox WHERE to_uin = ? AND pair_tag = ? AND is_copy = 0 AND created_at >= ?`, to, pairTag, cutoff)
+    const isGroup = pairTag.startsWith(GROUP_TAG);
+    const perSender = isGroup ? MAX_GROUP_PER_SENDER : MAX_MAILBOX_PER_SENDER_IN_BOX;
+    const perHour = isGroup ? MAX_GROUP_PER_SENDER : MAX_OFFLINE_PER_SENDER_PER_HOUR;
+    const first = (query, ...args) => this.sql.exec(query, ...args).toArray()[0] || {};
+    const larger = (a, b, key) => Math.max(Number(a[key] || 0), Number(b[key] || 0));
+
+    const fromSender = larger(
+      first(`SELECT COUNT(*) AS c FROM mailbox_slots WHERE to_uin = ? AND pair_tag = ? AND answered = 0 AND created_at >= ?`, to, pairTag, cutoff),
+      first(`SELECT COUNT(*) AS c FROM sealed_mailbox WHERE to_uin = ? AND pair_tag = ? AND is_copy = 0 AND created_at >= ?`, to, pairTag, cutoff),
+      "c"
     );
-    const thisHour = count(
-      `SELECT cnt AS c FROM mailbox_hourly_quota WHERE pair_tag = ? AND hour_bucket = ?`,
-      pairTag,
-      Math.floor(now / (60 * 60 * 1000))
+    const thisHour = Number(
+      first(`SELECT cnt FROM mailbox_hourly_quota WHERE pair_tag = ? AND hour_bucket = ?`, pairTag, Math.floor(now / (60 * 60 * 1000))).cnt || 0
     );
-    if (fromSender >= MAX_MAILBOX_PER_SENDER_IN_BOX || thisHour >= MAX_OFFLINE_PER_SENDER_PER_HOUR) return "quota_exceeded";
-    const total = Math.max(
-      count(
-        `SELECT SUM(MIN(n, ${MAX_MAILBOX_PER_SENDER_IN_BOX})) AS c FROM
-           (SELECT COUNT(*) AS n FROM mailbox_slots WHERE to_uin = ? AND created_at >= ? GROUP BY pair_tag)`,
-        to,
-        cutoff
-      ),
-      count(`SELECT COUNT(*) AS c FROM sealed_mailbox WHERE to_uin = ? AND is_copy = 0 AND created_at >= ?`, to, cutoff)
+    if (fromSender >= perSender || thisHour >= perHour) return "quota_exceeded";
+
+    // 群組與一對一各算各的。群組裡回過話的人大家都知道他在，回過的就不再佔總數
+    const sameKind = `(substr(pair_tag, 1, ${GROUP_TAG.length}) = '${GROUP_TAG}') = ${isGroup ? 1 : 0}`;
+    const slots = first(
+      `SELECT SUM(MIN(n, ${perSender})) AS c, SUM(size) AS chars FROM
+         (SELECT COUNT(*) AS n, SUM(chars) AS size FROM mailbox_slots
+          WHERE to_uin = ? AND created_at >= ? AND ${sameKind}${isGroup ? " AND answered = 0" : ""} GROUP BY pair_tag)`,
+      to,
+      cutoff
     );
-    return total >= MAX_MAILBOX_PER_UIN ? "mailbox_full" : null;
+    const box = first(
+      `SELECT COUNT(*) AS c, SUM(LENGTH(seal_json)) AS chars FROM sealed_mailbox
+       WHERE to_uin = ? AND is_copy = 0 AND created_at >= ? AND ${sameKind}`,
+      to,
+      cutoff
+    );
+    const full = isGroup
+      ? larger(slots, box, "c") >= MAX_GROUP_MAILBOX_PER_UIN || larger(slots, box, "chars") + chars > MAX_GROUP_MAILBOX_CHARS
+      : larger(slots, box, "c") >= MAX_MAILBOX_PER_UIN;
+    return full ? "mailbox_full" : null;
   }
 
   chargeOfflineMail(to, pairTag, chars, now) {
@@ -518,7 +541,7 @@ export class TcqHub extends DurableObject {
   /** from 傳了訊息給 to：to 已經知道他在，之前寄給 from 的不再佔 to 的額度（總數照算，免得第三人看出來） */
   async releaseAnsweredSlots(from, to) {
     const tag = await this.hashSenderRecipientPair(to, from);
-    this.sql.exec(`UPDATE mailbox_slots SET answered = 1 WHERE to_uin = ? AND pair_tag = ? AND answered = 0`, from, tag);
+    this.sql.exec(`UPDATE mailbox_slots SET answered = 1 WHERE to_uin = ? AND pair_tag IN (?, ?) AND answered = 0`, from, tag, `${GROUP_TAG}${tag}`);
   }
 
   /** 登記這台裝置並回傳此門牌的有效裝置數；新裝置會補上尚未被任何裝置取走的離線信 */
@@ -573,16 +596,18 @@ export class TcqHub extends DurableObject {
     if (devices.length < 2) return 0;
     const live = this.getLiveDeviceIds(uin);
     const now = Date.now();
+    const isGroup = pairTag.startsWith(GROUP_TAG);
     let queued = 0;
     for (const device of devices) {
       if (live.has(device) || skip.includes(device)) continue;
       const usage = this.sql.exec(
         `SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(seal_json)), 0) AS n,
                 COALESCE(SUM(CASE WHEN pair_tag = ? THEN 1 ELSE 0 END), 0) AS p
-         FROM sealed_mailbox WHERE to_uin = ? AND device = ? AND is_copy = 1`,
+         FROM sealed_mailbox WHERE to_uin = ? AND device = ? AND is_copy = 1 AND (substr(pair_tag, 1, 2) = '${GROUP_TAG}') = ?`,
         pairTag,
         uin,
-        device
+        device,
+        isGroup ? 1 : 0
       ).toArray()[0];
       if (
         Number(usage.c) >= MAX_COPIES_PER_DEVICE ||
@@ -766,6 +791,23 @@ export class TcqHub extends DurableObject {
 
   async hashSenderRecipientPair(fromUin, toUin) {
     return sha256Tag(`pair:${this.privacySalt}:${fromUin}->${toUin}`);
+  }
+
+  /** 收件人有沒有簽通行證給這位寄件人（綁雙方號碼與期限，不能轉給別人用） */
+  async hasValidGroupPass(att, to, msg, sealChars) {
+    const pass = msg.groupPass;
+    if (att.mode !== "citizen" || msg.ephemeral || !pass || typeof pass !== "object" || typeof pass.sig !== "string") return false;
+    if (sealChars > MAX_GROUP_SEAL_CHARS || classifyPeerId(to) !== "citizen") return false;
+    const exp = Number(pass.exp || 0);
+    const now = Date.now();
+    if (!Number.isInteger(exp) || exp <= now || exp > now + GROUP_PASS_MAX_TTL_MS) return false;
+    const row = this.sql.exec(`SELECT sign_pub FROM accounts WHERE uin = ?`, to).toArray()[0];
+    if (!row?.sign_pub) return false;
+    try {
+      return await verifyText(`group-relay:${to}:${att.id}:${exp}`, pass.sig, row.sign_pub);
+    } catch {
+      return false;
+    }
   }
 
   isRequireInviteEnabled() {
@@ -2730,6 +2772,8 @@ export class TcqHub extends DurableObject {
         }
       }
 
+      const viaGroup = await this.hasValidGroupPass(att, to, msg, sealStr.length);
+      const mailTag = async () => `${viaGroup ? GROUP_TAG : ""}${await this.hashSenderRecipientPair(att.id, to)}`;
       const refuse = (reason) => {
         if (msg.reqId) ws.send(JSON.stringify({ type: "relay-ack", reqId: msg.reqId, to, delivered: reason }));
       };
@@ -2743,8 +2787,8 @@ export class TcqHub extends DurableObject {
         classifyPeerId(to) === "citizen"
       ) {
         const now = Date.now();
-        const pairTag = await this.hashSenderRecipientPair(att.id, to);
-        const refusal = this.offlineMailRefusal(to, pairTag, now);
+        const pairTag = await mailTag();
+        const refusal = this.offlineMailRefusal(to, pairTag, sealStr.length, now);
         if (refusal) return refuse(refusal);
         this.chargeOfflineMail(to, pairTag, sealStr.length, now);
         charged = true;
@@ -2788,8 +2832,8 @@ export class TcqHub extends DurableObject {
       if (deliveredLive) {
         if (att.mode === "citizen" && classifyPeerId(to) === "citizen") await this.releaseAnsweredSlots(att.id, to);
         if (!msg.ephemeral && att.mode === "citizen" && classifyPeerId(to) === "citizen" && this.getDeviceIds(to).length > 1) {
-          const copyTag = await this.hashSenderRecipientPair(att.id, to);
-          if (this.queueCopiesForAbsentDevices(to, sealStr, copyTag) > 0) {
+          const copyTag = await mailTag();
+          if (this.queueCopiesForAbsentDevices(to, sealStr, copyTag, viaGroup ? { perSenderCap: MAX_GROUP_PER_SENDER } : {}) > 0) {
             await this.scheduleCleanupAlarm(15 * 60 * 1000);
           }
         }
@@ -2826,9 +2870,9 @@ export class TcqHub extends DurableObject {
         const exists = this.sql.exec(`SELECT 1 FROM accounts WHERE uin = ?`, to).toArray()[0];
         if (exists) {
           const now = Date.now();
-          const pairTag = await this.hashSenderRecipientPair(att.id, to);
+          const pairTag = await mailTag();
           if (!charged) {
-            const refusal = this.offlineMailRefusal(to, pairTag, now);
+            const refusal = this.offlineMailRefusal(to, pairTag, sealStr.length, now);
             if (refusal) return refuse(refusal);
             this.chargeOfflineMail(to, pairTag, sealStr.length, now);
           }
@@ -2844,7 +2888,10 @@ export class TcqHub extends DurableObject {
             primaryDevice
           );
           if (primaryDevice) {
-            this.queueCopiesForAbsentDevices(to, sealStr, pairTag, { skip: [primaryDevice] });
+            this.queueCopiesForAbsentDevices(to, sealStr, pairTag, {
+              skip: [primaryDevice],
+              ...(viaGroup ? { perSenderCap: MAX_GROUP_PER_SENDER } : {})
+            });
           }
           await this.releaseAnsweredSlots(att.id, to);
           await this.scheduleCleanupAlarm(15 * 60 * 1000);

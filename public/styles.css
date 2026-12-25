@@ -4613,6 +4613,99 @@ body.gate-panel-open {
   opacity: 0.88;
 }
 
+/* 小群組 */
+#btn-group-info,
+.group-chat :is(#btn-live-typing-toggle, #chat-tier-select, #btn-gift-invite, #btn-block-contact, #btn-remove-contact, #chat-peer-lamp, #chat-peer-uin, #btn-attach-file, #btn-voice-mode, #btn-send-knock, #btn-burn),
+.group-locked .composer {
+  display: none !important;
+}
+
+.group-chat #btn-group-info {
+  display: inline-flex !important;
+  white-space: nowrap;
+}
+
+.group-row > .ico {
+  color: var(--accent);
+}
+
+.group-create-btn {
+  width: 100%;
+  margin-top: 2px;
+}
+
+.group-notice {
+  align-self: center;
+  max-width: 90%;
+  padding: 2px 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.group-invite-card {
+  align-self: center;
+  width: min(100%, 380px);
+  padding: 16px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-card);
+  background: var(--bg-panel);
+  overflow-wrap: anywhere;
+}
+
+.group-invite-card p {
+  margin: 0 0 10px;
+}
+
+.group-invite-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.group-invite-actions .btn {
+  flex: 1;
+}
+
+.group-resend {
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.group-picker {
+  display: flex;
+  flex-direction: column;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.group-pick,
+.group-member-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  min-width: 0;
+}
+
+.group-pick .contact-uin {
+  margin-left: auto;
+}
+
+.group-member-row .contact-sub {
+  flex: 1;
+  min-width: 0;
+}
+
+.group-member-row .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .msg-ws-pin-tag {
   display: inline-block;
   padding: 1px 5px;

@@ -75,7 +75,7 @@ async function stopProc(child) {
 }
 
 // 可用 TCQ_SUITES=e2e,security 只跑指定項目，方便分組同時執行
-const SUITES = ["e2e", "security", "phase2", "browser", "devices", "backup", "voice", "burn", "personas", "channels", "seo", "home", "hibernation", "stealth"];
+const SUITES = ["e2e", "security", "phase2", "browser", "devices", "backup", "voice", "burn", "groups", "groupserver", "personas", "channels", "seo", "home", "hibernation", "stealth"];
 const picked = new Set((process.env.TCQ_SUITES || SUITES.join(",")).split(",").map((x) => x.trim()));
 
 async function main() {
@@ -206,6 +206,8 @@ async function main() {
     if (picked.has("personas")) await runScript("tests/personas-e2e.mjs", { TCQ_URL: BASE_URL });
     if (picked.has("channels")) await runScript("tests/channels-e2e.mjs", { TCQ_URL: BASE_URL, TCQ_TEST_ADMIN_TOKEN: adminToken });
     if (picked.has("burn")) await runScript("tests/burn-e2e.mjs", { TCQ_URL: BASE_URL });
+    if (picked.has("groups")) await runScript("tests/groups-e2e.mjs", { TCQ_URL: BASE_URL });
+    if (picked.has("groupserver")) await runScript("tests/groups-server.mjs", { TCQ_URL: BASE_URL });
     if (picked.has("voice")) await runScript("tests/voice-e2e.mjs", { TCQ_URL: BASE_URL });
     console.log("");
     if (picked.has("backup")) await runScript("tests/backup-e2e.mjs", {
