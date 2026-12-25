@@ -57,7 +57,7 @@ const MAX_GROUP_PER_SENDER = 100; // 每小時與信箱內相同，隱身與真�
 const MAX_GROUP_MAILBOX_PER_UIN = 500;
 const MAX_GROUP_SEAL_CHARS = 32000;
 const MAX_GROUP_MAILBOX_CHARS = 4 * 1024 * 1024;
-const GROUP_PASS_MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000 + 10 * 60 * 1000;
+const GROUP_PASS_MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000 + 10 * 60 * 1000;
 const INACTIVE_RECLAIM_MS = 90 * 24 * 60 * 60 * 1000; // 90 days idle reclaim threshold
 const INVITE_MATURITY_MS = 7 * 24 * 60 * 60 * 1000;   // 7 days maturity before claiming 3 invites
 const INVITE_ACTIVITY_SPAN_MS = 24 * 60 * 60 * 1000;  // Must have reconnected >=24h after creation
@@ -801,13 +801,19 @@ export class TcqHub extends DurableObject {
     const exp = Number(pass.exp || 0);
     const now = Date.now();
     if (!Number.isInteger(exp) || exp <= now || exp > now + GROUP_PASS_MAX_TTL_MS) return false;
-    const row = this.sql.exec(`SELECT sign_pub FROM accounts WHERE uin = ?`, to).toArray()[0];
+    const row = this.sql.exec(`SELECT sign_pub, rotation_chain FROM accounts WHERE uin = ?`, to).toArray()[0];
     if (!row?.sign_pub) return false;
+    // 換鑰前簽的還算數：隱身的人換了鑰匙不會馬上重發，不該因此收不到群組訊息
+    let retired = [];
     try {
-      return await verifyText(`group-relay:${to}:${att.id}:${exp}`, pass.sig, row.sign_pub);
+      retired = JSON.parse(row.rotation_chain || "[]").filter((l) => exp <= Number(l?.ts) + GROUP_PASS_MAX_TTL_MS).map((l) => l.oldSignPub);
     } catch {
-      return false;
+      // 沒有換鑰紀錄
     }
+    for (const signPub of [row.sign_pub, ...retired]) {
+      if (await verifyText(`group-relay:${to}:${att.id}:${exp}`, pass.sig, signPub).catch(() => false)) return true;
+    }
+    return false;
   }
 
   isRequireInviteEnabled() {

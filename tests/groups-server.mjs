@@ -12,12 +12,13 @@ const HOUR = 3600 * 1000;
 function rules() {
   const e = (st, iid, at) => ({ st, iid: iid.padEnd(12, "x"), at, nick: "" });
   const base = cleanGroup({
-    id: "grp:abcdefghijkl", owner: "201", name: "測試", nameAt: 1, createdAt: 1,
+    id: "grp:201-abcdefghijkl", owner: "201", name: "測試", nameAt: 1, createdAt: 1,
     roster: { 201: e("joined", "own", 1), 202: e("joined", "two", 5), 203: e("joined", "three", 6) },
     me: { st: "joined", iid: "two".padEnd(12, "x"), at: 5 }
   });
   assert.ok(base);
   assert.equal(cleanGroup({ ...base, id: "../x" }), null);
+  assert.equal(cleanGroup({ ...base, id: "grp:202-abcdefghijkl" }), null, "代號要跟群主對得上");
   assert.equal(cleanGroupName("a\u202Eb\n" + "長".repeat(40)).length, 24);
 
   // 兩台群主裝置各改各的，不管誰先合併結果都一樣，移除不會被舊資料加回來
@@ -32,6 +33,14 @@ function rules() {
 
   const kicked = cleanGroup({ ...base, roster: { ...base.roster, 202: e("gone", "two", 30) } });
   assert.equal(applyOwnerState(base, rosterFor(kicked, "202"), "202").group.me.st, "removed");
+  assert.deepEqual(Object.keys(rosterFor(kicked, "202").roster).sort(), ["201", "202"], "已不在群裡的人看不到其他成員");
+  // 群主的舊裝置改了名字、還以為 203 在群裡：名字要收，人不能加回來
+  const stale = applyOwnerState(d1, { ...rosterFor(base, "202"), name: "舊裝置改名", nameAt: 90 }, "202").group;
+  assert.equal(stale.name, "舊裝置改名");
+  assert.deepEqual(currentMembers(stale).sort(), ["201", "202"]);
+  // 比較新的名單沒列出某人，代表他在我加入前就離開了
+  const { 203: _left, ...without } = base.roster;
+  assert.deepEqual(currentMembers(applyOwnerState(base, { ...rosterFor(base, "202"), roster: without, nameAt: 91 }, "202").group).sort(), ["201", "202"]);
   // 用舊邀請編號的移除，不影響重新入群後的我
   const again = cleanGroup({ ...base, roster: { ...base.roster, 202: e("joined", "again", 40) }, me: { st: "joined", iid: "again".padEnd(12, "x"), at: 40 } });
   assert.equal(applyOwnerState(again, rosterFor(kicked, "202"), "202").group.me.st, "joined");
@@ -101,7 +110,7 @@ async function flood(sock, to, groupPass, max) {
 
 async function main() {
   rules();
-  const [a, b, c, hidden, off] = await Promise.all([register(), register(), register(), register(), register()]);
+  const [a, b, c, hidden, off, moved] = await Promise.all([register(), register(), register(), register(), register(), register()]);
   const [sa, sc] = await Promise.all([connect(a), connect(c)]);
 
   const stolen = await makePass(b, a.uin);
@@ -109,7 +118,7 @@ async function main() {
     沒有通行證: null,
     別人的通行證: stolen,
     過期: await makePass(b, c.uin, Date.now() - 1000),
-    期限太長: await makePass(b, c.uin, Date.now() + 30 * 24 * HOUR),
+    期限太長: await makePass(b, c.uin, Date.now() + 40 * 24 * HOUR),
     自己亂簽: await makePass({ ...c, uin: b.uin }, c.uin)
   };
   let sent = 0;
@@ -141,6 +150,19 @@ async function main() {
   for (let i = 0; i < 10; i++) assert.equal(await sa.send(off, "大".repeat(12000), big), "queued");
   assert.equal(await sa.send(off, "大".repeat(12000), big), "quota_exceeded", "大封包不適用通行證");
   pass("GS-5. 通行證只放寬短文字，不能拿來塞大檔案");
+
+  // 換鑰匙：之前簽的通行證還能用
+  const old = await makePass(moved, a.uin, Date.now() + 29 * 24 * HOUR);
+  await sleep(30);
+  const next = await generateIdentityBundle();
+  const ts = Date.now();
+  const text = `rotate-keys:${moved.uin}:${next.signPub}:${next.encPub}:${ts}`;
+  const [oldSig, newSig] = [await signText(text, moved.signPrivJwk), await signText(text, next.signPrivJwk)];
+  const res = await fetch(`${BASE}/api/rotate-keys`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ uin: moved.uin, newSignPub: next.signPub, newEncPub: next.encPub, ts, oldSig, newSig }) });
+  assert.equal((await res.json()).ok, true);
+  const to = { ...moved, ...next };
+  assert.deepEqual(await flood(sa, to, old, 15), { ok: 15, last: "queued" });
+  pass("GS-6. 換鑰匙後，之前發出的通行證仍有效");
   await Promise.all([sa, sb, sc, sh].map((s) => s.close()));
 }
 

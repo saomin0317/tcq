@@ -319,7 +319,7 @@ async function main() {
     assert.equal(textsIn(await saved(a)).length, 0, "對話也要刪掉");
     pass("G-9. 群主不在線也能退出，其他人立刻停止傳給他；刪除後不會復活");
 
-    // 解散；兩週沒開的第二台也會跟上
+    // 解散；沒開著的第二台回來也會跟上
     await comeBack(pc2);
     await untilSaved(pc2, (s) => groupIn(s).roster[amy.uin].st === "gone", "第二台要知道有人退出");
     await pc.locator("#btn-group-info").click();

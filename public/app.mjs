@@ -8,7 +8,8 @@ import { VOICE_MAX_MS, attachHoldToTalk, formatVoiceTime, requestMicrophone, voi
 import {
   GROUP_KINDS, GROUP_MAX_MEMBERS, GROUP_NAME_MAX, GROUP_PASS_RENEW_MS, GROUP_PASS_TTL_MS, GROUP_RESEND_WINDOW_MS, GROUP_TEXT_MAX,
   MAX_GROUPS, MAX_PENDING_GROUP_INVITES, activeCount, applyOwnerState, cleanGroup, cleanGroupName, cleanPasses, cleanRoster,
-  currentMembers, groupDelivery, isGroupId, isGroupSendFailed, membersIn, mergeGroup, mergePasses, rosterFor, rosterRev
+  currentMembers, groupDelivery, holdMessage, isGroupId, isGroupIdOf, isGroupSendFailed, membersIn, mergeGroup, mergePasses, rosterFor, rosterRev,
+  takeReadyMessages
 } from "./groups.mjs";
 import { BURN_FALLBACK_TEXT, burnSeconds, burnToAsh, isBurnDue, isBurnImage, isLiveBurn, withoutBurn } from "./burn.mjs";
 import {
@@ -3036,12 +3037,14 @@ async function upsertContactFromAccount(account, preferredTier = null) {
   let finalSignPub = account.signPub;
   let finalEncPub = account.encPub;
 
-  if (existing && !existing.isGuest && existing.signPub && existing.encPub) {
-    if (account.signPub !== existing.signPub || account.encPub !== existing.encPub) {
+  // 還沒加好友、但在同一個群組裡的人，以群組記住的公鑰為準
+  const pinned = existing && !existing.isGuest && existing.signPub && existing.encPub ? existing : state.groupPeers[uin];
+  if (pinned) {
+    if (account.signPub !== pinned.signPub || account.encPub !== pinned.encPub) {
       const chainValid = await verifyRotationChain(
         uin,
-        existing.signPub,
-        existing.encPub,
+        pinned.signPub,
+        pinned.encPub,
         account.signPub,
         account.encPub,
         account.rotationChain
@@ -3052,14 +3055,12 @@ async function upsertContactFromAccount(account, preferredTier = null) {
         closePeerP2P(uin);
       } else {
         // Unverified key swap rejected — keep locally pinned keys
-        finalSignPub = existing.signPub;
-        finalEncPub = existing.encPub;
+        finalSignPub = pinned.signPub;
+        finalEncPub = pinned.encPub;
       }
-    } else {
-      finalSignPub = existing.signPub;
-      finalEncPub = existing.encPub;
     }
   }
+  if (state.groupPeers[uin]) Object.assign(state.groupPeers[uin], { signPub: finalSignPub, encPub: finalEncPub });
 
   removedInThisTab.delete(uin);
   state.contacts[uin] = {
@@ -3073,7 +3074,8 @@ async function upsertContactFromAccount(account, preferredTier = null) {
     tier,
     trustedWorkspace: Boolean(existing?.trustedWorkspace),
     publicProfile: account.publicProfile || existing?.publicProfile || null,
-    addedAt: existing?.addedAt || Date.now()
+    addedAt: existing?.addedAt || Date.now(),
+    ...(existing?.addedByMe ? { addedByMe: true } : {})
   };
 
   if (account.status) {
@@ -3134,6 +3136,7 @@ async function openOrAddContactByUin(rawUin, tier = null, sendHello = true) {
     const res = await apiFetch(`/api/lookup/${encodeURIComponent(uin)}`);
     const account = res.account;
     await upsertContactFromAccount(account, tier || (account.isBot ? "bot" : "other"));
+    state.contacts[uin].addedByMe = true;
     await persistState();
     sendWatchList();
     renderRoster();
@@ -4040,6 +4043,11 @@ function appendOrUpdateMessage(peerUin, msg) {
       nextEntry.locked = true;
     }
     list.push(nextEntry);
+    const contact = state.contacts[peerUin];
+    if (nextEntry.dir === "out" && contact && !contact.isGuest && !contact.addedByMe) {
+      contact.addedByMe = true; // 我主動傳過訊息就算認識；他先前發來的群組邀請這時才出現
+      if (Object.values(state.groups).some((g) => g.owner === peerUin && g.me.st === "invited")) renderRoster();
+    }
     // Keep local history reasonable per peer
     if (list.length > 300) {
       list.splice(0, list.length - 300);
@@ -4799,9 +4807,17 @@ async function broadcastKeyRotatedToContacts() {
    小群組：每則訊息替每位成員各加密一份，名單由群主的裝置保管並送出
    ========================================================================== */
 
+/** 我認識的人：我加的、我分過類的、或我回過他訊息。光是他傳訊息給我不算 */
+function isKnownContact(uin) {
+  const c = state.contacts[uin];
+  if (!c || c.isGuest || c.isBot) return false;
+  return c.tier !== "other" || Boolean(c.addedByMe) || (state.chats[uin] || []).some((m) => m.dir === "out");
+}
+
+/** 還不認識的人發來的邀請先收著不顯示，等我回過他或加他好友才會出現 */
 const groupOf = (id) => {
   const g = state.groups?.[id];
-  return g && !g.hiddenAt ? g : null;
+  return g && !g.hiddenAt && (g.me.st !== "invited" || isKnownContact(g.owner)) ? g : null;
 };
 const hasChat = (id) => Boolean(id && (state.contacts[id] || groupOf(id)));
 const isGroupOwner = (g) => Boolean(g && g.owner === state.identity?.id);
@@ -4963,7 +4979,8 @@ async function sendGroupText(gid, rawText) {
   composerDrafts.delete(gid);
   await persistState();
   playNoteTick();
-  deliverGroupMessage(gid, id, targets).catch(() => {});
+  // 順便續簽通行證：一直隱身的人只有這時候有機會續
+  deliverGroupMessage(gid, id, targets).then(() => flushGroupWork({ acted: gid })).catch(() => {});
   return true;
 }
 
@@ -4986,7 +5003,6 @@ function failedGroupTargets(msg) {
 
 let groupWork = Promise.resolve();
 const groupSyncAskedAt = new Map();
-const heldGroupMessages = new Map(); // gid -> 名單還沒更新到、先放著的訊息
 
 function markGroupDirty(g, uins) {
   for (const uin of uins) if (uin !== state.identity.id && g.roster[uin]) g.dirty[uin] = true;
@@ -5022,17 +5038,18 @@ async function makeGroupPasses(g, { all = false } = {}) {
 
 /**
  * 把該送的都送掉：名單、入群回覆、退出通知、通行證。沒送成的留著，下次連線再試。
- * 隱身時不自動送，免得別人從回應看出你在線；自己按的動作（manual）照送。
+ * 隱身時不自動送，免得別人從回應看出你在線。自己在某個群組發言或按了什麼（acted），
+ * 那個群組本來就知道你在，就只送那一個群組的。
  */
-function flushGroupWork({ manual = false } = {}) {
-  groupWork = groupWork.then(() => runGroupWork(manual)).catch(() => {});
+function flushGroupWork({ acted = null } = {}) {
+  groupWork = groupWork.then(() => runGroupWork(acted)).catch(() => {});
   return groupWork;
 }
 
-async function runGroupWork(manual) {
-  if (!state.identity || state.identity.isGuest || !wsAuthed || (isStealth() && !manual)) return;
+async function runGroupWork(acted) {
+  if (!state.identity || state.identity.isGuest || !wsAuthed || (isStealth() && !acted)) return;
   let changed = false;
-  for (const gid of Object.keys(state.groups)) {
+  for (const gid of isStealth() ? [acted] : Object.keys(state.groups)) {
     let g = state.groups[gid];
     if (g.me.tell) {
       await ensureGroupPeers([g.owner]).catch(() => {});
@@ -5117,7 +5134,7 @@ function scheduleGroupCatchUp() {
             markGroupDirty(g, membersIn(g, "invited").filter((u) => now - g.roster[u].at < 14 * 24 * 60 * 60 * 1000));
             g.syncAt = now;
           }
-        } else if (now - g.syncAt > 12 * 60 * 60 * 1000) {
+        } else if (g.held.length || now - g.syncAt > 12 * 60 * 60 * 1000) {
           await askGroupOwner(id);
         }
       }
@@ -5153,7 +5170,7 @@ async function saveGroupChange(gid) {
       switchNav("chat");
     }
   }
-  flushGroupWork({ manual: true });
+  flushGroupWork({ acted: gid });
 }
 
 const invitableContacts = (g = null) =>
@@ -5178,7 +5195,7 @@ async function createGroup(name, uins) {
   const self = state.identity.id;
   const iid = randomId(9);
   const g = cleanGroup({
-    id: `grp:${randomId(12)}`, owner: self, name, nameAt: now, createdAt: now, syncAt: now,
+    id: `grp:${self}-${randomId(9)}`, owner: self, name, nameAt: now, createdAt: now, syncAt: now,
     roster: { [self]: { st: "joined", iid, at: now, nick: sanitizeNick(state.profile.nick) } },
     me: { st: "joined", iid, at: now }
   });
@@ -5242,7 +5259,7 @@ async function quitGroup(gid) {
 
 /* ---------- 收到群組封包 ---------- */
 
-async function handleGroupPacket(inner, account) {
+async function handleGroupPacket(inner, account, { replay = false } = {}) {
   const from = String(inner.from);
   const body = inner.body && typeof inner.body === "object" ? inner.body : {};
   const gid = String(body.gid || "");
@@ -5253,7 +5270,7 @@ async function handleGroupPacket(inner, account) {
   // 沒有群組、又不是熟人發來的邀請，一律不理，也不留下任何資料
   if (!g && inner.kind !== "group-invite" && inner.kind !== "group-state") return "permanent_reject";
   if (g && from !== g.owner && !g.roster[from] && inner.kind !== "group-msg") return "permanent_reject";
-  if (g || state.contacts[from]) rememberGroupPeer(from, account || { signPub: inner.fromSignPub, encPub: inner.fromEncPub, nick: inner.fromNick });
+  if (!replay && (g || state.contacts[from])) rememberGroupPeer(from, account || { signPub: inner.fromSignPub, encPub: inner.fromEncPub, nick: inner.fromNick });
   if (state.groupPeers[from] && sanitizeNick(inner.fromNick) && inner.fromNick !== `#${from}`) state.groupPeers[from].nick = sanitizeNick(inner.fromNick);
 
   if (inner.usedRetiredEncPub && !isStealth() && Date.now() - (keyRotatedReplyCooldown.get(from) || 0) > 60000 && g) {
@@ -5264,15 +5281,19 @@ async function handleGroupPacket(inner, account) {
   switch (inner.kind) {
     case "group-invite":
     case "group-state": {
-      if (g && g.owner !== from) return "permanent_reject";
+      if (!isGroupIdOf(gid, from)) return "permanent_reject";
       const mine = cleanRoster(body.roster)[self];
-      const isNew = Boolean(mine) && mine.st !== "gone" && !cleanTimeClosed(body) && (!g || g.me.iid !== mine.iid);
+      const isNew = Boolean(mine) && mine.st !== "gone" && !cleanTimeClosed(body) &&
+        (!g || (g.me.iid !== mine.iid && mine.at > (g.roster[self]?.at || 0)));
       if (isNew) {
         const contact = state.contacts[from];
-        const waiting = Object.values(state.groups).filter((x) => x.me.st === "invited" && !x.hiddenAt).length;
-        if (!contact || contact.isGuest || contact.isBot || waiting >= MAX_PENDING_GROUP_INVITES) return "permanent_reject";
+        const known = isKnownContact(from);
+        // 認識與不認識的分開算，陌生人塞不掉朋友的邀請
+        const waiting = Object.values(state.groups).filter((x) => x.me.st === "invited" && !x.hiddenAt && isKnownContact(x.owner) === known);
+        if (!contact || contact.isGuest || contact.isBot || waiting.length >= MAX_PENDING_GROUP_INVITES) return "permanent_reject";
+        if (!known && waiting.some((x) => x.owner === from && x.id !== gid)) return "permanent_reject";
         const fresh = cleanGroup({
-          ...body, id: gid, owner: from, nameAt: 0, closedAt: 0, roster: {}, passes: {},
+          id: gid, owner: from, name: body.name, createdAt: body.createdAt,
           me: { st: "invited", iid: mine.iid, at: Date.now() }
         });
         const applied = fresh && applyOwnerState(fresh, body, self);
@@ -5280,6 +5301,7 @@ async function handleGroupPacket(inner, account) {
         g = applied.group;
         g.passes = cleanPasses(body.passes);
         state.groups[gid] = g;
+        if (!known) break;
         if (!isViewingChat(gid)) incrementUnread(gid);
         showToast(`${groupMemberLabel(g, from)} 邀請你加入群組「${g.name}」`, {
           variant: "accent", actionLabel: "查看", onAction: () => selectPeerChat(gid)
@@ -5362,11 +5384,11 @@ async function handleGroupPacket(inner, account) {
       if (!["accepting", "joined"].includes(g.me.st)) return "permanent_reject";
       const known = currentMembers(g).includes(from);
       if (g.me.st === "accepting" || (!known && rev > rosterRev(g))) {
-        // 名單比訊息晚到：先放著，等群主的名單來了再處理；離線信不確認，伺服器會保留
-        const held = heldGroupMessages.get(gid) || [];
-        if (held.length < 50 && !held.some((x) => x.id === inner.id && x.from === from)) heldGroupMessages.set(gid, [...held, inner]);
+        // 名單比訊息晚到：存進這台裝置，等群主的名單來了再處理，重新整理也不會不見
+        const kept = holdMessage(g, { from, id: inner.id, ts: inner.ts, nick: sanitizeNick(inner.fromNick), rev, text: body.text, sentAt: body.sentAt });
         askGroupOwner(gid);
-        return "transient_error";
+        if (!kept) return "transient_error";
+        break;
       }
       if (!known) {
         if (isGroupOwner(g) && g.roster[from]) {
@@ -5406,11 +5428,7 @@ async function handleGroupPacket(inner, account) {
       switchNav("chat");
     }
   }
-  if (inner.kind === "group-state" && state.groups[gid]?.me.st === "joined") {
-    const held = heldGroupMessages.get(gid) || [];
-    heldGroupMessages.delete(gid);
-    for (const item of held) await handleGroupPacket(item, null);
-  }
+  if (inner.kind === "group-state") await releaseHeldMessages(gid);
   return "ok";
 }
 
@@ -5442,6 +5460,33 @@ function mergeGroupsFrom(groups, peers) {
   }
   for (const [uin, p] of Object.entries(cleanGroupPeers(peers))) if (!state.groupPeers[uin]) state.groupPeers[uin] = p;
   return changed;
+}
+
+/** 自己另一台裝置送來的。兩台各有對方沒有的變動時，群主要把合併後的名單再發一次給成員 */
+async function mergeOwnDeviceGroups(groups, peers) {
+  const shape = (g) => g && JSON.stringify([g.nameAt, g.closedAt, Object.keys(g.roster).sort().map((u) => [u, g.roster[u].st, g.roster[u].iid, g.roster[u].at])]);
+  const before = Object.fromEntries(Object.entries(state.groups).map(([gid, g]) => [gid, shape(g)]));
+  const changed = mergeGroupsFrom(groups, peers);
+  for (const raw of Object.values(groups || {})) {
+    const g = state.groups[raw?.id];
+    if (!g) continue;
+    if (isGroupOwner(g) && before[g.id] && ![before[g.id], shape(cleanGroup(raw))].includes(shape(g))) {
+      markGroupDirty(g, Object.keys(g.roster).filter((u) => g.roster[u].st !== "gone"));
+    }
+    await releaseHeldMessages(g.id);
+  }
+  flushGroupWork();
+  return changed;
+}
+
+/** 名單更新後，把先存著的訊息拿出來處理 */
+async function releaseHeldMessages(gid) {
+  for (const m of state.groups[gid] ? takeReadyMessages(state.groups[gid]) : []) {
+    await handleGroupPacket({
+      kind: "group-msg", senderType: "citizen", from: m.from, id: m.id, ts: m.ts, fromNick: m.nick,
+      body: { gid, rev: m.rev, text: m.text, sentAt: m.sentAt }
+    }, null, { replay: true });
+  }
 }
 
 function cleanGroupPeers(raw) {
@@ -5652,6 +5697,7 @@ function openCreateGroupDrawer() {
         </div>
         <div class="field">
           <span class="field-label">邀請誰（連你最多 ${GROUP_MAX_MEMBERS} 人）</span>
+          <p class="field-hint">對方要加過你，或回過你訊息，才會看到邀請。</p>
           <div data-role="picker"></div>
         </div>
         <div class="inline-feedback hidden" data-role="fb" role="status"></div>
@@ -5841,8 +5887,11 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
         // Never trust candidate.isGuest — strictly use senderType from classifyPeerId(candidate.from)
         if (senderType === "citizen") {
           const isGroupPacket = GROUP_KINDS.has(candidate.kind);
-          const existing = (isGroupPacket && groupPeer(senderId)) || state.contacts[senderId];
+          // 群友第一次傳一對一也要對得上記住的公鑰，不能重新聽伺服器說的
+          const existing = (isGroupPacket && groupPeer(senderId)) || state.contacts[senderId] || state.groupPeers[senderId];
+          const joinsContacts = !isGroupPacket && !state.contacts[senderId];
           if (existing && !existing.isGuest && existing.signPub) {
+            if (joinsContacts && countOtherCitizens() >= MAX_OTHER_CITIZEN_CONTACTS) throw new Error("other_citizen_cap_exceeded");
             if (existing.signPub !== candidate.fromSignPub) {
               // Verify cryptographically signed key rotation chain (6-arg binding BOTH signPub and encPub)
               const res = await apiFetch(`/api/lookup/${encodeURIComponent(senderId)}`);
@@ -5859,6 +5908,7 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
                 ))
               ) {
                 rotatedCitizenAccount = res.account;
+                if (joinsContacts) fetchedCitizenAccount = res.account;
                 return res.account.signPub;
               }
               keyMismatchUin = senderId;
@@ -5869,6 +5919,7 @@ async function handleIncomingSeal(seal, via = "relay", expectedP2pPeerUin = null
               keyMismatchUin = senderId;
               throw new Error("enc_pub_mismatch");
             }
+            if (joinsContacts) fetchedCitizenAccount = (await apiFetch(`/api/lookup/${encodeURIComponent(senderId)}`)).account;
             return existing.signPub;
           }
 
@@ -6932,8 +6983,8 @@ async function sendToOwnDevices(body, { ephemeral = false, identity = state.iden
 
 function toSyncContact(contact) {
   if (!contact) return null;
-  const { uin, nick, signPub, encPub, isBot, isGuest, tier, addedAt } = contact;
-  return { uin, nick, signPub, encPub, isBot: Boolean(isBot), isGuest: Boolean(isGuest), tier, addedAt };
+  const { uin, nick, signPub, encPub, isBot, isGuest, tier, addedAt, addedByMe } = contact;
+  return { uin, nick, signPub, encPub, isBot: Boolean(isBot), isGuest: Boolean(isGuest), tier, addedAt, ...(addedByMe ? { addedByMe: true } : {}) };
 }
 
 function toSyncMessage(msg) {
@@ -6994,7 +7045,8 @@ function requestOwnDeviceCatchUp() {
   for (const [peerUin, list] of Object.entries(state.chats)) {
     if (list.length >= 300) full[peerUin] = Number(list[0]?.ts || 0);
   }
-  sendToOwnDevices({ op: "sync-req", have, full, since }, { ephemeral: true });
+  // 群組資料一起帶去：兩邊互相補，不管誰比較舊
+  sendToOwnDevices({ op: "sync-req", have, full, since, groups: state.groups, peers: state.groupPeers }, { ephemeral: true });
 }
 
 async function answerOwnDeviceCatchUp(body) {
@@ -7067,6 +7119,7 @@ function applySyncedContact(peerUin, contact) {
     tier: TIER_ORDER.includes(contact.tier) ? contact.tier : "other",
     publicProfile: null,
     addedAt: Number(contact.addedAt) || Date.now(),
+    ...(contact.addedByMe ? { addedByMe: true } : {}),
     unread: 0
   };
   return true;
@@ -7159,7 +7212,7 @@ async function handleSelfSync(inner) {
       break;
     }
     case "groups": {
-      changed = mergeGroupsFrom(body.groups, body.peers);
+      changed = await mergeOwnDeviceGroups(body.groups, body.peers);
       if (isGroupId(activePeerUin) && !groupOf(activePeerUin)) {
         activePeerUin = null;
         switchNav("chat");
@@ -7187,6 +7240,7 @@ async function handleSelfSync(inner) {
       break;
     }
     case "sync-req": {
+      if (body.groups) changed = await mergeOwnDeviceGroups(body.groups, body.peers);
       const answer = () => answerOwnDeviceCatchUp(body);
       if (navigator.locks?.request) {
         // 同一瀏覽器開多個分頁時只由一個分頁回覆
