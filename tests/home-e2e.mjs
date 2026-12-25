@@ -4,7 +4,7 @@
  * 需要 TCQ_URL（由 tests/run-all.mjs 啟動）。設 TCQ_SHOT_DIR 會另存畫面截圖。
  */
 
-/* global document, innerWidth */
+/* global document, innerHeight, innerWidth */
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { chromium } from "playwright-core";
@@ -53,6 +53,28 @@ async function main() {
     await shot(phone, "h2-home-phone");
     await phone.goto(`${BASE}/${uin}`);
     const statusLine = phone.locator("#chat-peer-status-text");
+    await statusLine.waitFor(); // 等畫面出來再讀，不然會讀到 HTML 的預設字
+    const wide = await device({ viewport: { width: 1280, height: 720 } });
+    await wide.goto(`${BASE}/${uin}`);
+    await wide.locator("#chat-timeline").waitFor();
+    for (const p of [phone, wide]) {
+      const seen = await p.evaluate(() => {
+        const t = document.getElementById("chat-timeline");
+        const rows = Array.from({ length: 40 }, () => {
+          const r = document.createElement("article");
+          r.className = "msg-row in";
+          r.innerHTML = '<div class="msg-bubble">x</div>';
+          return r;
+        });
+        t.append(...rows);
+        const input = document.getElementById("composer-input").getBoundingClientRect();
+        const out = { inputInView: input.height > 0 && input.bottom <= innerHeight, scrolls: t.scrollHeight > t.clientHeight };
+        rows.forEach((r) => r.remove());
+        return out;
+      });
+      assert.deepEqual(seen, { inputInView: true, scrolls: true }, "對話很長時，輸入框要留在畫面上");
+    }
+    await wide.close();
     assert.equal(await statusLine.textContent(), "在線狀態不公開，直接傳訊息試試", "訪客不能看到「離線」");
     assert.equal(await phone.locator("#chat-peer-lamp").getAttribute("data-status"), "private");
     await shot(phone, "h2b-guest-chat");

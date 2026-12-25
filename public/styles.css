@@ -2545,7 +2545,7 @@ body:not(.home-peek) .d-top .d-back-chat,
 /* ---------- Chat Window ---------- */
 
 .chat-view {
-  flex: 1;
+  flex: none; /* 高度固定，訊息再多也只在中間捲動，標題和輸入框不會被擠出畫面 */
   display: flex;
   flex-direction: column;
   min-height: 0;
