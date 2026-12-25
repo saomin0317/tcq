@@ -1442,7 +1442,8 @@ function openPrivacyPolicyDrawer() {
       <h4>2. 運作所需的必要技術資料與自動清除時程</h4>
       <div class="kv-line"><span class="kv-key">門牌號碼與公鑰</span><span class="kv-val">保存於目錄供他人加密投遞與驗證簽章</span></div>
       <div class="kv-line"><span class="kv-key">即時連線路由</span><span class="kv-val">轉送當下需於記憶體識別收發編號，不留存歷史通聯日誌</span></div>
-      <div class="kv-line"><span class="kv-key">離線密封信箱</span><span class="kv-val">僅限正式號碼互傳，密文最長暫放 24 小時、收訖即刪</span></div>
+      <div class="kv-line"><span class="kv-key">小群組</span><span class="kv-val">群組名稱、名單與內容只存在成員的裝置，每則訊息替每位成員各加密一份。伺服器不知道是哪個群組，但看得出這是群組訊息，也可能從時間推測哪些號碼常一起聊</span></div>
+      <div class="kv-line"><span class="kv-key">離線密封信箱</span><span class="kv-val">僅限正式號碼互傳，密文最長暫放 24 小時、收訖即刪。寄給離線或隱身的人另留一筆打亂過的計數代碼（含大小與時間），用來限制則數，最多 24 小時</span></div>
       <div class="kv-line"><span class="kv-key">背景推播端點（選用）</span><span class="kv-val">開啟推播時儲存瀏覽器隨機推播網址以發送 0-byte 空訊號；關閉或失效（410）即刪</span></div>
       <div class="kv-line"><span class="kv-key">防灌號與訪客防洗版</span><span class="kv-val">不存明文 IP；加鹽網段雜湊於領號留 24 小時、訪客連線與寄信計次留 1～24 小時後排程自動清除</span></div>
       <div class="kv-line"><span class="kv-key">首頁人次</span><span class="kv-val">首頁、說明頁與「領號成功」各記一次給 Google Analytics（來源網站、瀏覽器），不含號碼；Google 會看到 IP，用來換算大概地區。關掉分頁編號就作廢。聊天畫面與號碼頁不記，也不載入 Google 的統計程式。瀏覽器開了「不要追蹤」就完全不送</span></div>

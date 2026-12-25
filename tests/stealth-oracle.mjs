@@ -218,10 +218,10 @@ async function main() {
       socks.delete(who);
       await sleep(150);
     };
-    const send = async (from, to) => {
+    const send = async (from, to, groupPass) => {
       const seal = await sealEnvelope({ senderIdentity: from, recipientId: to.uin, recipientEncPubX: to.encPub, packet: { kind: "note", body: { text: "x" } } });
       const reqId = `q${++n}`;
-      socks.get(from).send({ type: "relay", reqId, to: to.uin, ephemeral: false, seal });
+      socks.get(from).send({ type: "relay", reqId, to: to.uin, ephemeral: false, seal, ...(groupPass ? { groupPass } : {}) });
       return (await socks.get(from).waitFor((m) => m.type === "relay-ack" && m.reqId === reqId)).delivered;
     };
     /** 對兩個人各寄 times 則，回應要相同 */
@@ -239,6 +239,22 @@ async function main() {
       await editDb(sql);
       server = await startWrangler(dir);
       await Promise.all([...s.map((x) => on(x)), on(hidden, "invisible")]);
+    };
+    const passFrom = async (owner, sender) => {
+      const exp = Date.now() + 3600000;
+      return { exp, sig: await signText(`group-relay:${owner.uin}:${sender.uin}:${exp}`, owner.signPrivJwk) };
+    };
+    /** 群組訊息：同一批人對兩個人各寄 times 則 */
+    const bothGroup = async (from, times, expected, why) => {
+      const passes = [await passFrom(hidden, from), await passFrom(away, from)];
+      const got = { hidden: [], away: [] };
+      for (let i = 0; i < times; i++) {
+        got.hidden.push(await send(from, hidden, passes[0]));
+        got.away.push(await send(from, away, passes[1]));
+        await sleep(66);
+      }
+      assert.deepEqual(got.hidden, got.away, `${why}：隱身和離線的回應不同`);
+      assert.deepEqual([...new Set(got.hidden)], expected, why);
     };
     /** 收走信箱裡的信 */
     const collect = async (who) => {
@@ -288,6 +304,17 @@ async function main() {
     await later(NEXT_HOUR + DAY_LATER);
     await both(s[0], 1, ["queued"], "過了 24 小時");
     pass("ST-6. 24 小時後兩邊一起恢復");
+
+    await bothGroup(s[0], 101, ["queued", "quota_exceeded"], "群組第 101 則");
+    await Promise.all(s.slice(1, 5).map((x) => bothGroup(x, 100, ["queued"], "其他群友各 100 則")));
+    await bothGroup(s[5], 1, ["mailbox_full"], "群組信箱滿 500 則");
+    await both(s[5], 1, ["queued"], "群組滿了，一對一還能寄");
+    await later(NEXT_HOUR);
+    await bothGroup(s[0], 1, ["quota_exceeded"], "群組跨整點");
+    await bothGroup(s[5], 1, ["mailbox_full"], "群組跨整點仍滿");
+    assert.equal(await send(hidden, s[0]), "live");
+    assert.equal(await send(s[0], hidden, await passFrom(hidden, s[0])), "queued", "隱身的人在群裡說過話，那個人就能繼續傳");
+    pass("ST-7. 群組額度也分不出隱身與離線，而且不佔一對一");
     for (const w of socks.values()) await w.close();
   } finally {
     await stopWrangler(server);

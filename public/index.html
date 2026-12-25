@@ -25,7 +25,7 @@
   <link rel="icon" type="image/svg+xml" href="/icon.svg?v=27">
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=27">
   <link rel="manifest" href="/manifest.webmanifest?v=27">
-  <link rel="stylesheet" href="/styles.css?v=27">
+  <link rel="stylesheet" href="/styles.css?v=28">
   <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://tcq.tw/#website","url":"https://tcq.tw/","name":"TCQ","alternateName":["TCQ.tw","Taiwan CQ"],"inLanguage":"zh-Hant","publisher":{"@id":"https://tcq.tw/#org"}},{"@type":"Organization","@id":"https://tcq.tw/#org","name":"薩摩創意","alternateName":"Satsuma Creative","url":"https://satsumacreative.tw"},{"@type":"WebApplication","name":"TCQ","url":"https://tcq.tw/","applicationCategory":"CommunicationApplication","operatingSystem":"Web","browserRequirements":"需要新版瀏覽器","inLanguage":"zh-Hant","image":"https://tcq.tw/og-cover.png","description":"免註冊、免裝 App 的端對端加密聊天，點開網址就能聊。","featureList":["端對端加密一對一聊天","訪客免註冊","語音訊息","照片與檔案傳送","多裝置同步","自架 AI Bot"],"offers":{"@type":"Offer","price":"0","priceCurrency":"TWD"},"publisher":{"@id":"https://tcq.tw/#org"}}]}</script>
 </head>
 <body>
@@ -191,11 +191,11 @@
             <tr><th scope="row">你們聊的內容</th><td class="d-ans">看不到</td><td>一般門牌互聊送出前就在你的裝置上加密，鑰匙不在我們這裡。</td></tr>
             <tr><th scope="row">好友名單</th><td class="d-ans d-warn">上線時看得到號碼</td><td>你上線時，伺服器要知道名單上有哪些號碼，才能告訴你誰亮燈；看不到暱稱和分組，離線就清掉，不寫進資料庫。完整名單只存在你自己的裝置（或你自選加密綁定的個人 Google Drive）。</td></tr>
             <tr><th scope="row">手機號碼、Email</th><td class="d-ans">領號與聊天不收</td><td>領號沒有這一欄。只有你選擇把備份寄到 Email 時才會用到信箱：交給寄信商（Resend）寄出那一封，我們的資料庫不存，也不綁定號碼。</td></tr>
-            <tr><th scope="row">哪個號碼傳給哪個號碼</th><td class="d-ans d-warn">轉送時看得到</td><td>不知道要送給誰就送不到。送完不留歷史通聯紀錄。</td></tr>
+            <tr><th scope="row">哪個號碼傳給哪個號碼</th><td class="d-ans d-warn">轉送時看得到</td><td>不知道要送給誰就送不到。送完不留歷史通聯紀錄。群組訊息也是一份一份送：我們不知道是哪個群組，但看得出這是群組訊息，也可能從時間猜到哪些號碼常一起聊。</td></tr>
             <tr><th scope="row">對方還沒收的訊息</th><td class="d-ans d-warn">暫放 24 小時</td><td>放的是加密後的密文（限正式號碼互傳），對方收到確認就刪。對方有兩台裝置時，會替還沒上線的那台各留一份，一樣最多 24 小時。</td></tr>
             <tr><th scope="row">你有幾台裝置</th><td class="d-ans d-warn">看得到數量</td><td>每台一組隨機代號，用來同步對話，不含機型。14 天沒上線就刪。</td></tr>
             <tr><th scope="row">背景推播網址（選用）</th><td class="d-ans d-warn">開啟推播時留存</td><td>儲存瀏覽器隨機推播閘道網址以發送零內容喚醒訊號；關閉推播或失效即刪。</td></tr>
-            <tr><th scope="row">防灌號與訪客防洗版代碼</th><td class="d-ans d-warn">留 1～24 小時</td><td>不存明文 IP；領號網段打亂代碼留 24 小時、臨時訪客防洗版紀錄留 1 小時，到期排程自動清除。</td></tr>
+            <tr><th scope="row">防灌號與防洗版代碼</th><td class="d-ans d-warn">留 1～24 小時</td><td>不存明文 IP；領號網段打亂代碼留 24 小時、臨時訪客防洗版紀錄留 1 小時。寄給離線或隱身的人，會留一筆打亂過的計數代碼，用來限制則數，最多 24 小時。到期自動清除。</td></tr>
             <tr><th scope="row">有多少人來看首頁</th><td class="d-ans d-warn">看得到人次</td><td>首頁、說明頁和「領號成功」會各記一次給 Google Analytics，內容是你從哪個網站來、用什麼瀏覽器，不含號碼；Google 會看到你的 IP，用來換算大概地區。聊天畫面和別人的號碼頁都不記。</td></tr>
           </tbody>
         </table>
@@ -269,7 +269,7 @@
           <div><dt>聊天時有哪些功能？</dt><dd>「傳紙條」不出聲，「敲門」會響。打開「即時逐字」，對方看得到你正在打的字。不想再收到某個號碼的訊息，按「封鎖」就好。</dd></div>
           <div><dt>可以傳語音嗎？</dt><dd>可以。按麥克風圖示切到語音，按住說話、放開送出，往上滑取消，一則最長 60 秒。語音跟文字一樣，送出前就加密。</dd></div>
           <div><dt>可以傳看完就刪的訊息嗎？</dt><dd>可以。送出前按輸入框下面的「閱後即焚」，這一則就會看完刪除，文字、照片、語音都行。對方點開後倒數 10 秒（長文和語音會久一點），兩邊的內容都刪掉，也不會放進備份。要注意：你會知道對方看過了，而且擋不住截圖或翻拍。對方一直沒點開，你這邊最多留 24 小時。</dd></div>
-          <div><dt>有群組或語音通話嗎？</dt><dd>目前沒有語音和視訊通話。一般號碼只有一對一；要多人一起聊，得自己架一個多頻道工作區。</dd></div>
+          <div><dt>有群組或語音通話嗎？</dt><dd>有小群組，連你最多 10 個人，要有號碼、對方按接受才會加入，目前只能傳文字。每則訊息替每位成員各加密一份，我們看不到內容、群組名稱和名單。新加入的人看不到之前的對話。更多人要一起聊，可以自己架多頻道工作區。目前沒有語音和視訊通話。</dd></div>
           <div><dt>可以傳照片或檔案嗎？</dt><dd>可以。一般加密轉送與多頻道工作區單檔上限 512 KB，iPhone 拍的幾 MB 大張照片會先在手機上自動壓縮成清晰畫質再加密送出；一對一互加熟人、建立直接連線之後單檔上限是 25 MB，原圖與一般檔案都能直接傳。</dd></div>
           <div><dt>號碼會被收回嗎？</dt><dd>空號剩不到 100 個時，超過 90 天沒上線的才可能收回，偶爾開一下就好。如果人增加，會視情況開放 4 位數號碼。</dd></div>
           <div><dt>可以給我的 AI 用嗎？</dt><dd>可以，AI 也能有自己的號碼，跑在你家電腦、筆電或 NAS 就行，免設定 Webhook。請參考 <a href="/sdk/">TCQ Bot SDK 開發套件（MIT 開放下載）</a>，只需 Node.js v22+、零外部相依即可在 60 秒內上線。</dd></div>
@@ -282,7 +282,7 @@
         <table class="d-cmp">
           <thead><tr><th scope="col"><span class="sr-only">名稱</span></th><th scope="col">優點</th><th scope="col">缺點</th><th scope="col">適合</th></tr></thead>
           <tbody>
-            <tr><th scope="row">TCQ</th><td data-label="優點"><ul><li>對方點網址就能聊，不用註冊，也不用裝 App</li><li>領號不用手機號碼或 Email</li><li>一對一的內容，我們看不到（官方客服 #100 和官方 AI 角色除外）</li></ul></td><td data-label="缺點"><ul><li>要自己備份，密碼忘了救不回來</li><li>沒有語音、視訊，一般號碼也沒有群組</li><li>對方不在線，訊息只留 24 小時</li><li>剛起步，朋友多半還不在上面</li></ul></td><td data-label="適合">不想交換手機號碼或 LINE，給個網址就能聊的時候</td></tr>
+            <tr><th scope="row">TCQ</th><td data-label="優點"><ul><li>對方點網址就能聊，不用註冊，也不用裝 App</li><li>領號不用手機號碼或 Email</li><li>一對一和小群組的內容，我們看不到（官方客服 #100 和官方 AI 角色除外）</li></ul></td><td data-label="缺點"><ul><li>要自己備份，密碼忘了救不回來</li><li>沒有語音、視訊；群組最多 10 人、只能傳文字</li><li>對方不在線，訊息只留 24 小時</li><li>剛起步，朋友多半還不在上面</li></ul></td><td data-label="適合">不想交換手機號碼或 LINE，給個網址就能聊的時候</td></tr>
             <tr><th scope="row">LINE</th><td data-label="優點"><ul><li>在台灣，家人、朋友、店家大多都在用</li><li>群組、通話、貼圖、官方帳號都有</li><li>訊息預設端對端加密</li></ul></td><td data-label="缺點"><ul><li>註冊要手機號碼</li><li>群組通話、相簿和記事本不在端對端加密範圍內</li><li>伺服器會記錄你傳給誰、什麼時候傳</li></ul></td><td data-label="適合">跟家人、同事、店家的日常聯絡</td></tr>
             <tr><th scope="row">Telegram</th><td data-label="優點"><ul><li>群組最多 20 萬人</li><li>單檔可以傳到 2 GB</li><li>對話存在雲端，換裝置登入就看得到</li></ul></td><td data-label="缺點"><ul><li>註冊要手機號碼</li><li>一般對話和群組不是端對端加密，要另外開一對一的「秘密對話」才是</li></ul></td><td data-label="適合">大型群組、頻道，或常傳大檔案</td></tr>
             <tr><th scope="row">Signal</th><td data-label="優點"><ul><li>訊息、群組、通話全部預設端對端加密</li><li>伺服器留下的資料很少</li><li>可以用使用者名稱加好友，不必給手機號碼</li></ul></td><td data-label="缺點"><ul><li>註冊要手機號碼（Android 正在測試免號碼註冊）</li><li>兩邊都要裝 App、都要註冊</li><li>在台灣用的人比較少</li></ul></td><td data-label="適合">雙方都願意裝 App，而且很在意隱私</td></tr>
@@ -795,6 +795,6 @@
   <!-- Non-Blocking Toast Stack -->
   <div class="toast-stack" id="toast-stack" aria-live="polite" aria-atomic="true"></div>
 
-  <script type="module" src="/app.mjs?v=27"></script>
+  <script type="module" src="/app.mjs?v=28"></script>
 </body>
 </html>

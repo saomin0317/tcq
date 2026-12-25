@@ -294,6 +294,39 @@ async function earlyMessage(device) {
   pass("GA-7. 舊名單不能把已入群的人打回受邀");
 }
 
+async function fullGroup(device) {
+  const o = await register("群主");
+  const others = [];
+  for (let i = 0; i < 10; i++) others.push(await register(`友${i}`));
+  const page = await device("滿員");
+  await login(page, o, await vaultFor(o, { friends: others }));
+  const socks = await Promise.all(others.map(connect));
+  await page.locator(".group-create-btn").click();
+  await page.locator("#group-name-input").fill("滿員群");
+  const boxes = page.locator(".group-pick input");
+  for (let i = 0; i < 10; i++) await boxes.nth(i).check();
+  const submit = page.locator('[data-role="group-create"] button[type="submit"]');
+  await submit.click();
+  await page.getByText("群組最多 10 個人").waitFor();
+  await page.locator(".group-pick", { hasText: `#${others[9].uin}` }).locator("input").uncheck();
+  await submit.click();
+  const nine = others.slice(0, 9);
+  await Promise.all(nine.map(async (m, i) => {
+    let invite;
+    for (let t = 0; t < 80 && !invite; t++) {
+      invite = (await socks[i].opened("group-invite"))[0];
+      if (!invite) await sleep(100);
+    }
+    await socks[i].send(o, "group-accept", { gid: invite.body.gid, iid: invite.body.roster[m.uin].iid, passes: {} });
+  }));
+  await page.locator("#chat-peer-status-text", { hasText: "10 人" }).waitFor();
+  for (const t of ["第一句", "第二句", "第三句"]) await say(page, t);
+  await page.waitForFunction(() => [...document.querySelectorAll(".msg-row.out .msg-meta")].filter((el) => /已加密送出/.test(el.textContent)).length === 3);
+  for (const sock of socks.slice(0, 9)) assert.deepEqual((await sock.opened("group-msg")).map((p) => p.body.text).sort(), ["第一句", "第三句", "第二句"].sort());
+  assert.equal((await socks[9].opened("group-msg")).length, 0);
+  pass("GA-8. 10 人滿員：第 11 個人邀不進來，連傳三則 9 個人都收到");
+}
+
 async function main() {
   const executablePath = [process.env.CHROME_PATH, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"].find((p) => p && existsSync(p));
   const browser = await chromium.launch(executablePath ? { executablePath, headless: true } : { channel: "chrome", headless: true });
@@ -304,7 +337,7 @@ async function main() {
     return page;
   };
   try {
-    const failed = (await Promise.allSettled([pinnedKeys, stealthRenew, staleOwnerDevice, invites, earlyMessage].map((run) => run(device)))).filter((r) => r.status === "rejected");
+    const failed = (await Promise.allSettled([pinnedKeys, stealthRenew, staleOwnerDevice, invites, earlyMessage, fullGroup].map((run) => run(device)))).filter((r) => r.status === "rejected");
     for (const f of failed) console.error("群組攻擊測試未通過：", f.reason);
     assert.equal(failed.length, 0, `${failed.length} 組未通過`);
     assert.deepEqual(errors, []);
