@@ -345,6 +345,16 @@ export class TcqHub extends DurableObject {
         cnt INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (pair_tag, hour_bucket)
       );
+      -- 對方不公開在線時，每寄一則就佔一格，留滿 24 小時；真離線和隱身用同一份帳
+      CREATE TABLE IF NOT EXISTS mailbox_slots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        to_uin TEXT NOT NULL,
+        pair_tag TEXT NOT NULL,
+        chars INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        answered INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_slots_to ON mailbox_slots(to_uin, pair_tag);
       CREATE TABLE IF NOT EXISTS used_http_sigs (
         sig_hash TEXT PRIMARY KEY,
         expires_at INTEGER NOT NULL
@@ -456,6 +466,7 @@ export class TcqHub extends DurableObject {
   purgeExpiredRecords(now = Date.now()) {
     const curHour = Math.floor(now / (60 * 60 * 1000));
     this.sql.exec(`DELETE FROM sealed_mailbox WHERE created_at < ?`, now - MAILBOX_TTL_MS);
+    this.sql.exec(`DELETE FROM mailbox_slots WHERE created_at < ?`, now - MAILBOX_TTL_MS);
     this.sql.exec(`DELETE FROM mailbox_hourly_quota WHERE hour_bucket < ?`, curHour - 1);
     this.sql.exec(`DELETE FROM pow_challenges WHERE expires_at < ?`, now);
     this.sql.exec(`DELETE FROM ip_reg_log WHERE created_at < ?`, now - 24 * 60 * 60 * 1000);
@@ -463,6 +474,51 @@ export class TcqHub extends DurableObject {
     this.sql.exec(`DELETE FROM used_http_sigs WHERE expires_at < ?`, now);
     this.sql.exec(`DELETE FROM email_rate_log WHERE created_at < ?`, now - 24 * 60 * 60 * 1000);
     this.sql.exec(`DELETE FROM devices WHERE last_seen < ?`, now - DEVICE_STALE_MS);
+  }
+
+  /**
+   * 寄給不公開在線的人之前先問：回傳拒絕原因，可以寄就回傳 null。
+   * 真離線和隱身都只看這裡。不能只數信箱裡的信：隱身的人會馬上收走，一比就知道他在線。
+   */
+  offlineMailRefusal(to, pairTag, now) {
+    const cutoff = now - MAILBOX_TTL_MS;
+    const count = (query, ...args) => Number(this.sql.exec(query, ...args).toArray()[0]?.c || 0);
+    const fromSender = Math.max(
+      count(`SELECT COUNT(*) AS c FROM mailbox_slots WHERE to_uin = ? AND pair_tag = ? AND answered = 0 AND created_at >= ?`, to, pairTag, cutoff),
+      count(`SELECT COUNT(*) AS c FROM sealed_mailbox WHERE to_uin = ? AND pair_tag = ? AND is_copy = 0 AND created_at >= ?`, to, pairTag, cutoff)
+    );
+    const thisHour = count(
+      `SELECT cnt AS c FROM mailbox_hourly_quota WHERE pair_tag = ? AND hour_bucket = ?`,
+      pairTag,
+      Math.floor(now / (60 * 60 * 1000))
+    );
+    if (fromSender >= MAX_MAILBOX_PER_SENDER_IN_BOX || thisHour >= MAX_OFFLINE_PER_SENDER_PER_HOUR) return "quota_exceeded";
+    const total = Math.max(
+      count(
+        `SELECT SUM(MIN(n, ${MAX_MAILBOX_PER_SENDER_IN_BOX})) AS c FROM
+           (SELECT COUNT(*) AS n FROM mailbox_slots WHERE to_uin = ? AND created_at >= ? GROUP BY pair_tag)`,
+        to,
+        cutoff
+      ),
+      count(`SELECT COUNT(*) AS c FROM sealed_mailbox WHERE to_uin = ? AND is_copy = 0 AND created_at >= ?`, to, cutoff)
+    );
+    return total >= MAX_MAILBOX_PER_UIN ? "mailbox_full" : null;
+  }
+
+  chargeOfflineMail(to, pairTag, chars, now) {
+    this.sql.exec(
+      `INSERT INTO mailbox_hourly_quota (pair_tag, hour_bucket, cnt) VALUES (?, ?, 1)
+       ON CONFLICT(pair_tag, hour_bucket) DO UPDATE SET cnt = cnt + 1`,
+      pairTag,
+      Math.floor(now / (60 * 60 * 1000))
+    );
+    this.sql.exec(`INSERT INTO mailbox_slots (to_uin, pair_tag, chars, created_at) VALUES (?, ?, ?, ?)`, to, pairTag, chars, now);
+  }
+
+  /** from 傳了訊息給 to：to 已經知道他在，之前寄給 from 的不再佔 to 的額度（總數照算，免得第三人看出來） */
+  async releaseAnsweredSlots(from, to) {
+    const tag = await this.hashSenderRecipientPair(to, from);
+    this.sql.exec(`UPDATE mailbox_slots SET answered = 1 WHERE to_uin = ? AND pair_tag = ? AND answered = 0`, from, tag);
   }
 
   /** 登記這台裝置並回傳此門牌的有效裝置數；新裝置會補上尚未被任何裝置取走的離線信 */
@@ -1044,6 +1100,8 @@ export class TcqHub extends DurableObject {
     if (!prevPublic || !nextPublic || prevPublic.key === nextPublic.key) {
       return;
     }
+    // 公開上線了，大家都看得到，佔的格子才歸還
+    if (nextPublic.status !== "offline") this.sql.exec(`DELETE FROM mailbox_slots WHERE to_uin = ?`, uin);
 
     const payload = JSON.stringify({
       type: "presence-update",
@@ -1170,7 +1228,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.20.1",
+        version: "0.20.2",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,
@@ -1331,6 +1389,7 @@ export class TcqHub extends DurableObject {
       for (const u of released) {
         this.sql.exec(`DELETE FROM accounts WHERE uin = ?`, u);
         this.sql.exec(`DELETE FROM sealed_mailbox WHERE to_uin = ?`, u);
+        this.sql.exec(`DELETE FROM mailbox_slots WHERE to_uin = ?`, u);
         this.sql.exec(`DELETE FROM push_subscriptions WHERE uin = ?`, u);
         this.sql.exec(`DELETE FROM devices WHERE uin = ?`, u);
       }
@@ -2671,8 +2730,11 @@ export class TcqHub extends DurableObject {
         }
       }
 
-      // R3 Low #7: When an unauthorized Citizen (without `vipPass`) sends a non-ephemeral message to an INVISIBLE Citizen,
-      // charge the EXACT same hourly/box quota (10/hr) as an offline target so even an 11-message burst returns `quota_exceeded` identically!
+      const refuse = (reason) => {
+        if (msg.reqId) ws.send(JSON.stringify({ type: "relay-ack", reqId: msg.reqId, to, delivered: reason }));
+      };
+      // 隱身的人雖然馬上收得到，額度照離線信箱算，寄件人看到的回應才會跟真離線一樣
+      let charged = false;
       if (
         att.mode === "citizen" &&
         isTargetInvisible &&
@@ -2681,39 +2743,12 @@ export class TcqHub extends DurableObject {
         classifyPeerId(to) === "citizen"
       ) {
         const now = Date.now();
-        const curHour = Math.floor(now / (60 * 60 * 1000));
         const pairTag = await this.hashSenderRecipientPair(att.id, to);
-        this.sql.exec(`DELETE FROM mailbox_hourly_quota WHERE hour_bucket < ?`, curHour - 1);
-
-        const senderInBox =
-          this.sql.exec(
-            `SELECT COUNT(*) AS c FROM sealed_mailbox WHERE to_uin = ? AND pair_tag = ? AND is_copy = 0`,
-            to,
-            pairTag
-          ).toArray()[0]?.c || 0;
-        const qRow = this.sql.exec(
-          `SELECT cnt FROM mailbox_hourly_quota WHERE pair_tag = ? AND hour_bucket = ?`,
-          pairTag,
-          curHour
-        ).toArray()[0];
-        const sentThisHour = Number(qRow?.cnt || 0);
-
-        if (
-          Number(senderInBox) >= MAX_MAILBOX_PER_SENDER_IN_BOX ||
-          sentThisHour >= MAX_OFFLINE_PER_SENDER_PER_HOUR
-        ) {
-          if (msg.reqId) {
-            ws.send(JSON.stringify({ type: "relay-ack", reqId: msg.reqId, to, delivered: "quota_exceeded" }));
-          }
-          return;
-        }
-
-        this.sql.exec(
-          `INSERT INTO mailbox_hourly_quota (pair_tag, hour_bucket, cnt) VALUES (?, ?, 1)
-           ON CONFLICT(pair_tag, hour_bucket) DO UPDATE SET cnt = cnt + 1`,
-          pairTag,
-          curHour
-        );
+        const refusal = this.offlineMailRefusal(to, pairTag, now);
+        if (refusal) return refuse(refusal);
+        this.chargeOfflineMail(to, pairTag, sealStr.length, now);
+        charged = true;
+        await this.scheduleCleanupAlarm(15 * 60 * 1000);
       }
 
       let deliveredLive = false;
@@ -2751,6 +2786,7 @@ export class TcqHub extends DurableObject {
       // 1. Temporary Guests ALWAYS receive identical `delivered: "accepted"` whether target is online, invisible, or offline!
       // 2. When target is INVISIBLE, Citizens receive the EXACT SAME ack as if target were offline (`"queued"` for non-ephemeral, `"dropped"` for ephemeral) while message still delivers silently in background!
       if (deliveredLive) {
+        if (att.mode === "citizen" && classifyPeerId(to) === "citizen") await this.releaseAnsweredSlots(att.id, to);
         if (!msg.ephemeral && att.mode === "citizen" && classifyPeerId(to) === "citizen" && this.getDeviceIds(to).length > 1) {
           const copyTag = await this.hashSenderRecipientPair(att.id, to);
           if (this.queueCopiesForAbsentDevices(to, sealStr, copyTag) > 0) {
@@ -2790,54 +2826,12 @@ export class TcqHub extends DurableObject {
         const exists = this.sql.exec(`SELECT 1 FROM accounts WHERE uin = ?`, to).toArray()[0];
         if (exists) {
           const now = Date.now();
-          const curHour = Math.floor(now / (60 * 60 * 1000));
           const pairTag = await this.hashSenderRecipientPair(att.id, to);
-
-          // 1. Per-sender share cap inside recipient's 50-slot box (max 10 slots per sender so 1 user can NEVER fill all 50 slots!)
-          const senderInBox =
-            this.sql.exec(
-              `SELECT COUNT(*) AS c FROM sealed_mailbox WHERE to_uin = ? AND pair_tag = ? AND is_copy = 0`,
-              to,
-              pairTag
-            ).toArray()[0]?.c || 0;
-          if (Number(senderInBox) >= MAX_MAILBOX_PER_SENDER_IN_BOX) {
-            if (msg.reqId) {
-              ws.send(JSON.stringify({ type: "relay-ack", reqId: msg.reqId, to, delivered: "quota_exceeded" }));
-            }
-            return;
+          if (!charged) {
+            const refusal = this.offlineMailRefusal(to, pairTag, now);
+            if (refusal) return refuse(refusal);
+            this.chargeOfflineMail(to, pairTag, sealStr.length, now);
           }
-
-          // 2. Persistent SQLite hourly quota (max 10/hr, survives hibernation!)
-          this.sql.exec(`DELETE FROM mailbox_hourly_quota WHERE hour_bucket < ?`, curHour - 1);
-          const qRow = this.sql.exec(
-            `SELECT cnt FROM mailbox_hourly_quota WHERE pair_tag = ? AND hour_bucket = ?`,
-            pairTag,
-            curHour
-          ).toArray()[0];
-          const sentThisHour = Number(qRow?.cnt || 0);
-          if (sentThisHour >= MAX_OFFLINE_PER_SENDER_PER_HOUR) {
-            if (msg.reqId) {
-              ws.send(JSON.stringify({ type: "relay-ack", reqId: msg.reqId, to, delivered: "quota_exceeded" }));
-            }
-            return;
-          }
-
-          // 3. Total mailbox capacity check (never evict older messages)
-          const currentBoxCount =
-            this.sql.exec(`SELECT COUNT(*) AS c FROM sealed_mailbox WHERE to_uin = ? AND is_copy = 0`, to).toArray()[0]?.c || 0;
-          if (Number(currentBoxCount) >= MAX_MAILBOX_PER_UIN) {
-            if (msg.reqId) {
-              ws.send(JSON.stringify({ type: "relay-ack", reqId: msg.reqId, to, delivered: "mailbox_full" }));
-            }
-            return;
-          }
-
-          this.sql.exec(
-            `INSERT INTO mailbox_hourly_quota (pair_tag, hour_bucket, cnt) VALUES (?, ?, 1)
-             ON CONFLICT(pair_tag, hour_bucket) DO UPDATE SET cnt = cnt + 1`,
-            pairTag,
-            curHour
-          );
           // 多裝置時正本指定給最近上線的那台，其餘裝置各存一份副本；單一裝置維持不指定
           const toDevices = this.getDeviceIds(to);
           const primaryDevice = toDevices.length > 1 ? toDevices[0] : "";
@@ -2852,6 +2846,7 @@ export class TcqHub extends DurableObject {
           if (primaryDevice) {
             this.queueCopiesForAbsentDevices(to, sealStr, pairTag, { skip: [primaryDevice] });
           }
+          await this.releaseAnsweredSlots(att.id, to);
           await this.scheduleCleanupAlarm(15 * 60 * 1000);
           this.ctx.waitUntil(
             this.triggerWakePushForUin(to, { source: "citizen", allowLocalLoopback: isLoopbackWs })
