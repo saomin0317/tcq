@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { chromium } from "playwright-core";
-import { PersonaBot, readClientContext } from "../src/builtin-bot.mjs";
+import { CONCIERGE_TWIN, PersonaBot, readClientContext } from "../src/builtin-bot.mjs";
 import { AQ_QUESTIONS } from "../src/aq-questions.mjs";
 import { loadLive, readBoard, readFeed } from "../src/live-source.mjs";
 import { PERSONAS, SIDE_PERSONAS, dailyQuiz, drawTarot, drawnCards, quizState } from "../src/personas.mjs";
@@ -35,6 +35,9 @@ function checkSpecs() {
     assert.ok(p.profile.unlisted && !p.profile.channel);
     assert.match(p.systemPrompt([{ role: "user", text: "嗨" }]), /1925/);
   }
+  const twin = CONCIERGE_TWIN.systemPrompt();
+  assert.ok(/1925/.test(twin) && twin.includes("門牌 #680") && !twin.includes("#100"), "客服分身要認得自己的號碼");
+  assert.ok(CONCIERGE_TWIN.profile.unlisted && ![...PERSONAS, ...SIDE_PERSONAS].some((p) => p.uin === CONCIERGE_TWIN.uin));
   assert.equal(RELATIVE_TAROT.length, 78);
   assert.equal(new Set(drawTarot(3).map((d) => d.card.name)).size, 3);
   const old = drawnCards([
@@ -336,8 +339,30 @@ async function main() {
     pass("P-7. 520：角色先開口、標明 AI、能對話，不出現在開拓廣場");
   };
 
+  const twinFlow = async () => {
+    const { uin, profile } = CONCIERGE_TWIN;
+    const listed = await (await fetch(`${BASE}/api/plaza`)).json();
+    assert.ok(!listed.bots.some((b) => b.uin === uin), "分身不列在開拓廣場");
+    assert.equal((await (await fetch(`${BASE}/api/check-uin/${uin}`)).json()).available, false);
+    const phone = await device({ viewport: { width: 375, height: 740 }, isMobile: true, hasTouch: true });
+    await phone.goto(`${BASE}/${uin}`);
+    await phone.locator(".persona-hello", { hasText: "我是 TCQ 客服" }).waitFor();
+    assert.match(await phone.locator(".chat-security-note").innerText(), /AI/);
+    assert.equal(await phone.locator(".persona-starters .action-chip").count(), profile.starters.length);
+    await shot(phone, "p10-twin-open");
+    await phone.locator("#composer-input").fill("/privacy");
+    await phone.locator("#btn-send-note").click();
+    const rows = phone.locator("#chat-timeline .msg-row.in:not(.persona-hello)");
+    await rows.filter({ hasText: "端對端加密即時自檢報告" }).filter({ hasText: "短期暫存" }).waitFor();
+    const text = await rows.first().innerText();
+    assert.ok(text.includes("#680") && !text.includes("#100"), "分身不能自稱 #100");
+    await phone.locator(".action-chip", { hasText: "換手機怎麼辦？" }).waitFor();
+    await shot(phone, "p11-twin-reply");
+    pass("P-8. 680 客服分身：先開口、標明 AI、講自己的號碼，不出現在開拓廣場");
+  };
+
   try {
-    await Promise.all([guestFlow(), citizenFlow(), linkFlow(), sideFlow()]);
+    await Promise.all([guestFlow(), citizenFlow(), linkFlow(), sideFlow(), twinFlow()]);
     assert.deepEqual(errors, []);
     console.log("\n✅ AI 角色全部通過\n");
   } finally {

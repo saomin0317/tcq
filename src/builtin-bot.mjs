@@ -204,13 +204,42 @@ const CONCIERGE = {
   systemPrompt: () => SYSTEM_PROMPT
 };
 
+const asTwin = (text) => text.replaceAll("#100", "#680").replaceAll("builtin_bot_100_keys", "builtin_bot_680_keys");
+
+/** #680 是宣傳片裡秀的號碼：同一套客服知識換個門牌，額度跟 #100 分開；不列在開拓廣場 */
+export const CONCIERGE_TWIN = {
+  uin: "680",
+  statusText: "24 小時都在",
+  actions: ["怎麼領自己的號碼？", "閱後即焚怎麼用？", "換手機怎麼辦？"].map((q) => ({ label: q, prompt: q })),
+  profile: {
+    nick: "TCQ 客服",
+    bio: "TCQ 怎麼用，直接問。",
+    tags: ["官方客服"],
+    house: true,
+    unlisted: true,
+    starters: ["怎麼領自己的號碼？", "朋友要先註冊嗎？", "你們看得到我跟朋友聊什麼嗎？"],
+    hello: "嗨，我是 TCQ 客服。你剛剛點開網址，就已經在聊了。想問什麼直接打。"
+  },
+  systemPrompt: () =>
+    [
+      asTwin(SYSTEM_PROMPT),
+      "",
+      "【這個門牌】",
+      "• #680 是 TCQ 宣傳片裡示範用的號碼，跟主要客服 https://tcq.tw/100 是同一套 AI 客服。來這裡的人多半剛看完影片、第一次用，先用一兩句白話回答，不要一次塞滿功能。",
+      "• 對方打開這頁時，已經看到你說的第一句：「嗨，我是 TCQ 客服。你剛剛點開網址，就已經在聊了。想問什麼直接打。」接著聊，不要重複，也不要重新自我介紹。",
+      "• 想領號碼：到 https://tcq.tw/#get 挑 100 到 999 還沒人領的號碼，不用手機號碼。#680 是官方號碼，不能領。朋友點開你的網址就能聊，不用註冊；兩邊都領了號，對方不在線時才能留言，最長放 24 小時；只要有一邊沒領號，就要雙方同時在線才收得到。",
+      "• 對方透露想自殺、自傷或正遭受暴力：這時不受服務範圍限制，先認真關心，請他打 1925 安心專線（24 小時、免費）；有立即危險打 110 或 119；家暴、性侵打 113。"
+    ].join("\n"),
+  guideText: asTwin
+};
+
 export class BuiltinConciergeBot {
   constructor(hub, spec = CONCIERGE) {
     this.hub = hub;
     this.spec = spec;
     this.uin = spec.uin;
     this.keysMeta = `builtin_bot_${spec.uin}_keys`;
-    this.actions = DEFAULT_ACTIONS;
+    this.actions = spec.actions || DEFAULT_ACTIONS;
     this.keys = null;
     this.guestTofu = new Map(); // guestId -> signPub (LRU 500)
     this.peerHistories = new Map(); // senderKey -> [{ role, text }] (LRU 300)
@@ -363,7 +392,7 @@ export class BuiltinConciergeBot {
   }
 
   _llmBudget() {
-    return { key: "builtin_100_llm_budget", max: Math.max(1, Number(this.hub.env.TCQ_DAILY_LLM_BUDGET) || 300) };
+    return { key: `builtin_${this.uin}_llm_budget`, max: Math.max(1, Number(this.hub.env.TCQ_DAILY_LLM_BUDGET) || 300) };
   }
 
   _consumeDailyLlmBudget() {
@@ -702,7 +731,7 @@ export class BuiltinConciergeBot {
       clean === "/workspace" ||
       clean === "/features"
     ) {
-      const guide = buildSmartGuideReply(inner, safeText);
+      const guide = this._guideReply(inner, safeText);
       await this._streamSealedReply(
         inner.from,
         inner.fromEncPub,
@@ -715,14 +744,15 @@ export class BuiltinConciergeBot {
     const hasGemini = Boolean(String(this.hub.env.GEMINI_API_KEY || "").trim());
     if (hasGemini && safeText.trim() && this._consumeDailyLlmBudget()) {
       try {
-        const hist = this._appendHistory(senderKey, "user", safeText);
+        const ctx = readClientContext(inner.body?.ctx);
+        const hist = ctx ? [...ctx, { role: "user", text: safeText }] : this._appendHistory(senderKey, "user", safeText);
         const replyText = await this._streamSealedReply(
           inner.from,
           inner.fromEncPub,
           this._streamGemini(hist),
           this.actions
         );
-        this._appendHistory(senderKey, "assistant", replyText);
+        if (!ctx) this._appendHistory(senderKey, "assistant", replyText);
         return;
       } catch (err) {
         console.error(`[bot-${this.uin}] 備用也失敗，回罐頭訊息`, err?.name, String(err?.message || "").slice(0, 160));
@@ -731,13 +761,18 @@ export class BuiltinConciergeBot {
       }
     }
 
-    const guide = buildSmartGuideReply(inner, safeText);
+    const guide = this._guideReply(inner, safeText);
     await this._streamSealedReply(
       inner.from,
       inner.fromEncPub,
       this._chunkLocalText(guide.text),
       guide.actions
     );
+  }
+
+  _guideReply(inner, text) {
+    const guide = buildSmartGuideReply(inner, text);
+    return this.spec.guideText ? { actions: this.actions, text: this.spec.guideText(guide.text) } : guide;
   }
 
   async *_chunkLocalText(text) {
@@ -909,4 +944,8 @@ export class PersonaBot extends BuiltinConciergeBot {
   }
 }
 
-export const createPersonaBots = (hub) => new Map([...PERSONAS, ...SIDE_PERSONAS].map((p) => [p.uin, new PersonaBot(hub, p)]));
+export const createHouseBots = (hub) =>
+  new Map([
+    [CONCIERGE_TWIN.uin, new BuiltinConciergeBot(hub, CONCIERGE_TWIN)],
+    ...[...PERSONAS, ...SIDE_PERSONAS].map((p) => [p.uin, new PersonaBot(hub, p)])
+  ]);
