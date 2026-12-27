@@ -146,8 +146,19 @@ async function showQr(page) {
 
 async function readCode(page) {
   const el = page.locator('.devlink-code[data-role="code"]');
+  // 新裝置要先自己按下去才開始配對
+  const go = page.locator('.drawer-section [data-role="go"]');
+  await Promise.race([el.waitFor({ state: "visible", timeout: 10000 }), go.waitFor({ state: "visible", timeout: 10000 })]).catch(() => {});
+  if (!(await el.isVisible()) && (await go.isVisible())) await go.click();
   await el.waitFor({ state: "visible", timeout: 10000 });
   return (await el.textContent()).replace(/\D/g, "");
+}
+
+async function confirmJoin(page, uin) {
+  const box = page.locator('[data-role="join-confirm"]');
+  await box.waitFor({ state: "visible", timeout: 15000 });
+  if (uin) assert.equal(await box.locator('[data-role="uin"]').textContent(), String(uin), "確認畫面要寫出即將登入的號碼");
+  await box.locator('[data-role="join-yes"]').click();
 }
 
 async function enterCode(page, code) {
@@ -219,6 +230,11 @@ async function main() {
       await shot(pc.page, "3-pc-wrong");
       assert.equal((await readState(pc.page)).signPub, before.signPub, "數字錯誤時不得換鑰或傳資料");
       await enterCode(pc.page, code);
+      await phone.page.locator('[data-role="join-confirm"]').waitFor({ state: "visible", timeout: 15000 });
+      assert.ok(await phone.page.evaluate(() => document.getElementById("workspace").classList.contains("hidden")), "按下確認前，新裝置不得已經登入");
+      await assertNoOverflow(phone.page, "手機確認畫面");
+      await shot(phone.page, "4a-phone-confirm");
+      await confirmJoin(phone.page, me.uin);
       await connected(phone.page, me.uin);
       await pc.page.getByText("新裝置已登入").waitFor({ timeout: 10000 });
       await shot(pc.page, "4-pc-done");
@@ -322,6 +338,7 @@ async function main() {
       const url = await showQr(pc.page);
       await tablet.page.goto(url);
       await enterCode(pc.page, await readCode(tablet.page));
+      await confirmJoin(tablet.page, me.uin);
       await connected(tablet.page, me.uin);
       const key = (await readState(tablet.page)).signPub;
       await waitState(phone.page, (s) => s.signPub === key && !s.pending, "手機應自動換成新鑰");
@@ -336,6 +353,7 @@ async function main() {
       const url2 = await showQr(pc.page);
       await four.page.goto(url2);
       await enterCode(pc.page, await readCode(four.page));
+      await confirmJoin(four.page, me.uin);
       await connected(four.page, me.uin);
       await tablet.page.goto(BASE);
       await tablet.page.getByText("這台的金鑰已失效").first().waitFor({ timeout: 10000 });
@@ -345,6 +363,7 @@ async function main() {
       await tablet.page.goto(url3);
       await tablet.page.getByText("我知道，繼續").click();
       await enterCode(pc.page, await readCode(tablet.page));
+      await confirmJoin(tablet.page, me.uin);
       await connected(tablet.page, me.uin);
       assert.ok(has(friend.uin, "三台都收到嗎", "in")(await readState(tablet.page)), "重掃後原本對話應還在");
       const latest = (await readState(pc.page)).signPub;
@@ -378,6 +397,17 @@ async function main() {
       assert.equal((await linkSocketResult(await linkRoomId(parseLinkText(url)))).reason, "not_found", "關掉畫面後 QR 應失效");
       assert.equal((await linkSocketResult(await linkRoomId((await generateLinkKeyPair()).pub))).reason, "not_found");
 
+      // 收完資料後按「不是我的」：這台不登入，原裝置看到連線中斷
+      url = await showQr(pc.page);
+      await other.page.goto(url);
+      const code2 = await readCode(other.page);
+      await enterCode(pc.page, code2);
+      await other.page.locator('[data-role="join-no"]').click();
+      await other.page.getByText("已取消，這台沒有登入任何號碼").waitFor();
+      assert.ok(await other.page.evaluate(() => document.getElementById("workspace").classList.contains("hidden")), "取消後不得登入");
+      await pc.page.getByText("中斷了連線").waitFor({ timeout: 10000 });
+      await closeDrawer(pc.page);
+
       url = await showQr(pc.page);
       await other.page.goto(BASE);
       await other.page.locator('a[href="#login"]').first().click();
@@ -386,6 +416,7 @@ async function main() {
       await other.page.locator("#link-restore-input").fill(url);
       await other.page.locator("#form-link-restore button").click();
       await enterCode(pc.page, await readCode(other.page));
+      await confirmJoin(other.page, me.uin);
       await connected(other.page, me.uin);
       await other.ctx.close();
     });

@@ -7705,7 +7705,11 @@ async function openJoinDeviceDrawer(hostPub) {
       );
       return;
     }
-    startJoinSession(sec, hostPub);
+    // 沒號碼的人也要自己按下去才開始：別人傳來的連結，點開不該直接配對
+    showStart(
+      `<p>要把你另一台裝置上的號碼，登入到這台嗎？</p><p class="field-hint">這個連結應該是你自己從另一台裝置拿來的。如果是別人傳給你的，請直接關掉。</p>`,
+      "在這裡登入"
+    ).addEventListener("click", () => startJoinSession(sec, hostPub));
   });
 }
 
@@ -7753,6 +7757,30 @@ async function startJoinSession(sec, hostPub) {
 
         const payload = joinLinkChunks(chunks);
         const targetId = String(payload?.state?.identity?.id || "");
+        // 寫入前再問一次：對方送來的可能不是自己的號碼（有人拿自己的號碼騙你登入，之後就讀得到你的對話）
+        statusEl.textContent = `資料收到了。即將在這台登入 #${targetId}。`;
+        const ask = document.createElement("div");
+        ask.dataset.role = "join-confirm";
+        ask.innerHTML = `<p class="field-hint">#<span data-role="uin"></span> 是你自己的號碼才繼續。不是的話請按取消，這台不會留下任何資料。</p>
+          <div class="devlink-actions">
+            <button type="button" class="btn btn-primary" data-role="join-yes">是我的號碼，登入</button>
+            <button type="button" class="btn" data-role="join-no">不是我的，取消</button>
+          </div>`;
+        ask.querySelector('[data-role="uin"]').textContent = targetId;
+        sec.appendChild(ask);
+        const agreed = await new Promise((resolve) => {
+          ask.querySelector('[data-role="join-yes"]').addEventListener("click", () => resolve(true));
+          ask.querySelector('[data-role="join-no"]').addEventListener("click", () => resolve(false));
+        });
+        ask.remove();
+        if (!agreed) {
+          chunks.length = 0;
+          link.done();
+          link.sock.close();
+          fail("已取消，這台沒有登入任何號碼。");
+          return;
+        }
+        statusEl.textContent = "正在登入...";
         const saved = await dbGet(DB_KEY_CITIZEN);
         const local = saved?.identity?.id === targetId ? saved : null;
         linkSession = null; // 登入流程會關閉抽屜，不要連帶切斷配對連線
