@@ -240,6 +240,94 @@ async function runSuite(baseUrl) {
       `[PASS] B-1. 救援包還原登入 → 重新整理後維持登入與連線且零 JS 例外 (${Date.now() - t1}ms) — 門牌 #${admin.uin} 重整正常`
     );
 
+    // 1b. Safari 的毛病：含 X25519 金鑰的資料讀回來整筆是空的。模擬這個毛病，重新整理後仍要維持登入
+    const t1b = Date.now();
+    const safari = await registerCitizenWithVault(baseUrl, "蘋果手機", passphrase);
+    const safariCtx = await browser.newContext();
+    await safariCtx.addInitScript(() => {
+      const hasX25519 = (v, d = 0) =>
+        Boolean(v) && typeof v === "object" && d < 5 &&
+        (v instanceof CryptoKey
+          ? v.algorithm?.name === "X25519"
+          : !ArrayBuffer.isView(v) && Object.entries(v).some(([k, x]) => k !== "chats" && hasX25519(x, d + 1)));
+      const { IDBObjectStore, IDBRequest } = globalThis;
+      const realGet = IDBObjectStore.prototype.get;
+      IDBObjectStore.prototype.get = function (...args) {
+        const req = realGet.apply(this, args);
+        const real = Object.getOwnPropertyDescriptor(IDBRequest.prototype, "result").get;
+        Object.defineProperty(req, "result", {
+          get() {
+            const v = real.call(req);
+            return hasX25519(v) ? null : v;
+          }
+        });
+        return req;
+      };
+    });
+    const safariPage = await safariCtx.newPage();
+    const safariErrors = [];
+    safariPage.on("pageerror", (err) => safariErrors.push(err.message || String(err)));
+    await restoreVaultInPage(safariPage, baseUrl, safari, passphrase);
+    for (let round = 0; round < 2; round++) {
+      await safariPage.reload({ waitUntil: "domcontentloaded" });
+      await safariPage.waitForFunction(
+        (expectedUin) => {
+          const doc = globalThis.document;
+          return (
+            !doc.getElementById("workspace")?.classList.contains("hidden") &&
+            doc.getElementById("self-uin-badge")?.textContent?.trim() === `#${expectedUin}` &&
+            doc.getElementById("ws-label")?.textContent?.trim() === "已連線"
+          );
+        },
+        safari.uin,
+        { timeout: 15000 }
+      );
+    }
+    const onDisk = await safariPage.evaluate(
+      () =>
+        new Promise((resolve, reject) => {
+          const open = globalThis.indexedDB.open("tcq-local-vault", 1);
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const req = open.result.transaction("kv").objectStore("kv").get("citizen_state_v1");
+            req.onsuccess = () => {
+              const id = req.result?.identity || {};
+              resolve({
+                sealed: Boolean(id.encPrivKey?.__tcqSealedX25519?.ct),
+                signIsKey: id.signPrivKey instanceof CryptoKey,
+                plainJwk: "encPrivJwk" in id || "signPrivJwk" in id,
+                text: JSON.stringify(id).includes('"d"')
+              });
+            };
+          };
+        })
+    );
+    assert.deepEqual(onDisk, { sealed: true, signIsKey: true, plainJwk: false, text: false }, "受影響的瀏覽器應存密文，不能有明文私鑰");
+    assert.deepEqual(safariErrors, [], `不應有未捕捉例外: ${safariErrors.join("; ")}`);
+
+    // 讀取失敗不能當成沒登入：資料庫打不開時要提示，不是空白首頁
+    const brokenPage = await safariCtx.newPage();
+    await brokenPage.addInitScript(() => {
+      globalThis.indexedDB.open = () => {
+        throw new Error("UnknownError: Connection to Indexed Database server lost");
+      };
+    });
+    await brokenPage.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+    await brokenPage.waitForFunction(
+      () => (globalThis.document.getElementById("gate-global-feedback")?.textContent || "").includes("暫時讀不到"),
+      null,
+      { timeout: 15000 }
+    );
+    await brokenPage.close();
+    await safariPage.reload({ waitUntil: "domcontentloaded" });
+    await safariPage.waitForFunction(
+      (expectedUin) => globalThis.document.getElementById("self-uin-badge")?.textContent?.trim() === `#${expectedUin}`,
+      safari.uin,
+      { timeout: 15000 }
+    );
+    await safariCtx.close();
+    console.log(`[PASS] B-1b. 模擬 Safari 讀不回 X25519 金鑰 → 重新整理兩次仍登入、本機只存密文；資料庫打不開時顯示提示 (${Date.now() - t1b}ms)`);
+
     // 2. 管理員照教學加入工作區 → 出現信任提示 → 啟用後看得到頻道列 → 重新整理後仍在
     const t2 = Date.now();
     hub = new CompanyWorkspaceHub({

@@ -15,6 +15,9 @@ import { BURN_FALLBACK_TEXT, burnSeconds, burnToAsh, isBurnDue, isBurnImage, isL
 import {
   generateIdentityBundle,
   importNonExtractableIdentity,
+  openX25519FromDisk,
+  sealX25519ForDisk,
+  setKeepX25519Material,
   isCryptoKey,
   classifyPeerId,
   deriveGuestIdFromSignPub,
@@ -499,21 +502,17 @@ function openDb() {
   });
 }
 
-async function dbGet(key) {
-  try {
-    const db = await openDb();
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction(DB_STORE, "readonly");
-      const req = tx.objectStore(DB_STORE).get(key);
-      req.onsuccess = () => resolve(req.result ?? null);
-      req.onerror = () => reject(req.error);
-    });
-  } catch {
-    return null;
-  }
+async function dbGetRaw(key) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DB_STORE, "readonly");
+    const req = tx.objectStore(DB_STORE).get(key);
+    req.onsuccess = () => resolve(req.result ?? null);
+    req.onerror = () => reject(req.error);
+  });
 }
 
-async function dbSet(key, val) {
+async function dbSetRaw(key, val) {
   const db = await openDb();
   await new Promise((resolve, reject) => {
     const tx = db.transaction(DB_STORE, "readwrite");
@@ -521,6 +520,126 @@ async function dbSet(key, val) {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
+}
+
+/* --------------------------------------------------------------------------
+   Safari 讀不回含 X25519 金鑰的資料（整筆變 null），重新載入就像沒登入過。
+   啟動時實測一次；受影響的瀏覽器存檔前把這把私鑰換成密文，讀檔後再換回來。
+   -------------------------------------------------------------------------- */
+const DB_KEY_DISK_WRAP = "disk_wrap_key_v1";
+const DB_KEY_X25519_PROBE = "x25519_probe";
+const SEALED_MARK = "__tcqSealedX25519";
+const sealedBlobCache = new WeakMap();
+let x25519DiskWrapNeeded = null;
+let diskWrapKeyPromise = null;
+
+function isX25519Private(v) {
+  return isCryptoKey(v) && v.type === "private" && v.algorithm?.name === "X25519";
+}
+
+function needsX25519DiskWrap() {
+  if (!x25519DiskWrapNeeded) {
+    x25519DiskWrapNeeded = (async () => {
+      let broken = false;
+      try {
+        const kp = await crypto.subtle.generateKey({ name: "X25519" }, false, ["deriveBits"]);
+        await dbSetRaw(DB_KEY_X25519_PROBE, { k: kp.privateKey });
+        const back = await dbGetRaw(DB_KEY_X25519_PROBE);
+        broken = !isCryptoKey(back?.k);
+        await dbSetRaw(DB_KEY_X25519_PROBE, null);
+      } catch {
+        broken = false; // 資料庫本身打不開時，維持原本的存法
+      }
+      setKeepX25519Material(broken);
+      return broken;
+    })();
+  }
+  return x25519DiskWrapNeeded;
+}
+
+/** 本機專用、匯不出去的 AES 金鑰；兩個分頁同時建立時以先寫進去的那把為準 */
+function getDiskWrapKey() {
+  if (!diskWrapKeyPromise) {
+    diskWrapKeyPromise = (async () => {
+      const fresh = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+      const db = await openDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(DB_STORE, "readwrite");
+        const store = tx.objectStore(DB_STORE);
+        let chosen = fresh;
+        const req = store.get(DB_KEY_DISK_WRAP);
+        req.onsuccess = () => {
+          if (isCryptoKey(req.result)) chosen = req.result;
+          else store.put(fresh, DB_KEY_DISK_WRAP);
+        };
+        tx.oncomplete = () => resolve(chosen);
+        tx.onerror = () => reject(tx.error);
+      });
+    })();
+    diskWrapKeyPromise.catch(() => {
+      diskWrapKeyPromise = null;
+    });
+  }
+  return diskWrapKeyPromise;
+}
+
+async function mapIdentityKeys(node, fn, depth = 0) {
+  if (!node || typeof node !== "object" || depth > 6 || isCryptoKey(node) || ArrayBuffer.isView(node) || node instanceof ArrayBuffer) return node;
+  if (Array.isArray(node)) return Promise.all(node.map((item) => mapIdentityKeys(item, fn, depth + 1)));
+  const out = {};
+  for (const [k, v] of Object.entries(node)) {
+    const swapped = await fn(v);
+    out[k] = swapped !== undefined ? swapped : await mapIdentityKeys(v, fn, depth + 1);
+  }
+  return out;
+}
+
+async function packCitizenForDisk(val) {
+  if (!val?.identity || val.identity.isGuest || !(await needsX25519DiskWrap())) return val;
+  const aes = await getDiskWrapKey();
+  const identity = await mapIdentityKeys(val.identity, async (v) => {
+    if (!isX25519Private(v)) return undefined;
+    let blob = sealedBlobCache.get(v);
+    if (!blob) {
+      blob = await sealX25519ForDisk(v, aes);
+      if (!blob) throw new Error("這把金鑰沒辦法存到這個瀏覽器");
+      sealedBlobCache.set(v, blob);
+    }
+    return { [SEALED_MARK]: blob };
+  });
+  return { ...val, identity };
+}
+
+async function unpackCitizenFromDisk(val) {
+  if (!val?.identity) return val;
+  let aes = null;
+  const identity = await mapIdentityKeys(val.identity, async (v) => {
+    const blob = v && typeof v === "object" ? v[SEALED_MARK] : null;
+    if (!blob) return undefined;
+    aes = aes || (await getDiskWrapKey());
+    const key = await openX25519FromDisk(blob, aes);
+    sealedBlobCache.set(key, blob);
+    return key;
+  });
+  return { ...val, identity };
+}
+
+/** 讀不到會丟例外（啟動時要分得出「沒有資料」和「讀取失敗」） */
+async function dbGetStrict(key) {
+  const val = await dbGetRaw(key);
+  return key === DB_KEY_CITIZEN ? unpackCitizenFromDisk(val) : val;
+}
+
+async function dbGet(key) {
+  try {
+    return await dbGetStrict(key);
+  } catch {
+    return null;
+  }
+}
+
+async function dbSet(key, val) {
+  await dbSetRaw(key, key === DB_KEY_CITIZEN ? await packCitizenForDisk(val) : val);
 }
 
 async function dbDelete(key) {
@@ -659,6 +778,24 @@ function mergeDiskIntoCurrentState(disk) {
   }
 }
 
+/** 記下「這台登入過」（不含號碼與金鑰），並請瀏覽器不要自動清掉這個網站的資料 */
+const LS_CITIZEN_MARKER = "tcq_citizen_here";
+let citizenSavedNoted = false;
+function noteCitizenSaved() {
+  if (citizenSavedNoted) return;
+  citizenSavedNoted = true;
+  try {
+    localStorage.setItem(LS_CITIZEN_MARKER, "1");
+  } catch {
+    // Ignore
+  }
+  try {
+    navigator.storage?.persist?.().catch(() => {});
+  } catch {
+    // Ignore
+  }
+}
+
 async function persistState({ broadcast = true, mergeDisk = true, skipCloudPush = false } = {}) {
   if (!state.identity) return false;
   if (state.identity.isGuest) {
@@ -685,6 +822,7 @@ async function persistState({ broadcast = true, mergeDisk = true, skipCloudPush 
       }
       await dbSet(DB_KEY_CITIZEN, state);
     });
+    noteCitizenSaved();
     if (broadcast && syncChannel) {
       syncChannel.postMessage({ type: "state-updated", tabId: TAB_ID, ts: Date.now() });
     }
@@ -1726,7 +1864,19 @@ async function boot() {
   const routeTargetUin = rawRouteUin ? (LEGACY_UIN_MAP[rawRouteUin] || rawRouteUin) : null;
 
   // Migrate legacy localStorage fallback into IndexedDB BEFORE removing it (prevents losing old sessions)
-  let savedCitizen = await dbGet(DB_KEY_CITIZEN);
+  await needsX25519DiskWrap();
+  let savedCitizen = null;
+  let bootReadFailed = false;
+  for (const wait of [0, 250, 800, 2000]) {
+    if (wait) await new Promise((r) => setTimeout(r, wait));
+    try {
+      savedCitizen = await dbGetStrict(DB_KEY_CITIZEN);
+      bootReadFailed = false;
+      break;
+    } catch {
+      bootReadFailed = true;
+    }
+  }
   if (!savedCitizen) {
     try {
       const rawFallback = localStorage.getItem(LEGACY_LS_FALLBACK_KEY);
@@ -1810,7 +1960,19 @@ async function boot() {
     return;
   }
 
-  showGateView();
+  let hadCitizenHere = false;
+  try {
+    hadCitizenHere = localStorage.getItem(LS_CITIZEN_MARKER) === "1";
+  } catch {
+    // Ignore
+  }
+  showGateView(
+    bootReadFailed
+      ? "這台的資料暫時讀不到。請把 TCQ 整個關掉再打開；先不要重新領號或登入，原本的號碼和對話可能都還在。"
+      : hadCitizenHere
+        ? "這台原本登入過，但資料讀不到了（可能被系統清掉）。請用備份或「加裝置」把號碼加回來。"
+        : ""
+  );
   if (linkHostPub) openJoinDeviceDrawer(linkHostPub);
 }
 
@@ -10248,6 +10410,12 @@ function openVaultDrawer() {
         await dbDelete(DB_KEY_GDRIVE_PREFIX + prevLogoutUin);
       }
       await dbDelete(DB_KEY_CITIZEN);
+      citizenSavedNoted = false;
+      try {
+        localStorage.removeItem(LS_CITIZEN_MARKER);
+      } catch {
+        // Ignore
+      }
       if (syncChannel) {
         syncChannel.postMessage({ type: "state-updated", tabId: TAB_ID, ts: Date.now() });
       }
