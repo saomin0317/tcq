@@ -163,7 +163,39 @@ export async function importNonExtractableIdentity(signPrivJwk, encPrivJwk) {
     false,
     ["deriveBits"]
   );
+  if (keepX25519Material) {
+    x25519Material.set(encPrivKey, { kty: "OKP", crv: "X25519", d: encPrivJwk.d, x: encPrivJwk.x });
+  }
   return { signPrivKey, encPrivKey };
+}
+
+/*
+ * Safari 讀不回含 X25519 金鑰的 IndexedDB 資料（整筆變 null，WebKit bug 328001），
+ * 重新載入就像沒登入過。受影響的瀏覽器改把這把私鑰用「本機專用、匯不出去的 AES 金鑰」加密後再存。
+ * 其他瀏覽器不走這條路，私鑰照舊是匯不出去的 CryptoKey。
+ */
+const x25519Material = new WeakMap();
+let keepX25519Material = false;
+
+export function setKeepX25519Material(on) {
+  keepX25519Material = Boolean(on);
+}
+
+/** 回傳可以存進 IndexedDB 的密文；這把金鑰不是在本次載入後匯入的就回 null */
+export async function sealX25519ForDisk(key, aesKey) {
+  const jwk = x25519Material.get(key);
+  if (!jwk) return null;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, new TextEncoder().encode(JSON.stringify(jwk)));
+  return { iv, ct: new Uint8Array(ct) };
+}
+
+export async function openX25519FromDisk(blob, aesKey) {
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: blob.iv }, aesKey, blob.ct);
+  const jwk = JSON.parse(new TextDecoder().decode(pt));
+  const key = await crypto.subtle.importKey("jwk", jwk, { name: "X25519" }, false, ["deriveBits"]);
+  x25519Material.set(key, jwk);
+  return key;
 }
 
 export async function importEd25519Public(x) {
