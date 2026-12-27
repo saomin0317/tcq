@@ -967,15 +967,24 @@ export class TcqHub extends DurableObject {
     this.sql.exec(`UPDATE push_subscriptions SET last_pushed_at = ? WHERE uin = ?`, now, cleanUin);
 
     let sent = 0;
+    const results = [];
     for (const sub of subs) {
       const res = await sendEmptyWakePush(sub.endpoint, this.vapidKeys, { allowLocalLoopback });
+      let host = "";
+      try {
+        host = new URL(sub.endpoint).hostname;
+      } catch {
+        // Ignore
+      }
+      results.push({ host, status: res.status, reason: res.reason || res.error || "" });
+      if (!res.ok) console.log(`[push] ${source} ${host} -> ${res.status} ${res.reason || res.error || ""}`);
       if (res.gone) {
         this.sql.exec(`DELETE FROM push_subscriptions WHERE id = ?`, sub.id);
       } else if (res.ok) {
         sent += 1;
       }
     }
-    return { sent, skippedCooldown: false };
+    return { sent, skippedCooldown: false, results };
   }
 
   pickRandomAvailableUin() {
@@ -1312,7 +1321,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.21.7",
+        version: "0.21.8",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,
@@ -2303,7 +2312,7 @@ export class TcqHub extends DurableObject {
       if (result.skippedCooldown) {
         return jsonResp({ ok: false, error: "測試推播發送過於頻繁，請間隔 15 秒後再試" }, 429);
       }
-      return jsonResp({ ok: true, sent: result.sent });
+      return jsonResp({ ok: true, sent: result.sent, results: result.results || [] });
     }
 
     /**

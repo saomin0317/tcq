@@ -216,11 +216,10 @@ export async function sendEmptyWakePush(endpoint, vapidKeys, { allowLocalLoopbac
     });
 
     const gone = res.status === 404 || res.status === 410;
-    return {
-      ok: res.status >= 200 && res.status < 300,
-      gone,
-      status: res.status
-    };
+    const ok = res.status >= 200 && res.status < 300;
+    // 失敗時留下推播服務給的原因（例如 Apple 的 {"reason":"BadJwtToken"}），不含任何使用者資料
+    const reason = ok ? "" : (await res.text().catch(() => "")).replace(/[^\w .:{}",-]/g, "").slice(0, 80);
+    return { ok, gone, status: res.status, reason };
   } catch (err) {
     return {
       ok: false,

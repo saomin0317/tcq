@@ -8883,11 +8883,29 @@ function buildWebPushNotificationSection(parentEl) {
         method: "POST",
         body: { uin: state.identity.id, ts, sig }
       });
+      // 把每一段的狀態都列出來，沒收到通知時看得出卡在哪
+      const sub = await (await navigator.serviceWorker.ready).pushManager.getSubscription().catch(() => null);
+      let hereHost = "";
+      try {
+        hereHost = sub ? new URL(sub.endpoint).hostname : "";
+      } catch {
+        // Ignore
+      }
+      const lines = (res.results || []).map(
+        (r) => `${r.host || "?"} 回應 ${r.status || "連不上"}${r.reason ? `（${r.reason}）` : ""}`
+      );
+      const diag = [
+        `伺服器登記 ${(res.results || []).length} 台`,
+        ...lines,
+        `這台的通知權限：${typeof Notification === "undefined" ? "不支援" : Notification.permission}`,
+        `這台的訂閱：${hereHost || "沒有"}`,
+        `主畫面版：${window.matchMedia("(display-mode: standalone)").matches || navigator.standalone ? "是" : "否"}`
+      ].join("；");
       showFeedback(
         fbEl,
         res.sent > 0
-          ? `已向 ${res.sent} 台裝置送出測試通知。iPhone 會直接跳出；電腦上如果 TCQ 正開在最前面不會跳，切到別的視窗再試。`
-          : "沒有送出去：推播服務沒有接受這台的訂閱。請按「關閉」後再重新開啟一次背景推播。",
+          ? `已向 ${res.sent} 台裝置送出測試通知。iPhone 會直接跳出；電腦上如果 TCQ 正開在最前面不會跳，切到別的視窗再試。〔${diag}〕`
+          : `沒有送出去。請按「關閉」後再重新開啟一次背景推播。〔${diag}〕`,
         res.sent > 0 ? "success" : "error"
       );
     } catch (err) {
