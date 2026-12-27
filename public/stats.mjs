@@ -30,6 +30,10 @@ function visit() {
   return { ...v, isNew: true };
 }
 
+/** 只留 utm 標記。開頁時先記下，之後網址列會換掉 */
+const utm = new URLSearchParams([...new URLSearchParams(location.search)].filter(([k]) => /^utm_(source|medium|campaign)$/.test(k)));
+export const utmQuery = utm.size ? `?${utm}` : "";
+
 /** 來源只留網域，網址只留 utm 標記 */
 function cleanSource() {
   let from = "";
@@ -39,8 +43,7 @@ function cleanSource() {
   } catch {
     // 沒有來源
   }
-  const utm = new URLSearchParams([...new URLSearchParams(location.search)].filter(([k]) => /^utm_(source|medium|campaign)$/.test(k)));
-  return { from, query: utm.size ? `?${utm}` : "" };
+  return { from, query: utmQuery };
 }
 
 export function countEvent(name, page = "/") {

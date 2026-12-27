@@ -152,6 +152,38 @@ async function main() {
     }
     pass("H-6. Threads、IG 內建瀏覽器領號會提醒換瀏覽器，Safari 不會");
 
+    const android = (app) => `Mozilla/5.0 (Linux; Android 16; SM-S931B; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/146.0.0.0 Mobile Safari/537.36 ${app}`;
+    const fbIos = ios("Mobile/24B156 [FBAN/FBIOS;FBAV/540.0.0.30.70;FBDV/iPhone18,1]");
+    const tags = "?utm_source=fb&utm_medium=paid&utm_campaign=tcq0111a";
+    for (const [name, userAgent, label, jump] of [
+      ["Android FB", android("[FB_IAB/FB4A;FBAV/540.0.0.30.70;]"), "用 Chrome 開啟", `intent://${new URL(BASE).host}/${tags}#get#Intent;scheme=https;package=com.android.chrome;end`],
+      ["Android LINE", android("Line/16.1.0/IAB"), "用瀏覽器開啟", `${BASE}/${tags}&openExternalBrowser=1#get`],
+      ["iPhone FB", fbIos, null, null]
+    ]) {
+      const p = await device({ ...small, userAgent });
+      await p.addInitScript(() => {
+        globalThis.copied = [];
+        Object.defineProperty(navigator, "clipboard", { value: { writeText: async (t) => void globalThis.copied.push(t) } });
+      });
+      await p.goto(`${BASE}/${tags}&fbclid=abc#get`);
+      await p.locator("#inapp-notice").waitFor();
+      await p.locator("#btn-inapp-copy").click();
+      assert.deepEqual(await p.evaluate(() => globalThis.copied), [`${BASE}/${tags}#get`], `${name} 複製的網址`);
+      const open = p.locator("#btn-inapp-open");
+      assert.equal(await open.isVisible(), Boolean(label), `${name} 的開啟按鈕`);
+      if (label) {
+        assert.equal(await open.textContent(), label);
+        if (name === "Android FB") await shot(p, "h7-android-fb");
+        const cdp = await p.context().newCDPSession(p);
+        await cdp.send("Page.enable");
+        const asked = new Promise((r) => cdp.on("Page.frameRequestedNavigation", (e) => r(e.url)));
+        await open.click();
+        assert.equal(await asked, jump, `${name} 跳轉的網址`);
+      }
+      await p.context().close();
+    }
+    pass("H-7. 複製與跳轉的網址都帶著廣告標記、去掉 fbclid；Android 的 FB 有「用 Chrome 開啟」");
+
     const visitor = await device(small);
     await visitor.goto(BASE);
     await visitor.locator("#link-footer-contact").click();

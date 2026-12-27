@@ -3,7 +3,7 @@
  * Strictly adheres to docs/PROTOCOL.md and imports crypto primitives from ./crypto.mjs.
  */
 
-import { countEvent } from "./stats.mjs";
+import { countEvent, utmQuery } from "./stats.mjs";
 import { VOICE_MAX_MS, attachHoldToTalk, formatVoiceTime, requestMicrophone, voiceSupported } from "./voice.mjs";
 import {
   GROUP_KINDS, GROUP_MAX_MEMBERS, GROUP_NAME_MAX, GROUP_PASS_RENEW_MS, GROUP_PASS_TTL_MS, GROUP_RESEND_WINDOW_MS, GROUP_TEXT_MAX,
@@ -10942,12 +10942,23 @@ function bindGlobalEvents() {
   });
   const inApp = isInAppBrowser();
   dom.inAppNotice.classList.toggle("hidden", !inApp);
-  dom.btnInAppOpen.classList.toggle("hidden", !/\bLine\//i.test(navigator.userAgent));
+  const inLine = /\bLine\//i.test(navigator.userAgent);
+  const viaChrome = inApp && !inLine && /Android/i.test(navigator.userAgent);
+  dom.btnInAppOpen.classList.toggle("hidden", !inLine && !viaChrome);
+  if (viaChrome) dom.btnInAppOpen.textContent = "用 Chrome 開啟";
   dom.btnInAppOpen.addEventListener("click", () => {
-    window.location.href = `${window.location.origin}/?openExternalBrowser=1${window.location.hash}`;
+    if (!viaChrome) {
+      window.location.href = `${window.location.origin}/${utmQuery ? `${utmQuery}&` : "?"}openExternalBrowser=1${window.location.hash}`;
+      return;
+    }
+    window.location.href = `intent://${window.location.host}/${utmQuery}${window.location.hash}#Intent;scheme=https;package=com.android.chrome;end`;
+    // 有些 App 會擋下跳轉，而且不會告訴我們
+    setTimeout(() => {
+      if (document.visibilityState === "visible") showToast("沒跳過去的話，請按「複製網址」，到 Chrome 貼上");
+    }, 2000);
   });
   dom.btnInAppCopy.addEventListener("click", () =>
-    copyToClipboard(`${window.location.origin}/${window.location.hash}`, "網址已複製，請到 Safari 或 Chrome 貼上")
+    copyToClipboard(`${window.location.origin}/${utmQuery}${window.location.hash}`, "網址已複製，請到 Safari 或 Chrome 貼上")
   );
   dom.iosTabNotice.classList.toggle("hidden", inApp || !isIosBrowserTab());
   setLoginDevice(window.matchMedia("(hover: hover) and (pointer: fine)").matches ? "computer" : "phone");
