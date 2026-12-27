@@ -212,7 +212,9 @@ async function checkLinks(browser) {
   const ok = await run("路線 https://minus.tw/routes/#easy1 ，牌義（https://tarot-ai.saomin.tw/cards/）。LINE https://line.me/R/ti/p/@141bhpwa");
   assert.deepEqual(ok.links, ["https://minus.tw/routes/#easy1", "https://tarot-ai.saomin.tw/cards/", "https://line.me/R/ti/p/@141bhpwa"]);
   assert.ok(ok.text.startsWith("路線 minus.tw/routes/#easy1 ，牌義（"));
-  const bad = "https://evil.com/ https://minus.tw.evil.com/ https://minus.tw@evil.com/ http://minus.tw/ https://www.youtube.com/watch?v=1 <img src=x>";
+  const mine = await run("LINE https://line.me/R/ti/p/%4094eat 片子 https://youtu.be/9Tb28-mVghg 領號 https://tcq.tw/520");
+  assert.deepEqual(mine.links, ["https://line.me/R/ti/p/%4094eat", "https://youtu.be/9Tb28-mVghg", "https://tcq.tw/520"]);
+  const bad = "https://evil.com/ https://minus.tw.evil.com/ https://minus.tw@evil.com/ http://minus.tw/ https://www.youtube.com/watch?v=1 https://line.me/ti/p/@scammer https://line.me/R/ti/p/@someone https://youtu.be/abc https://youtu.be/9Tb28-mVghg?t=1 https://tcq.tw/link#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA <img src=x>";
   assert.deepEqual(await run(bad), { text: bad, links: [] });
   await page.close();
   pass("P-2c. 角色文字裡只有自家網站能點，其他網址維持純文字");

@@ -70,6 +70,7 @@ const MAX_GUEST_SESSIONS_PER_IP_PRIVATE_10M = 15;
 const MAX_GUEST_SESSIONS_PER_CITIZEN_1M = 60;
 
 const MAX_SEAL_CHARS = 960000;
+const MAX_API_BODY_BYTES = 1024 * 1024; // /api/* 最大的是 Email 備份附件（240KB），1MB 以上一律不收
 
 // 多裝置同步：同一門牌的每台瀏覽器有自己的隨機代號，對「當下不在線的那台」暫存加密副本（與離線信箱同為 24 小時）
 const DEVICE_ID_RE = /^[A-Za-z0-9_-]{16}$/;
@@ -101,7 +102,8 @@ const SECURITY_HEADERS = {
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "media-src 'self' data: blob:",
-    "connect-src 'self' wss: ws: https://challenges.cloudflare.com https://www.googleapis.com https://www.google-analytics.com",
+    "connect-src 'self' wss://tcq.tw https://challenges.cloudflare.com https://www.googleapis.com https://www.google-analytics.com",
+    "form-action 'self'",
     "frame-src https://challenges.cloudflare.com",
     "font-src 'self' data:",
     "object-src 'none'",
@@ -915,14 +917,15 @@ export class TcqHub extends DurableObject {
   reclaimStaleAccountsIfLow() {
     const now = Date.now();
     const cutoff = now - INACTIVE_RECLAIM_MS;
-    // Reclaim 100-999 non-bot accounts idle for >90 days ONLY when pool drops below 100 free numbers
+    // 空號少於 100 組時，回收閒置超過 90 天的號碼。自稱 Bot 的也照收（is_bot 是自己填的，不能拿來佔號），只有官方號不收
     const count3 =
       this.sql.exec(
         `SELECT COUNT(*) AS c FROM accounts WHERE CAST(uin AS INTEGER) BETWEEN 100 AND 999`
       ).toArray()[0]?.c || 0;
     if (Number(count3) > 800) {
       this.sql.exec(
-        `DELETE FROM accounts WHERE CAST(uin AS INTEGER) BETWEEN 100 AND 999 AND is_bot = 0 AND uin NOT IN ('100','101','404') AND last_seen > 0 AND last_seen < ?`,
+        `DELETE FROM accounts WHERE CAST(uin AS INTEGER) BETWEEN 100 AND 999 AND uin NOT IN (${[...OFFICIAL_UINS].map(() => "?").join(",")}) AND last_seen > 0 AND last_seen < ?`,
+        ...OFFICIAL_UINS,
         cutoff
       );
       this.sql.exec(`DELETE FROM push_subscriptions WHERE uin NOT IN (SELECT uin FROM accounts)`);
@@ -1309,7 +1312,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.21.4",
+        version: "0.21.5",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,
@@ -2430,6 +2433,10 @@ export class TcqHub extends DurableObject {
       ws.send(JSON.stringify({ type: "error", error: "JSON 格式錯誤" }));
       return;
     }
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+      ws.send(JSON.stringify({ type: "error", error: "JSON 格式錯誤" }));
+      return;
+    }
 
     if (msg.type === "ping") {
       ws.send(JSON.stringify({ type: "pong" }));
@@ -3017,6 +3024,9 @@ export default {
     }
     const path = url.pathname;
 
+    if (path.startsWith("/api/") && Number(request.headers.get("content-length") || 0) > MAX_API_BODY_BYTES) {
+      return withSecurityHeaders(Response.json({ ok: false, error: "請求內容太大" }, { status: 413 }));
+    }
     if (path === "/ws" || path.startsWith("/api/")) {
       const id = env.TCQ_HUB.idFromName("TCQ_GLOBAL_V1");
       const stub = env.TCQ_HUB.get(id);

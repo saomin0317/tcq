@@ -446,7 +446,20 @@ export async function openEnvelope({
 }
 
 const COMMON_PASSWORD_WORDS =
-  /^(a+|abc|abcd|abcde|abcdef|qwe|qwer|qwert|qwerty|asd|asdf|asdfgh|zxc|zxcv|zxcvbn|qaz|qazwsx|pass|password|passw|admin|root|test|user|welcome|letmein|iloveyou|love|hello|taiwan|tcq)$/;
+  /^(a+|qaz|qazwsx|wsx|pass|password|passwd|passw|admin|administrator|root|test|testing|user|guest|login|welcome|letmein|iloveyou|love|hello|taiwan|taipei|tcq|monkey|dragon|master|shadow|superman|batman|football|baseball|soccer|princess|sunshine|secret|freedom|whatever|trustno|iphone|apple|google|samsung|android|computer|internet|michael|jordan|charlie|daniel|jessica|ashley|killer|ninja|pokemon|starwars|changeme|default|backup|mypassword|qwertyuiop|asdfghjkl|zxcvbnm)+$/;
+const KEYBOARD_RUNS = ["qwertyuiop", "asdfghjkl", "zxcvbnm", "abcdefghijklmnopqrstuvwxyz", "qazwsxedcrfvtgbyhnujmikolp"];
+
+/** 把數字和符號拿掉後，剩下的英文字是不是常見字、常見字重複，或鍵盤上連著的一排 */
+function isCommonPassword(pwd) {
+  const core = pwd.toLowerCase().replace(/^[^a-z]+|[^a-z]+$/g, "");
+  const leet = core.replace(/0/g, "o").replace(/3/g, "e").replace(/4|@/g, "a").replace(/\$|5/g, "s").replace(/1|!/g, "i");
+  for (const letters of new Set([core.replace(/[^a-z]/g, ""), leet.replace(/[^a-z]/g, "")])) {
+    if (!letters) continue;
+    if (COMMON_PASSWORD_WORDS.test(letters)) return true;
+    if (letters.length >= 3 && KEYBOARD_RUNS.some((run) => run.includes(letters) || [...run].reverse().join("").includes(letters))) return true;
+  }
+  return false;
+}
 
 /**
  * 備份檔可以離線一直猜，所以擋掉太短、只有數字和太常見的密碼。
@@ -456,10 +469,10 @@ export function checkBackupPassword(passphrase) {
   const pwd = String(passphrase || "");
   if (pwd.length < 8) return "密碼至少要 8 個字，要有英文和數字。";
   if (new Set(pwd).size < 4) return "這組密碼太好猜了，請換一組。";
-  if (pwd.length >= 12 && /\D/.test(pwd)) return "";
+  const common = isCommonPassword(pwd) ? "這組密碼太常見，很容易被猜到，請換一組。" : "";
+  if (pwd.length >= 12 && /\D/.test(pwd)) return common;
   if (!/[A-Za-z]/.test(pwd) || !/\d/.test(pwd)) return "密碼要同時有英文和數字。";
-  if (COMMON_PASSWORD_WORDS.test(pwd.toLowerCase().replace(/[^a-z]/g, ""))) return "這組密碼太常見，很容易被猜到，請換一組。";
-  return "";
+  return common;
 }
 
 /**

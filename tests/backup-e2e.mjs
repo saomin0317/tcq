@@ -136,6 +136,7 @@ async function main() {
   try {
     await step("K-0. 密碼規則：8 個字英數可用，太短、純數字、常見的擋掉", async () => {
       for (const ok of [PASS, "Kx82mq0p", "Device-Link-E2E-Pass-2026!", "我家的狗叫做小白今年三歲了"]) assert.equal(checkBackupPassword(ok), "", ok);
+      for (const bad of ["password1234", "qwertyuiop12", "abc123456789", "admin1234567", "passw0rd1", "monkey123", "dragon123", "iphone12", "tcqtcq123", "P@ssw0rd2026"]) assert.ok(checkBackupPassword(bad), `${bad} 應被擋`);
       for (const bad of ["", "abc1234", "12345678", "123456789012", "password1", "abcd1234", "qwer1234", "aaaaaaa1", "onlyletters"]) assert.ok(checkBackupPassword(bad), `${bad} 應被擋`);
     });
 

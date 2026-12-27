@@ -3698,6 +3698,7 @@ const OWN_LINK_HOSTS = new Set([
 ]);
 
 function linkOwnSites(el) {
+  const ownLinePaths = ["/R/ti/p/%4094eat", "/R/ti/p/@141bhpwa"]; // 我們自己的兩個 LINE 官方帳號
   const text = el.textContent;
   const parts = [];
   let last = 0;
@@ -3711,6 +3712,10 @@ function linkOwnSites(el) {
     }
     if (!OWN_LINK_HOSTS.has(url.hostname) || url.username || url.port) continue;
     if (url.hostname === "www.youtube.com" && url.pathname !== "/@ushidoki") continue;
+    // 誰都能開帳號的平台只放行我們自己的那幾個網址；加裝置連結不能從角色的話裡點出去
+    if (url.hostname === "line.me" && !ownLinePaths.includes(url.pathname)) continue;
+    if (url.hostname === "youtu.be" && (!/^\/[\w-]{11}$/.test(url.pathname) || url.search || url.hash)) continue;
+    if (url.hostname === "tcq.tw" && /^\/link\/?$/.test(url.pathname)) continue;
     const a = document.createElement("a");
     a.href = url.href;
     a.target = "_blank";
