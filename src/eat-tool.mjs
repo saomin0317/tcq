@@ -4,6 +4,7 @@ import { sha256B64Url } from "./email-vault.mjs";
 
 const EAT_URL = "https://94eat.com";
 const DAILY_LOOKUPS = 80; // 每查一個新地方都要付 Google 地圖費用，另外設上限
+const MONTHLY_LOOKUPS = 300; // 94eat 的 Google 地圖額度是按月算的，這裡再設一道月上限，免得被人慢慢用光
 const FALLBACK = "你可以直接到 https://94eat.com/app 打地名找。";
 
 function takeLookup(hub) {
@@ -11,13 +12,23 @@ function takeLookup(hub) {
   const row = hub.sql.exec(`SELECT v FROM meta WHERE k = ?`, "eat_lookups").toArray()[0];
   const last = row ? JSON.parse(row.v) : null;
   const count = last?.day === day ? last.count : 0;
-  if (count >= (Number(hub.env.TCQ_EAT_DAILY_LOOKUPS) || DAILY_LOOKUPS)) return false;
+  if (count >= (Number(hub.env.TCQ_EAT_DAILY_LOOKUPS) || DAILY_LOOKUPS)) return "今天";
+  const month = day.slice(0, 7);
+  const mRow = hub.sql.exec(`SELECT v FROM meta WHERE k = ?`, "eat_lookups_month").toArray()[0];
+  const mLast = mRow ? JSON.parse(mRow.v) : null;
+  const mCount = mLast?.month === month ? mLast.count : 0;
+  if (mCount >= (Number(hub.env.TCQ_EAT_MONTHLY_LOOKUPS) || MONTHLY_LOOKUPS)) return "這個月";
+  hub.sql.exec(
+    `INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+    "eat_lookups_month",
+    JSON.stringify({ month, count: mCount + 1 })
+  );
   hub.sql.exec(
     `INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
     "eat_lookups",
     JSON.stringify({ day, count: count + 1 })
   );
-  return true;
+  return "";
 }
 
 export function formatCards(place, cards) {
@@ -32,7 +43,8 @@ export function formatCards(place, cards) {
 }
 
 export async function findFood(hub, senderKey, place, price) {
-  if (!takeLookup(hub)) return `今天幫太多人找過了，明天再來。${FALLBACK}`;
+  const full = takeLookup(hub);
+  if (full) return `${full}幫太多人找過了，${full === "今天" ? "明天" : "下個月"}再來。${FALLBACK}`;
   try {
     // 給 94eat 的是打亂過的代號，用來避免重複推薦，認不出是哪個 TCQ 號碼
     const wid = `tcq-${(await sha256B64Url(`${hub.privacySalt}:eat:${senderKey}`)).slice(0, 24)}`;

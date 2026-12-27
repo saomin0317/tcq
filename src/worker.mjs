@@ -57,6 +57,8 @@ const MAX_GROUP_PER_SENDER = 100; // 每小時與信箱內相同，隱身與真�
 const MAX_GROUP_MAILBOX_PER_UIN = 500;
 const MAX_GROUP_SEAL_CHARS = 32000;
 const MAX_GROUP_MAILBOX_CHARS = 4 * 1024 * 1024;
+const MAX_MAILBOX_CHARS_PER_SENDER = 4 * 1024 * 1024; // 一對一：同一個人留給你的總大小（約 5 張照片）
+const MAX_MAILBOX_CHARS_PER_UIN = 8 * 1024 * 1024; // 一對一：所有人留給你的總大小
 const GROUP_PASS_MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000 + 10 * 60 * 1000;
 const INACTIVE_RECLAIM_MS = 90 * 24 * 60 * 60 * 1000; // 90 days idle reclaim threshold
 const INVITE_MATURITY_MS = 7 * 24 * 60 * 60 * 1000;   // 7 days maturity before claiming 3 invites
@@ -284,6 +286,7 @@ export class TcqHub extends DurableObject {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     this.wsRateBuckets = new WeakMap();
+    this.guestRateBuckets = new Map();
     this.builtinBot = new BuiltinConciergeBot(this);
     // 官方雲端 AI：#100 客服與AI 角色
     this.houseBots = new Map([[BUILTIN_BOT_UIN, this.builtinBot], ...createHouseBots(this)]);
@@ -512,6 +515,14 @@ export class TcqHub extends DurableObject {
       first(`SELECT cnt FROM mailbox_hourly_quota WHERE pair_tag = ? AND hour_bucket = ?`, pairTag, Math.floor(now / (60 * 60 * 1000))).cnt || 0
     );
     if (fromSender >= perSender || thisHour >= perHour) return "quota_exceeded";
+    if (!isGroup) {
+      const senderChars = larger(
+        first(`SELECT SUM(chars) AS c FROM mailbox_slots WHERE to_uin = ? AND pair_tag = ? AND answered = 0 AND created_at >= ?`, to, pairTag, cutoff),
+        first(`SELECT SUM(LENGTH(seal_json)) AS c FROM sealed_mailbox WHERE to_uin = ? AND pair_tag = ? AND is_copy = 0 AND created_at >= ?`, to, pairTag, cutoff),
+        "c"
+      );
+      if (senderChars + chars > MAX_MAILBOX_CHARS_PER_SENDER) return "quota_exceeded";
+    }
 
     // 群組與一對一各算各的。群組裡回過話的人大家都知道他在，回過的就不再佔總數
     const sameKind = `(substr(pair_tag, 1, ${GROUP_TAG.length}) = '${GROUP_TAG}') = ${isGroup ? 1 : 0}`;
@@ -530,7 +541,7 @@ export class TcqHub extends DurableObject {
     );
     const full = isGroup
       ? larger(slots, box, "c") >= MAX_GROUP_MAILBOX_PER_UIN || larger(slots, box, "chars") + chars > MAX_GROUP_MAILBOX_CHARS
-      : larger(slots, box, "c") >= MAX_MAILBOX_PER_UIN;
+      : larger(slots, box, "c") >= MAX_MAILBOX_PER_UIN || larger(slots, box, "chars") + chars > MAX_MAILBOX_CHARS_PER_UIN;
     return full ? "mailbox_full" : null;
   }
 
@@ -1207,7 +1218,22 @@ export class TcqHub extends DurableObject {
       this.wsRateBuckets.set(ws, b);
     }
     b.count += 1;
-    return b.count <= maxCount;
+    if (b.count > maxCount) return false;
+    if (!isGuest) return true;
+    // 訪客另外照「訪客代號」和「網路」各算一次，斷線重連不會重新計算
+    const hit = (key, max) => {
+      let g = this.guestRateBuckets.get(key);
+      this.guestRateBuckets.delete(key);
+      if (!g || now - g.windowStart > windowMs) g = { windowStart: now, count: 0 };
+      g.count += 1;
+      this.guestRateBuckets.set(key, g);
+      while (this.guestRateBuckets.size > 4000) this.guestRateBuckets.delete(this.guestRateBuckets.keys().next().value);
+      return g.count <= max;
+    };
+    const idOk = hit(`id:${att.id}`, maxCount);
+    const ipHash = att.ipHash || "local";
+    const ipOk = ipHash === "local" || hit(`ip:${ipHash}:${att.targetUin}`, maxCount * 4);
+    return idOk && ipOk;
   }
 
   async verifyTurnstileToken(token, rawIp) {
@@ -1283,7 +1309,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.21.2",
+        version: "0.21.3",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,
@@ -2347,6 +2373,12 @@ export class TcqHub extends DurableObject {
         }
       }
 
+      // 全站一天的寄信總量也有上限，免得被拿來把寄信額度用完
+      const sentToday = Number(this.sql.exec(`SELECT COUNT(*) AS c FROM email_rate_log WHERE created_at > ?`, now - 24 * 60 * 60 * 1000).toArray()[0]?.c || 0);
+      if (sentToday >= Math.max(1, Number(this.env.TCQ_EMAIL_DAILY_TOTAL) || 200)) {
+        return jsonResp({ ok: false, error: "今天寄出的備份信已達上限，請先改用下載檔案或 Google Drive 備份" }, 429);
+      }
+
       const preClaimRow = this.sql
         .exec(
           `INSERT INTO email_rate_log (uin, ip_hash, created_at) VALUES (?, ?, ?) RETURNING id`,
@@ -2975,8 +3007,12 @@ export default {
 
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.hostname === "www.tcq.tw") {
+    // 明文 http 進來的一律轉到 https。本機測試站也自稱 tcq.tw，靠來源位址分辨，不轉
+    const visitorIp = request.headers.get("cf-connecting-ip")?.trim() || "";
+    const plainHttp = url.protocol === "http:" && visitorIp !== "" && visitorIp !== "127.0.0.1" && visitorIp !== "::1";
+    if (url.hostname === "www.tcq.tw" || plainHttp) {
       url.hostname = "tcq.tw";
+      url.protocol = "https:";
       return Response.redirect(url.toString(), 301);
     }
     const path = url.pathname;
