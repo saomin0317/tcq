@@ -392,6 +392,11 @@ export class TcqHub extends DurableObject {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_guest_conn_target ON guest_conn_log(target_uin, created_at);
+      CREATE TABLE IF NOT EXISTS ai_ip_log (
+        ip_hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ai_ip ON ai_ip_log(ip_hash, created_at);
       CREATE TABLE IF NOT EXISTS push_subscriptions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         uin TEXT NOT NULL,
@@ -480,6 +485,7 @@ export class TcqHub extends DurableObject {
     this.sql.exec(`DELETE FROM pow_challenges WHERE expires_at < ?`, now);
     this.sql.exec(`DELETE FROM ip_reg_log WHERE created_at < ?`, now - 24 * 60 * 60 * 1000);
     this.sql.exec(`DELETE FROM guest_conn_log WHERE created_at < ?`, now - 60 * 60 * 1000);
+    this.sql.exec(`DELETE FROM ai_ip_log WHERE created_at < ?`, now - 24 * 60 * 60 * 1000);
     this.sql.exec(`DELETE FROM used_http_sigs WHERE expires_at < ?`, now);
     this.sql.exec(`DELETE FROM email_rate_log WHERE created_at < ?`, now - 24 * 60 * 60 * 1000);
     this.sql.exec(`DELETE FROM devices WHERE last_seen < ?`, now - DEVICE_STALE_MS);
@@ -771,6 +777,7 @@ export class TcqHub extends DurableObject {
     const hasPendingRows =
       Number(this.sql.exec(`SELECT COUNT(*) AS c FROM ip_reg_log`).toArray()[0]?.c || 0) > 0 ||
       Number(this.sql.exec(`SELECT COUNT(*) AS c FROM guest_conn_log`).toArray()[0]?.c || 0) > 0 ||
+      Number(this.sql.exec(`SELECT COUNT(*) AS c FROM ai_ip_log`).toArray()[0]?.c || 0) > 0 ||
       Number(this.sql.exec(`SELECT COUNT(*) AS c FROM sealed_mailbox`).toArray()[0]?.c || 0) > 0 ||
       Number(this.sql.exec(`SELECT COUNT(*) AS c FROM pow_challenges`).toArray()[0]?.c || 0) > 0 ||
       Number(this.sql.exec(`SELECT COUNT(*) AS c FROM email_rate_log`).toArray()[0]?.c || 0) > 0;
@@ -1276,7 +1283,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.21.1",
+        version: "0.21.2",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,
@@ -2828,7 +2835,7 @@ export class TcqHub extends DurableObject {
       if (!deliveredLive && houseBot?.isActiveFallback()) {
         deliveredLive = true;
         this.ctx.waitUntil(
-          houseBot.handleIncomingSeal({ eph: seal.eph, iv: seal.iv, ct: seal.ct })
+          houseBot.handleIncomingSeal({ eph: seal.eph, iv: seal.iv, ct: seal.ct }, { id: att.id, ipHash: att.ipHash || "local" })
         );
       }
 

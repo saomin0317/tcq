@@ -95,6 +95,30 @@ async function checkBudget() {
   assert.match(said[2], /額度用完/);
   assert.deepEqual([...meta.keys()], ["persona_llm_budget"], "不能動到 #100 的額度");
   pass("P-2. 所有角色共用每日額度，用完會說明，不影響 #100");
+
+  // 同一個網路一天能問幾次有上限；被擋的那次不能扣到全站額度，別的網路不受影響
+  const log = [];
+  const sql2 = {
+    exec: (q, ...x) => {
+      if (q.includes("FROM ai_ip_log")) return { toArray: () => [{ c: log.filter((r) => r.ip === x[0] && r.at > x[1]).length }] };
+      if (q.includes("INTO ai_ip_log")) return void log.push({ ip: x[0], at: x[1] });
+      return sql.exec(q, ...x);
+    }
+  };
+  meta.clear();
+  said.length = 0;
+  const capped = new PersonaBot({ sql: sql2, env: { GEMINI_API_KEY: "x", TCQ_AI_IP_DAILY: "2" } }, PERSONAS[0]);
+  capped._streamGemini = bots[0]._streamGemini;
+  capped._streamSealedReply = bots[0]._streamSealedReply;
+  const turn = (ipHash) => capped._processSingleTurn({ from: "1", fromEncPub: "", body: { text: "嗨" } }, "k", { id: "1", ipHash });
+  for (let i = 0; i < 3; i++) await turn("net-a");
+  await turn("net-b");
+  await turn("local");
+  assert.deepEqual(said.slice(0, 2), ["AI", "AI"]);
+  assert.match(said[2], /這個網路/);
+  assert.deepEqual(said.slice(3), ["AI", "AI"], "別的網路與本機不受影響");
+  assert.equal(JSON.parse(meta.get("persona_llm_budget")).count, 4, "被擋的那次不扣全站額度");
+  pass("P-2b. 同一個網路每天問官方 AI 有上限");
 }
 
 /** 找店：指令不外露、店名只來自 94eat、查不到與用完都講得清楚 */

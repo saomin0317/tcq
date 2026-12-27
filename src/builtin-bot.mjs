@@ -70,6 +70,8 @@ const LLM_TIMEOUT_MS = 25000;
 const FIRST_TOKEN_MS = 8000; // 超過這時間還沒開始回答，就換備用模型
 const BACKUP_MODEL = "gemini-3.5-flash-lite";
 const PRIMARY_COOLDOWN_MS = 10 * 60 * 1000;
+const AI_IP_DAILY = 80; // 同一個網路 24 小時內最多問官方 AI 幾次（全部角色合計），可用 TCQ_AI_IP_DAILY 換
+const AI_IP_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -396,6 +398,24 @@ export class BuiltinConciergeBot {
     return { key: `builtin_${this.uin}_llm_budget`, max: Math.max(1, Number(this.hub.env.TCQ_DAILY_LLM_BUDGET) || 300) };
   }
 
+  /**
+   * 同一個網路一天能用掉的 AI 次數有上限，免得一個人把全站當日額度用完。
+   * 只存打亂過的網段代碼與時間，24 小時清掉；本機測試不限。
+   */
+  _takeIpAllowance(via) {
+    const ipHash = via?.ipHash;
+    if (!ipHash || ipHash === "local") return true;
+    const max = Math.max(1, Number(this.hub.env.TCQ_AI_IP_DAILY) || AI_IP_DAILY);
+    const now = Date.now();
+    const used = Number(
+      this.hub.sql.exec(`SELECT COUNT(*) AS c FROM ai_ip_log WHERE ip_hash = ? AND created_at > ?`, ipHash, now - AI_IP_WINDOW_MS).toArray()[0]?.c || 0
+    );
+    if (used >= max) return false;
+    this.hub.sql.exec(`INSERT INTO ai_ip_log (ip_hash, created_at) VALUES (?, ?)`, ipHash, now);
+    this.hub.scheduleCleanupAlarm?.(15 * 60 * 1000);
+    return true;
+  }
+
   _consumeDailyLlmBudget() {
     const { key, max: maxBudget } = this._llmBudget();
     const today = new Date().toISOString().slice(0, 10);
@@ -620,7 +640,7 @@ export class BuiltinConciergeBot {
     return fullText;
   }
 
-  async handleIncomingSeal(seal) {
+  async handleIncomingSeal(seal, via = null) {
     await this.ensureInitialized();
     if (!this.isBuiltinKeyBound()) return;
 
@@ -659,6 +679,8 @@ export class BuiltinConciergeBot {
     if (inner.kind !== "note" && inner.kind !== "knock") {
       return;
     }
+    // 信封裡自稱的寄件人要等於這條連線驗證過的身分，不然換個身分就能躲過每分鐘上限
+    if (via && String(inner.from) !== String(via.id)) return;
 
     const dedupKey = `${inner.from}:${inner.id}`;
     if (this.seenPackets.has(dedupKey)) return;
@@ -705,7 +727,7 @@ export class BuiltinConciergeBot {
     const runOne = async () => {
       this.activeStreams += 1;
       try {
-        await this._processSingleTurn(inner, senderKey);
+        await this._processSingleTurn(inner, senderKey, via);
       } finally {
         this.activeStreams = Math.max(0, this.activeStreams - 1);
         qEntry.pending = Math.max(0, qEntry.pending - 1);
@@ -720,7 +742,7 @@ export class BuiltinConciergeBot {
     await nextTail;
   }
 
-  async _processSingleTurn(inner, senderKey) {
+  async _processSingleTurn(inner, senderKey, via = null) {
     const safeText = String(inner.body?.text || "").slice(0, MAX_INPUT_CHARS);
     const clean = safeText.trim().toLowerCase();
 
@@ -743,7 +765,7 @@ export class BuiltinConciergeBot {
     }
 
     const hasGemini = Boolean(String(this.hub.env.GEMINI_API_KEY || "").trim());
-    if (hasGemini && safeText.trim() && this._consumeDailyLlmBudget()) {
+    if (hasGemini && safeText.trim() && this._takeIpAllowance(via) && this._consumeDailyLlmBudget()) {
       try {
         const ctx = readClientContext(inner.body?.ctx);
         const hist = ctx ? [...ctx, { role: "user", text: safeText }] : this._appendHistory(senderKey, "user", safeText);
@@ -922,12 +944,15 @@ export class PersonaBot extends BuiltinConciergeBot {
     return { key: "persona_llm_budget", max: Math.max(1, Number(this.hub.env.TCQ_PERSONA_DAILY_BUDGET) || 500) };
   }
 
-  async _processSingleTurn(inner, senderKey) {
+  async _processSingleTurn(inner, senderKey, via = null) {
     const say = (text) =>
       this._streamSealedReply(inner.from, inner.fromEncPub, this._chunkLocalText(text));
     const text = String(inner.body?.text || "").slice(0, MAX_INPUT_CHARS).trim();
     if (!text) return void (await say("我只看得懂文字，用打的告訴我吧。"));
     if (!String(this.hub.env.GEMINI_API_KEY || "").trim()) return void (await say("我還沒開工，晚點再來找我。"));
+    if (!this._takeIpAllowance(via)) {
+      return void (await say("這個網路今天找我們聊得很多了，先休息一下，明天再來找我。"));
+    }
     if (!this._consumeDailyLlmBudget()) {
       return void (await say("今天找我們聊天的人太多，AI 額度用完了。明天早上 8 點以後再來找我。"));
     }
