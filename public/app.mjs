@@ -8018,6 +8018,7 @@ function connectWebSocket() {
         if (msg.type === "auth-ok") {
           updateWsIndicator(true, true);
           startWsKeepalive();
+          reportVisibility();
           ownDeviceCount = Number(msg.devices) || 0;
           requestOwnDeviceCatchUp();
         }
@@ -8302,6 +8303,16 @@ function sendWatchList() {
     .map((c) => c.uin);
   ws.send(JSON.stringify({ type: "watch", uins }));
 }
+
+/** 告訴伺服器這台的畫面有沒有在看；沒在看時有新訊息會補發推播 */
+function reportVisibility() {
+  if (!state.identity || state.identity.isGuest) return;
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "visibility", hidden: document.visibilityState !== "visible" }));
+  }
+}
+document.addEventListener("visibilitychange", reportVisibility);
+window.addEventListener("pagehide", reportVisibility);
 
 function startWsKeepalive() {
   stopWsKeepalive();
@@ -8874,8 +8885,10 @@ function buildWebPushNotificationSection(parentEl) {
       });
       showFeedback(
         fbEl,
-        `已向 ${res.sent} 台訂閱裝置發送空訊號測試推播（註：若目前視窗正處於前景聚焦狀態，Service Worker 會自動靜音避免打擾；切換至背景或鎖定螢幕即可檢視通知橫幅）。`,
-        "success"
+        res.sent > 0
+          ? `已向 ${res.sent} 台裝置送出測試通知。iPhone 會直接跳出；電腦上如果 TCQ 正開在最前面不會跳，切到別的視窗再試。`
+          : "沒有送出去：推播服務沒有接受這台的訂閱。請按「關閉」後再重新開啟一次背景推播。",
+        res.sent > 0 ? "success" : "error"
       );
     } catch (err) {
       showFeedback(fbEl, err.message || "發送測試推播失敗。", "error");

@@ -1312,7 +1312,7 @@ export class TcqHub extends DurableObject {
       return jsonResp({
         ok: true,
         service: "TCQ Encrypted Relay",
-        version: "0.21.6",
+        version: "0.21.7",
         registeredCount: Number(accCount),
         onlineCount,
         openRegistration: !requireInvite,
@@ -2717,6 +2717,13 @@ export class TcqHub extends DurableObject {
       return;
     }
 
+    // 畫面有沒有在看（分頁在背景、手機鎖屏都算沒在看）。只用來決定要不要補發推播，不對外公開
+    if (msg.type === "visibility" && att.mode === "citizen") {
+      att.hidden = Boolean(msg.hidden);
+      ws.serializeAttachment(att);
+      return;
+    }
+
     if (msg.type === "watch" && att.mode === "citizen") {
       att.watchCsv = packWatchCsv(msg.uins);
       ws.serializeAttachment(att);
@@ -2848,6 +2855,7 @@ export class TcqHub extends DurableObject {
       }
 
       let deliveredLive = false;
+      let deliveredVisible = false;
       const outFrame = JSON.stringify({
         type: "sealed",
         seal: { eph: seal.eph, iv: seal.iv, ct: seal.ct }
@@ -2863,6 +2871,7 @@ export class TcqHub extends DurableObject {
           try {
             peerWs.send(outFrame);
             deliveredLive = true;
+            if (!peerAtt.hidden) deliveredVisible = true;
           } catch {
             // Ignore
           }
@@ -2882,6 +2891,15 @@ export class TcqHub extends DurableObject {
       // 1. Temporary Guests ALWAYS receive identical `delivered: "accepted"` whether target is online, invisible, or offline!
       // 2. When target is INVISIBLE, Citizens receive the EXACT SAME ack as if target were offline (`"queued"` for non-ephemeral, `"dropped"` for ephemeral) while message still delivers silently in background!
       if (deliveredLive) {
+        // 連著線但沒有任何一台正在看畫面（手機滑到背景、分頁沒在前景）：訊息照送，另外補一則推播
+        if (!deliveredVisible && !msg.ephemeral && classifyPeerId(to) === "citizen" && !houseBot) {
+          this.ctx.waitUntil(
+            this.triggerWakePushForUin(to, {
+              source: att.mode === "guest" ? "guest" : "citizen",
+              allowLocalLoopback: (att.ipHash || "local") === "local"
+            })
+          );
+        }
         if (att.mode === "citizen" && classifyPeerId(to) === "citizen") await this.releaseAnsweredSlots(att.id, to);
         if (!msg.ephemeral && att.mode === "citizen" && classifyPeerId(to) === "citizen" && this.getDeviceIds(to).length > 1) {
           const copyTag = await mailTag();

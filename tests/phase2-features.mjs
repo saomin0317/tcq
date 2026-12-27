@@ -749,7 +749,45 @@ async function main() {
       assert.equal(testStatuses.filter((s) => s === 429).length, 14, "其餘 14 次應回 429");
       assert.equal(pushHits, 1);
 
-      return "訪客預設靜音、10 併發=1 推、閘道 500=1 推、15x push/test=1 推全數通過";
+      // (e) 連著線但畫面沒在看（手機滑到背景）→ 訊息照樣即時送到，另外補一則推播；畫面在看就不推
+      const bg = await registerCitizen();
+      const bgTs = Date.now();
+      await fetchJson("/api/push/subscribe", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          uin: bg.uin,
+          endpoint: epOk,
+          allowGuestWake: false,
+          ts: bgTs,
+          sig: await signText(`push-sub:${bg.uin}:${epOk}:0:${bgTs}`, bg.signPrivJwk)
+        })
+      });
+      const bgWs = await authCitizenWs(bg);
+      const bgSender = await registerCitizen();
+      const bgSenderWs = await authCitizenWs(bgSender);
+      const sendToBg = async (text) => {
+        const seal = await sealEnvelope({
+          senderIdentity: bgSender,
+          recipientId: bg.uin,
+          recipientEncPubX: bg.encPub,
+          packet: { kind: "note", body: { text } }
+        });
+        bgSenderWs.send({ type: "relay", reqId: randomId(6), to: bg.uin, seal });
+        await bgWs.waitFor((m) => m.type === "sealed", 5000);
+        await sleep(500);
+      };
+      pushHits = 0;
+      await sendToBg("畫面在看");
+      assert.equal(pushHits, 0, "畫面在看時不應推播");
+      bgWs.send({ type: "visibility", hidden: true });
+      await sleep(200);
+      await sendToBg("滑到背景");
+      assert.equal(pushHits, 1, `畫面沒在看時應補發 1 則推播，實際=${pushHits}`);
+      await bgWs.close();
+      await bgSenderWs.close();
+
+      return "訪客預設靜音、10 併發=1 推、閘道 500=1 推、15x push/test=1 推、背景連線補推播全數通過";
     } finally {
       delayPushSrv.close();
     }

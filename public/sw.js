@@ -65,10 +65,13 @@ self.addEventListener("push", (event) => {
       const hasFocusedVisible = windowClients.some(
         (c) => c.focused && c.visibilityState === "visible"
       );
-      if (hasFocusedVisible) return;
+      // Safari／iPhone 規定每一則推播都要顯示，連續幾次不顯示會被取消訂閱，所以只有其他瀏覽器才靜音
+      const ua = self.navigator.userAgent || "";
+      const isAppleWebKit = /AppleWebKit/.test(ua) && !/Chrome|Chromium|Edg\/|OPR\/|Android/.test(ua);
+      if (hasFocusedVisible && !isAppleWebKit) return;
 
       await self.registration.showNotification("TCQ 加密訊號", {
-        body: "收到新的端對端加密離線留言（或訪客敲門提醒），點開即可於本機連線檢視。",
+        body: "你有新訊息，點開查看。",
         icon: "/icon-192.png",
         badge: "/icon-192.png",
         tag: "tcq-wake",

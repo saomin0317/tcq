@@ -119,3 +119,7 @@ There is no group object on the server. A group message is the same text sealed 
 `GET /embed/<uin>` serves the client in a compact chat-only layout for use inside a partner site's `<iframe>`. Only UINs listed in `EMBED_HOSTS` (`src/worker.mjs`) are served, and only that entry's origins are allowed by `frame-ancestors`; every other page keeps `frame-ancestors 'none'`. The page always runs as a temporary guest (kept in that frame's `localStorage`) and never reads the citizen identity on the device.
 
 `postMessage` events, restricted to the allowed origins: frame → host `{ type: "tcq-embed", event }` with `loaded`, `ready`, `offline`, `failed`, `stalled` (no reply for 75 s, includes `text`), `form`, `lang`, `close`; host → frame `{ type: "tcq-host", event }` with `open` (optional `lang`, `link`, `history`), `close`, `fill`. `?lang=zh|en|ja` sets the initial interface language; the frame includes `lang` (and `link`, the host site's own visitor id) in notes and `embed-hello` so the bot can answer in that language and continue the same visitor. While open, the frame sends the bot an ephemeral `embed-hello` packet every 30 s.
+
+### Foreground hint (`visibility`)
+
+A signed-in client sends `{type:"visibility", hidden:boolean}` after `auth-ok` and whenever the page is shown or hidden. The server keeps it only on that socket (never stored, never exposed to other users). When a message is delivered live but every connected socket of the recipient is hidden, the server also sends the usual empty wake push, subject to the same cooldowns and guest opt-in.
